@@ -24,6 +24,15 @@
 └───────────────────────────────────────────────────────────────────────┘
 ```
 
+## Incremental snapshot tag isolation (`tagRefresh`)
+
+When `tagRefresh.enabled=true` maintains incremental Substrate `Tag` snapshots on an immutable `ActorTemplate`:
+
+1. **Operator-controlled warm hook** — `POST /warm` executes only the `--warm-cmd` configured at `ActorTemplate` creation time (never arbitrary commands from HTTP callers) and validates `revision` and non-reserved `env` keys.
+2. **One-way taint guard** — once `POST /dispatch` or `POST /run-jit` starts a CI runner inside an actor, `POST /warm` permanently returns `409 Conflict`, and restore verification (`GET /healthz`) rejects any tag reporting `runner_started: true` (deleting the broken tag before promotion).
+3. **Separate maintenance egress & RBE trust boundary** — `tagRefresh.egress` and `tagRefresh.rbe` are configured independently from PR runner `egress` / `rbe`, allowing trusted `main` warmups to populate a writable RBE Action Cache while untrusted PR runners stay on a read-only Action Cache.
+4. **Never tag failures; never prune active tags** — warm failures delete the maintenance actor immediately without calling `SuspendActor` or `CreateTag`, and tag pruning lists all live actors first so no tag referenced by an actor is deleted.
+
 ## Seed builder credential isolation (3-container CronJob)
 
 Because Bazel repository rules (and custom warmup commands) can execute repository-controlled code, the Kubernetes `seedBuilder` CronJob isolates credentials across 3 separate containers:
@@ -47,7 +56,7 @@ When using `provider.type: webhook`:
 
 ## Privilege inventory
 
-- **Controller (`ate-ci-runner serve`)**, **Refresher (`ate-ci-runner refresh`)**, and **Seed Builder (`ate-ci-runner seed-build`)**:
+- **Controller (`ate-ci-runner serve`)**, **Refresher (`ate-ci-runner refresh`)**, **Tag Refresher (`ate-ci-runner refresh-tag`)**, and **Seed Builder (`ate-ci-runner seed-build`)**:
   - `runAsNonRoot: true`, `UID/GID 65532`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`.
   - `automountServiceAccountToken: false` — requires **no Kubernetes `Role` or `ClusterRole`**.
   - `serve` and `refresh` authenticate to `ate-api-server` via projected `serviceAccountToken` (`audience: api.ate-system.svc`) and rotating `clusterTrustBundle` (`servicedns.podcert.ate.dev/identity`). `serve` additionally presents a rotating `podCertificate` (`podidentity.podcert.ate.dev/identity`) to `atenet-router`.
