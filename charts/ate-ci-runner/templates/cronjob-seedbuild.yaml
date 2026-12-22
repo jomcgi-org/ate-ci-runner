@@ -1,0 +1,231 @@
+{{- if .Values.seedBuilder.enabled }}
+# 3-container credential-isolated, Docker-free OCI seed builder (C1 + M9):
+#   initContainer 1 (copy-bin): copies static ate-ci-runner binary into emptyDir (works on any K8s version)
+#   initContainer 2 (checkout): mounts gitTokenSecret ONLY; clones clean tree with credential-free .git/config
+#   initContainer 3 (warm):     mounts ZERO secrets; runs repo warmup/Bazel hooks safely
+#   container       (publish):  mounts registryPushSecret ONLY; executes ZERO repo code; appends OCI layers
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "seed-build") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: seed-builder
+spec:
+  schedule: {{ .Values.seedBuilder.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: seed-builder
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            - name: copy-bin
+              image: {{ include "ate-ci-runner.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args:
+                - copy-self
+                - /tools/ate-ci-runner
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: tools
+                  mountPath: /tools
+
+            - name: checkout
+              image: {{ required "seedBuilder.baseImage is required when seedBuilder.enabled=true" .Values.seedBuilder.baseImage | quote }}
+              imagePullPolicy: IfNotPresent
+              command:
+                - /tools/ate-ci-runner
+                - seed-build
+                - --phase=checkout
+                - --work-dir=/work
+                - {{ printf "--git-url=%s" (required "seedBuilder.gitUrl is required when seedBuilder.enabled=true" .Values.seedBuilder.gitUrl) | quote }}
+                - {{ printf "--git-ref=%s" .Values.seedBuilder.gitRef | quote }}
+                - {{ printf "--git-username=%s" .Values.seedBuilder.gitUsername | quote }}
+                {{- if .Values.seedBuilder.gitTokenSecret }}
+                - {{ printf "--git-token-file=/var/run/git-token/%s" .Values.seedBuilder.gitTokenKey | quote }}
+                {{- end }}
+                {{- if .Values.seedBuilder.lockFiles }}
+                - {{ printf "--lock-files=%s" (join "," .Values.seedBuilder.lockFiles) | quote }}
+                {{- end }}
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: TMPDIR
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: tools
+                  mountPath: /tools
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+                - name: tmp
+                  mountPath: /tmp
+                {{- if .Values.seedBuilder.gitTokenSecret }}
+                - name: git-token
+                  mountPath: /var/run/git-token
+                  readOnly: true
+                {{- end }}
+
+            - name: warm
+              image: {{ .Values.seedBuilder.baseImage | quote }}
+              imagePullPolicy: IfNotPresent
+              command:
+                - /tools/ate-ci-runner
+                - seed-build
+                - --phase=warm
+                - --work-dir=/work
+                {{- if .Values.seedBuilder.warmTargets }}
+                - {{ printf "--warm-targets=%s" .Values.seedBuilder.warmTargets | quote }}
+                {{- end }}
+                {{- if .Values.seedBuilder.prefetchTargets }}
+                - {{ printf "--prefetch-targets=%s" .Values.seedBuilder.prefetchTargets | quote }}
+                {{- end }}
+                {{- if .Values.seedBuilder.preLayer2Cmd }}
+                - {{ printf "--pre-layer2-cmd=%s" .Values.seedBuilder.preLayer2Cmd | quote }}
+                {{- end }}
+                {{- if .Values.seedBuilder.warmCmd }}
+                - {{ printf "--warm-cmd=%s" .Values.seedBuilder.warmCmd | quote }}
+                {{- end }}
+                {{- if .Values.seedBuilder.preLayer3Cmd }}
+                - {{ printf "--pre-layer3-cmd=%s" .Values.seedBuilder.preLayer3Cmd | quote }}
+                {{- end }}
+                - {{ printf "--prune-subdir=%s" .Values.seedBuilder.pruneSubdir | quote }}
+                - {{ printf "--prune-max-bytes=%d" (int64 .Values.seedBuilder.pruneMaxBytes) | quote }}
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: TMPDIR
+                  value: /tmp
+              resources:
+                {{- toYaml .Values.seedBuilder.resources | nindent 16 }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: tools
+                  mountPath: /tools
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+                - name: tmp
+                  mountPath: /tmp
+          containers:
+            - name: publish
+              image: {{ include "ate-ci-runner.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args:
+                - seed-build
+                - --phase=publish
+                - --work-dir=/work
+                - {{ printf "--base-image=%s" .Values.seedBuilder.baseImage | quote }}
+                - {{ printf "--target-repo=%s" (required "seedBuilder.targetRepo is required when seedBuilder.enabled=true" .Values.seedBuilder.targetRepo) | quote }}
+                - {{ printf "--target-tag=%s" .Values.seedBuilder.targetTag | quote }}
+                {{- if .Values.seedBuilder.cacheRepo }}
+                - {{ printf "--cache-repo=%s" .Values.seedBuilder.cacheRepo | quote }}
+                {{- end }}
+                {{- if .Values.seedBuilder.registryPushSecret }}
+                - --docker-config-file=/var/run/registry/.dockerconfigjson
+                {{- end }}
+                {{- if .Values.seedBuilder.insecureRegistry }}
+                - --insecure-registry=true
+                {{- end }}
+                {{- if .Values.seedBuilder.warmTargets }}
+                - {{ printf "--warm-targets=%s" .Values.seedBuilder.warmTargets | quote }}
+                {{- end }}
+                {{- if .Values.seedBuilder.prefetchTargets }}
+                - {{ printf "--prefetch-targets=%s" .Values.seedBuilder.prefetchTargets | quote }}
+                {{- end }}
+                {{- if .Values.seedBuilder.preLayer2Cmd }}
+                - {{ printf "--pre-layer2-cmd=%s" .Values.seedBuilder.preLayer2Cmd | quote }}
+                {{- end }}
+                {{- if .Values.seedBuilder.warmCmd }}
+                - {{ printf "--warm-cmd=%s" .Values.seedBuilder.warmCmd | quote }}
+                {{- end }}
+                - {{ printf "--prune-subdir=%s" .Values.seedBuilder.pruneSubdir | quote }}
+                - {{ printf "--prune-max-bytes=%d" (int64 .Values.seedBuilder.pruneMaxBytes) | quote }}
+                - {{ printf "--max-layer-mb=%d" (int64 .Values.seedBuilder.maxLayerMB) | quote }}
+                - {{ printf "--min-age=%s" .Values.seedBuilder.minAge | quote }}
+                - {{ printf "--cache-schema=%s" .Values.seedBuilder.cacheSchema | quote }}
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: TMPDIR
+                  value: /tmp
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  memory: 1Gi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+                - name: tmp
+                  mountPath: /tmp
+                {{- if .Values.seedBuilder.registryPushSecret }}
+                - name: registry-push
+                  mountPath: /var/run/registry
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: tools
+              emptyDir: {}
+            - name: work
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+            {{- if .Values.seedBuilder.registryPushSecret }}
+            - name: registry-push
+              secret:
+                secretName: {{ .Values.seedBuilder.registryPushSecret | quote }}
+            {{- end }}
+            {{- if .Values.seedBuilder.gitTokenSecret }}
+            - name: git-token
+              secret:
+                secretName: {{ .Values.seedBuilder.gitTokenSecret | quote }}
+            {{- end }}
+{{- end }}

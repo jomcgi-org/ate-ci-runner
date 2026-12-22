@@ -1,7 +1,7 @@
 {{- $substrateNS := default "ate-system" .Values.networkPolicy.substrateNamespace -}}
 {{- if eq .Values.networkPolicy.mode "kubernetes" }}
-# Standard networking.k8s.io/v1 NetworkPolicies covering both Ingress and Egress
-# for normal Kubernetes CNI plugins (Calico, Cilium, Flannel+Kube-router, AWS VPC CNI, etc.).
+# Standard networking.k8s.io/v1 NetworkPolicies with strict per-component isolation
+# (controller, seed-refresh, seed-builder, and workerPool) for any Kubernetes CNI.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -12,7 +12,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 6 }}
   policyTypes:
     - Ingress
     - Egress
@@ -20,22 +20,37 @@ spec:
     - ports:
         - port: {{ int .Values.metrics.port }}
           protocol: TCP
-      {{- $peer := dict }}
+      {{- $mPeer := dict }}
       {{- if .Values.networkPolicy.metricsIngress.namespaceSelector }}
-      {{- $_ := set $peer "namespaceSelector" .Values.networkPolicy.metricsIngress.namespaceSelector }}
+      {{- $_ := set $mPeer "namespaceSelector" .Values.networkPolicy.metricsIngress.namespaceSelector }}
       {{- end }}
       {{- if .Values.networkPolicy.metricsIngress.podSelector }}
-      {{- $_ := set $peer "podSelector" .Values.networkPolicy.metricsIngress.podSelector }}
+      {{- $_ := set $mPeer "podSelector" .Values.networkPolicy.metricsIngress.podSelector }}
       {{- end }}
-      {{- if $peer }}
+      {{- if $mPeer }}
       from:
-        - {{- toYaml $peer | nindent 10 }}
+        - {{- toYaml $mPeer | nindent 10 }}
       {{- end }}
+    {{- if eq .Values.provider.type "webhook" }}
+    - ports:
+        - port: {{ int .Values.provider.webhook.port }}
+          protocol: TCP
+      {{- $wPeer := dict }}
+      {{- if .Values.networkPolicy.webhookIngress.namespaceSelector }}
+      {{- $_ := set $wPeer "namespaceSelector" .Values.networkPolicy.webhookIngress.namespaceSelector }}
+      {{- end }}
+      {{- if .Values.networkPolicy.webhookIngress.podSelector }}
+      {{- $_ := set $wPeer "podSelector" .Values.networkPolicy.webhookIngress.podSelector }}
+      {{- end }}
+      {{- if $wPeer }}
+      from:
+        - {{- toYaml $wPeer | nindent 10 }}
+      {{- end }}
+    {{- end }}
     {{- with .Values.networkPolicy.kubernetes.extraIngress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
   egress:
-    # Cluster DNS
     - to:
         - namespaceSelector:
             matchLabels:
@@ -45,7 +60,6 @@ spec:
           protocol: UDP
         - port: 53
           protocol: TCP
-    # Agent Substrate control plane & router
     - to:
         - namespaceSelector:
             matchLabels:
@@ -68,7 +82,6 @@ spec:
           protocol: TCP
         - port: 8443
           protocol: TCP
-    # Outbound HTTPS to CI control plane (e.g. GitHub Actions, GitLab, Buildkite)
     {{- with .Values.networkPolicy.kubernetes.egressHttpsCIDRs }}
     - to:
         {{- range . }}
@@ -104,7 +117,16 @@ spec:
               kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
           podSelector:
             matchLabels:
+              {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 14 }}
+        {{- if .Values.seedRefresh.enabled }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
               {{- include "ate-ci-runner.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: seed-refresh
+        {{- end }}
       ports:
         - port: 443
           protocol: TCP
@@ -156,6 +178,43 @@ spec:
           protocol: TCP
     {{- end }}
 {{- end }}
+{{- if .Values.seedBuilder.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ate-ci-runner.fullname" . }}-seed-builder
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: seed-builder
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.kubernetes.dnsNamespaceLabels | nindent 14 }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    {{- with .Values.networkPolicy.kubernetes.egressHttpsCIDRs }}
+    - to:
+        {{- range . }}
+        - ipBlock:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
+      ports:
+        - port: 443
+          protocol: TCP
+    {{- end }}
+{{- end }}
 {{- if .Values.workerPool.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -167,9 +226,8 @@ metadata:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
   podSelector:
-    matchExpressions:
-      - key: ate.dev/worker-pool
-        operator: Exists
+    matchLabels:
+      ate.dev/worker-pool: {{ .Values.workerPool.name | quote }}
   policyTypes:
     - Ingress
     - Egress
@@ -188,16 +246,27 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
+              {{- toYaml .Values.networkPolicy.kubernetes.dnsNamespaceLabels | nindent 14 }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
               kubernetes.io/metadata.name: {{ $substrateNS | quote }}
           podSelector:
             matchLabels:
               app: atenet-egress
       ports:
+        - port: 443
+          protocol: TCP
         - port: 8443
           protocol: TCP
 {{- end }}
 {{- else if eq .Values.networkPolicy.mode "cilium" }}
-# Cilium FQDN-aware CiliumNetworkPolicies covering Ingress and Egress.
+# Cilium FQDN-aware CiliumNetworkPolicies with strict per-component isolation (H7, H8, M10).
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -208,7 +277,7 @@ metadata:
 spec:
   endpointSelector:
     matchLabels:
-      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 6 }}
   ingress:
     - toPorts:
         - ports:
@@ -217,13 +286,45 @@ spec:
       {{- if or .Values.networkPolicy.metricsIngress.namespaceSelector .Values.networkPolicy.metricsIngress.podSelector }}
       fromEndpoints:
         - matchLabels:
-            {{- range $k, $v := .Values.networkPolicy.metricsIngress.namespaceSelector.matchLabels }}
-            {{ printf "k8s:io.kubernetes.pod.namespace" }}: {{ $v | quote }}
+            {{- with .Values.networkPolicy.metricsIngress.namespaceSelector.matchLabels }}
+            {{- range $k, $v := . }}
+            {{ printf "io.cilium.k8s.namespace.labels.%s" $k }}: {{ $v | quote }}
             {{- end }}
-            {{- range $k, $v := .Values.networkPolicy.metricsIngress.podSelector.matchLabels }}
+            {{- end }}
+            {{- with .Values.networkPolicy.metricsIngress.podSelector.matchLabels }}
+            {{- range $k, $v := . }}
             {{ $k }}: {{ $v | quote }}
             {{- end }}
+            {{- end }}
+          {{- with .Values.networkPolicy.metricsIngress.podSelector.matchExpressions }}
+          matchExpressions:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       {{- end }}
+    {{- if eq .Values.provider.type "webhook" }}
+    - toPorts:
+        - ports:
+            - port: {{ .Values.provider.webhook.port | quote }}
+              protocol: TCP
+      {{- if or .Values.networkPolicy.webhookIngress.namespaceSelector .Values.networkPolicy.webhookIngress.podSelector }}
+      fromEndpoints:
+        - matchLabels:
+            {{- with .Values.networkPolicy.webhookIngress.namespaceSelector.matchLabels }}
+            {{- range $k, $v := . }}
+            {{ printf "io.cilium.k8s.namespace.labels.%s" $k }}: {{ $v | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.networkPolicy.webhookIngress.podSelector.matchLabels }}
+            {{- range $k, $v := . }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+            {{- end }}
+          {{- with .Values.networkPolicy.webhookIngress.podSelector.matchExpressions }}
+          matchExpressions:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- end }}
+    {{- end }}
     {{- with .Values.networkPolicy.cilium.extraIngress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
@@ -238,6 +339,8 @@ spec:
               protocol: ANY
           rules:
             dns:
+              - matchPattern: {{ printf "%s*" .Values.substrate.ateApiServerName | quote }}
+              - matchPattern: {{ printf "%s*" .Values.substrate.routerServerName | quote }}
               {{- range .Values.networkPolicy.cilium.dnsHostnames }}
               - matchName: {{ . | quote }}
               {{- end }}
@@ -293,7 +396,13 @@ spec:
     - fromEndpoints:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: {{ .Release.Namespace | quote }}
+            {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 12 }}
+        {{- if .Values.seedRefresh.enabled }}
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ .Release.Namespace | quote }}
             {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: seed-refresh
+        {{- end }}
       toPorts:
         - ports:
             - port: "443"
@@ -324,6 +433,7 @@ spec:
               protocol: ANY
           rules:
             dns:
+              - matchPattern: {{ printf "%s*" .Values.substrate.ateApiServerName | quote }}
               - matchName: {{ .Values.seedRefresh.registryHost | quote }}
     - toEndpoints:
         - matchLabels:
@@ -340,6 +450,49 @@ spec:
             - port: "443"
               protocol: TCP
 {{- end }}
+{{- if .Values.seedBuilder.enabled }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "ate-ci-runner.fullname" . }}-seed-builder
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: seed-builder
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              {{- range .Values.networkPolicy.cilium.seedBuilderDnsHostnames }}
+              - matchName: {{ . | quote }}
+              {{- end }}
+              {{- range .Values.networkPolicy.cilium.seedBuilderDnsPatterns }}
+              - matchPattern: {{ . | quote }}
+              {{- end }}
+    - toFQDNs:
+        {{- range .Values.networkPolicy.cilium.seedBuilderDnsHostnames }}
+        - matchName: {{ . | quote }}
+        {{- end }}
+        {{- range .Values.networkPolicy.cilium.seedBuilderDnsPatterns }}
+        - matchPattern: {{ . | quote }}
+        {{- end }}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+{{- end }}
 {{- if .Values.workerPool.enabled }}
 ---
 apiVersion: cilium.io/v2
@@ -351,9 +504,8 @@ metadata:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
   endpointSelector:
-    matchExpressions:
-      - key: ate.dev/worker-pool
-        operator: Exists
+    matchLabels:
+      ate.dev/worker-pool: {{ .Values.workerPool.name | quote }}
   ingress:
     - fromEndpoints:
         - matchLabels:
@@ -366,10 +518,20 @@ spec:
   egress:
     - toEndpoints:
         - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+    - toEndpoints:
+        - matchLabels:
             k8s:io.kubernetes.pod.namespace: {{ $substrateNS | quote }}
             app: atenet-egress
       toPorts:
         - ports:
+            - port: "443"
+              protocol: TCP
             - port: "8443"
               protocol: TCP
 {{- end }}

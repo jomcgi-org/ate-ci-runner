@@ -10,15 +10,17 @@ metadata:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 ---
 {{- end }}
+{{- if .Values.workerPool.createServiceAccount }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ .Values.workerPool.serviceAccountName }}
+  name: {{ include "ate-ci-runner.workerServiceAccountName" . }}
   namespace: {{ .Values.workerPool.namespace }}
   labels:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 automountServiceAccountToken: false
 ---
+{{- end }}
 apiVersion: ate.dev/v1
 kind: WorkerPool
 metadata:
@@ -28,14 +30,16 @@ metadata:
     workload: {{ .Values.workerPool.workloadLabel }}
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.hpa.enabled }}
   replicas: {{ int .Values.workerPool.replicas }}
+  {{- end }}
   workerImage: {{ .Values.workerPool.workerImage | quote }}
   sandboxClasses:
     - name: gvisor
       configRef:
         name: {{ .Values.workerPool.sandboxClassConfigRef }}
   template:
-    serviceAccountName: {{ .Values.workerPool.serviceAccountName }}
+    serviceAccountName: {{ include "ate-ci-runner.workerServiceAccountName" . }}
     {{- with .Values.workerPool.nodeAffinity }}
     nodeAffinity:
       {{- toYaml . | nindent 6 }}

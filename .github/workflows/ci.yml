@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -33,6 +35,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -51,17 +55,22 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: chainguard-dev/actions/setup-apko@eb10cf748eddaeeef43f501a721d60a34ab90e1a # v1.8.7
-
-      - name: Resolve Wolfi packages with apko lock
-        run: apko lock seed/apko.yaml --output /tmp/apko.lock.json
+      - name: Resolve Wolfi packages with digest-pinned apko
+        run: |
+          docker run --rm -v "${PWD}:/work" -w /work \
+            cgr.dev/chainguard/apko@sha256:63d111005d84bb7048afb965071586d94345a60c22b3de366c806c5f1caf4810 \
+            lock seed/apko.yaml --output /tmp/apko.lock.json
 
   helm:
-    name: Helm lint, render matrix & golden manifest check
+    name: Helm lint, full provider × policy matrix & golden manifests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
@@ -71,7 +80,7 @@ jobs:
             --set provider.existingSecret=github-app \
             --set provider.github.registrationUrl=https://github.com/example/repo
 
-      - name: Render all networkPolicy modes (none, kubernetes, cilium)
+      - name: Render full provider × networkPolicy matrix and long release name check
         run: |
           set -euo pipefail
           for mode in none kubernetes cilium; do
@@ -79,8 +88,19 @@ jobs:
               --namespace ate-system \
               -f examples/bazel-values.yaml \
               --set "networkPolicy.mode=${mode}" \
-              > "/tmp/rendered-${mode}.yaml"
+              > "/tmp/github-${mode}.yaml"
+            helm template ate-ci-runner charts/ate-ci-runner \
+              --namespace ate-system \
+              -f examples/webhook-values.yaml \
+              --set "networkPolicy.mode=${mode}" \
+              > "/tmp/webhook-${mode}.yaml"
           done
+          # Verify CronJob names stay <= 52 chars even with a 50-char release name.
+          helm template very-long-org-and-repo-release-name-for-ci-testing charts/ate-ci-runner \
+            --namespace ate-system \
+            -f examples/webhook-values.yaml \
+            > /tmp/long-name.yaml
+          awk '/^kind: CronJob/{f=1} f && /^  name:/{if (length($2) > 52) {print "CronJob name too long:", $2; exit 1}; f=0}' /tmp/long-name.yaml
 
       - name: Verify checked-in rendered manifests are up to date
         run: |
@@ -90,10 +110,10 @@ jobs:
             --set provider.existingSecret=github-app \
             --set provider.github.registrationUrl=https://github.com/example/repo \
             > /tmp/default.yaml
-          diff -u docs/rendered/default.yaml /tmp/default.yaml
+          diff -u -B docs/rendered/default.yaml /tmp/default.yaml
 
           helm template ate-ci-runner charts/ate-ci-runner \
             --namespace ate-system \
             -f examples/bazel-values.yaml \
             > /tmp/bazel.yaml
-          diff -u docs/rendered/bazel.yaml /tmp/bazel.yaml
+          diff -u -B docs/rendered/bazel.yaml /tmp/bazel.yaml

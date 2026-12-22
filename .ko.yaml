@@ -1,6 +1,6 @@
-# ko configuration for reproducible, distroless, multi-arch OCI builds with SPDX SBOMs.
-# See: https://ko.build/configuration/
-defaultBaseImage: cgr.dev/chainguard/static:latest
+# ko configuration for reproducible, distroless, multi-arch OCI builds.
+# Base image is digest-pinned (M12) and updated by Renovate.
+defaultBaseImage: cgr.dev/chainguard/static@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80
 
 builds:
   - id: ate-ci-runner

@@ -18,19 +18,25 @@ serviceAccount:
 
 # CI provider configuration.
 provider:
-  # Supported providers: "github" (more via pkg/provider.Provider).
+  # Supported providers: "github" (GitHub Actions scaleset) or "webhook" (neutral HTTP API).
   type: github
   # Name of an existing Kubernetes Secret holding provider credentials.
-  # For GitHub App: keys client-id (or app-id), installation-id, private-key.
-  # For GitHub PAT: key token (or pat / github-token).
+  # - For github: GitHub App (client-id/app-id, installation-id, private-key) or PAT (token).
+  # - For webhook: Bearer token (token / webhook-token) and/or v1 HMAC secret (hmac-secret / webhook-secret).
   existingSecret: ""
   github:
-    # Repository or organization URL, e.g. https://github.com/my-org/my-repo
+    # Repository or organization URL, e.g. https://github.com/my-org/my-repo or https://github.com/my-org
     registrationUrl: ""
     scaleSetName: ate-ci-runner
     runnerGroup: default
     labels: []
     runnerBinary: /opt/actions-runner/bin/Runner.Listener
+  webhook:
+    port: 8080
+    service:
+      enabled: true
+      type: ClusterIP
+      annotations: {}
 
 # ---------------------------------------------------------------------------
 # 3-tier sizing guide (Actor -> WorkerPool -> HPA):
@@ -59,23 +65,25 @@ scaling:
   # Concurrent runner actors that fit on one Substrate WorkerPool pod.
   runnersPerWorker: 2
   reapInterval: 30s
+  # Keep active CI jobs running across controller upgrades (set true only to abort on exit).
+  deleteOnShutdown: false
 
 # Agent Substrate control plane & router coordinates (vanilla ate-system defaults).
+# Leave atespace / templatePrefix / actorPrefix empty to use unique release-scoped names.
 substrate:
   ateApiEndpoint: api.ate-system.svc:443
   ateApiServerName: api.ate-system.svc
   ateApiTokenAudience: api.ate-system.svc
   routerUrl: https://atenet-router.ate-system.svc:443
   routerServerName: atenet-router.ate-system.svc
-  atespace: ci-runners
-  templatePrefix: ci-runner-
-  actorPrefix: ci-runner-
+  atespace: ""
+  templatePrefix: ""
+  actorPrefix: ""
   # "dispatch" uses POST /dispatch (ate-ci-runner agent); "run-jit" uses POST /run-jit (legacy compat).
   dispatchMode: dispatch
 
 # Per-actor default-deny EgressPolicy attached to every spawned sandbox runner.
 # Provider defaults (e.g. github-actions minimal hosts) are added automatically.
-# Add workload presets or explicit hosts here so every outbound domain is reviewable.
 egress:
   # Named presets: github-actions, bazel-bcr, oci-registries, go-proxy, pypi, npm, alpine
   presets: []
@@ -83,11 +91,6 @@ egress:
   allowedHosts: []
   # Optional plaintext HTTP/h2c rules (e.g. in-cluster NativeLink / BuildBuddy / Buildbarn RBE).
   httpRules: []
-  # Example:
-  #   - hostnames:
-  #       - nativelink.nativelink.svc.cluster.local
-  #     ports:
-  #       - 50051
 
 # Optional Remote Build Execution endpoint passed to runners via RBE_ENDPOINT / NATIVELINK_ENDPOINT.
 rbe:
@@ -100,11 +103,14 @@ workerPool:
   createNamespace: true
   name: ci-runners
   workloadLabel: ci-runners
+  # Initial replicas when hpa.enabled=false (omitted from WorkerPool spec when hpa.enabled=true).
   replicas: 1
   # Upstream Agent Substrate Systrap gVisor worker image (pin by digest in production).
   workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.1@sha256:97ca74cd2cabc3fd28ac67790ed3b1f25b7b4247709a316ff374a428822c420e
   sandboxClassConfigRef: gvisor-default
-  serviceAccountName: systrap-worker
+  createServiceAccount: true
+  # Defaults to "<workerPool.name>-worker" when empty.
+  serviceAccountName: ""
   nodeAffinity: {}
   tolerations: []
   resources:
@@ -123,7 +129,8 @@ hpa:
   metricName: ate_ci_runner_worker_pool_workers_wanted
 
 # Optional: CronJob that tracks a mutable seed OCI tag and performs blue/green
-# golden-snapshot ActorTemplate rollovers.
+# golden-snapshot ActorTemplate rollovers directly via Agent Substrate gRPC
+# (no kubectl-ate binary and no Kubernetes API RBAC required).
 seedRefresh:
   enabled: false
   schedule: "*/15 * * * *"
@@ -131,14 +138,60 @@ seedRefresh:
   registryHost: ghcr.io
   imageRepo: ""
   imageTag: main
-  goldenTemplatePrefix: ci-runner-gs-
-  kubectlAteImage: ghcr.io/kagent-dev/substrate/kubectl-ate:v1.0.1
+  # Defaults to substrate.templatePrefix when empty.
+  goldenTemplatePrefix: ""
   registryPullSecret: ""
+  insecureRegistry: false
   requireImage: false
   containerCommand: []
   # Extra environment variables passed into the golden-snapshot ActorTemplate
   # (e.g. WARMUP_CMD or BAZEL_WARM_TARGETS).
   containerEnv: {}
+
+# Optional: Kubernetes-native, Docker-free 3-layer warm seed builder CronJob.
+# Runs in 3 strictly isolated containers to protect credentials (C1):
+#   1. initContainer "checkout" — mounts gitTokenSecret ONLY (no registry Secret, no repo code)
+#   2. initContainer "warm"     — mounts ZERO Secrets (runs Bazel/toolchain warmup safely)
+#   3. container "publish"      — mounts registryPushSecret ONLY (executes ZERO repo code)
+seedBuilder:
+  enabled: false
+  schedule: "*/15 * * * *"
+  # Layer 1 OCI base image containing git, bazel (or your toolchain), and CI runner binary.
+  baseImage: ""
+  gitUrl: ""
+  gitRef: main
+  # Optional Secret containing key `token` for private git repos (never written to .git/config).
+  gitTokenSecret: ""
+  gitTokenKey: token
+  gitUsername: x-access-token
+  # Target OCI repository for Layer 3 (e.g. ghcr.io/org/repo/bazel-seed or registry.internal/seed).
+  targetRepo: ""
+  targetTag: main
+  cacheRepo: ""
+  # Optional Kubernetes dockerconfigjson Secret with push access to targetRepo.
+  registryPushSecret: ""
+  insecureRegistry: false
+  lockFiles:
+    - .bazelversion
+    - MODULE.bazel
+    - MODULE.bazel.lock
+  warmTargets: ""
+  prefetchTargets: ""
+  preLayer2Cmd: ""
+  warmCmd: ""
+  preLayer3Cmd: ""
+  pruneSubdir: repo-cache
+  pruneMaxBytes: 262144
+  maxLayerMB: 950
+  minAge: "0s"
+  cacheSchema: v1
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "4"
+      memory: 6Gi
 
 # Optional network policies.
 # Modes:
@@ -147,32 +200,36 @@ seedRefresh:
 #   - "cilium":     Cilium cilium.io/v2 CiliumNetworkPolicy (FQDN-aware Egress + Ingress).
 networkPolicy:
   mode: none
-  # Namespace where Agent Substrate control plane components run (ate-api-server, atenet-router, atenet-egress).
   substrateNamespace: ate-system
-  # Emit an ingress policy allowing the controller (and seedRefresh) to reach app=ate-api-server:443.
+  # Emit an ingress policy allowing controller & seedRefresh pods to reach app=ate-api-server:443.
   allowSubstrateApiIngress: true
-  # Optional selectors restricting who can scrape the controller's metrics port (empty = allow from any pod).
+  # Optional selectors restricting who can scrape the controller's metrics port (empty = any pod).
   metricsIngress:
     namespaceSelector: {}
     podSelector: {}
-  # Standard Kubernetes NetworkPolicy settings (mode: "kubernetes").
+  # Optional selectors restricting who can call the webhook API (empty = any pod; restrict in prod).
+  webhookIngress:
+    namespaceSelector: {}
+    podSelector: {}
   kubernetes:
     dnsNamespaceLabels:
       kubernetes.io/metadata.name: kube-system
-    # CIDR blocks allowed for outbound HTTPS (port 443) to CI control planes / OCI registries.
-    # Default allows any public/private IPv4 endpoint on 443; tighten for air-gapped or proxy clusters.
     egressHttpsCIDRs:
       - cidr: 0.0.0.0/0
-    # Optional raw networking.k8s.io/v1 NetworkPolicyIngressRule / NetworkPolicyEgressRule lists.
     extraIngress: []
     extraEgress: []
-  # CiliumNetworkPolicy settings (mode: "cilium").
   cilium:
     dnsHostnames:
       - api.github.com
     dnsPatterns:
       - "*.actions.githubusercontent.com"
-    # Optional raw cilium.io/v2 ingress / egress rules appended to the controller policy.
+    # Additional FQDNs allowed from seedBuilder CronJob pods (git host, OCI registry, Bazel mirrors).
+    seedBuilderDnsHostnames:
+      - github.com
+      - ghcr.io
+      - pkg-containers.githubusercontent.com
+      - bcr.bazel.build
+    seedBuilderDnsPatterns: []
     extraIngress: []
     extraEgress: []
 

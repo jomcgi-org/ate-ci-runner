@@ -1,5 +1,7 @@
-// Package refresh resolves a mutable seed OCI image tag to its immutable digest and
-// performs blue/green golden-snapshot ActorTemplate rollovers on Agent Substrate.
+// Package refresh resolves a mutable seed OCI image tag to its immutable digest via
+// google/go-containerregistry and performs blue/green golden-snapshot ActorTemplate
+// rollovers directly over Agent Substrate's gRPC Control API (zero kubectl-ate binary
+// and zero Kubernetes API RBAC required).
 package refresh
 
 import (
@@ -10,47 +12,49 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
-)
 
-const manifestAccept = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/jomcgi-org/ate-ci-runner/pkg/ateapi"
+)
 
 var digestRe = regexp.MustCompile(`^sha256:([0-9a-f]{64})$`)
 
-// ErrImageNotPublished indicates the registry returned HTTP 404 for the target tag.
+// ErrImageNotPublished indicates the OCI registry returned HTTP 404 for the target tag.
 var ErrImageNotPublished = errors.New("seed image not published")
 
-// Config configures the golden-snapshot reconciler.
+// Config configures the golden-snapshot gRPC reconciler.
 type Config struct {
-	ATEBin               string
-	ATEEndpoint          string
-	ATETokenFile         string
 	DockerConfigFile     string
-	WorkDir              string
+	InsecureRegistry     bool
 	RegistryHost         string
 	ImageRepo            string
 	ImageTag             string
 	Atespace             string
+	PoolNamespace        string
+	PoolName             string
 	WorkloadLabel        string
-	TemplatePrefix       string
 	GoldenTemplatePrefix string
 	BridgeEditor         string
 	ContainerName        string
 	ContainerCommand     []string
 	ContainerEnv         map[string]string
-	CPUMillicores        int
+	CPUMillicores        int64
 	MemoryBytes          int64
-	WakeupProbeTimeoutS  int
+	WakeupProbeTimeoutS  int32
 	WorkerWait           time.Duration
 	SeedWait             time.Duration
 	PollInterval         time.Duration
@@ -60,16 +64,12 @@ type Config struct {
 // DefaultConfig returns sensible defaults for golden-snapshot seed refreshes.
 func DefaultConfig() Config {
 	return Config{
-		ATEBin:               "/cli/ko-app/kubectl-ate",
-		ATEEndpoint:          "api.ate-system.svc:443",
-		ATETokenFile:         "/var/run/ate/token",
-		DockerConfigFile:     "/var/run/registry/.dockerconfigjson",
-		WorkDir:              "/tmp",
 		RegistryHost:         "ghcr.io",
 		ImageTag:             "main",
 		Atespace:             "ci-runners",
+		PoolNamespace:        "substrate-ci-runners",
+		PoolName:             "ci-runners",
 		WorkloadLabel:        "ci-runners",
-		TemplatePrefix:       "ci-runner-",
 		GoldenTemplatePrefix: "ci-runner-gs-",
 		ContainerName:        "runner",
 		ContainerCommand:     []string{"/usr/local/bin/ate-ci-runner", "agent"},
@@ -82,288 +82,235 @@ func DefaultConfig() Config {
 	}
 }
 
-// CLIRunner executes kubectl-ate subcommands (injectable for tests).
-type CLIRunner interface {
-	Run(ctx context.Context, args ...string) (stdout, stderr string, exitCode int, err error)
-}
+// DigestResolver resolves an OCI reference to its immutable sha256 digest (injectable for tests).
+type DigestResolver func(ctx context.Context) (string, error)
 
-type execRunner struct {
-	bin       string
-	endpoint  string
-	tokenFile string
-}
-
-func (r execRunner) Run(ctx context.Context, args ...string) (string, string, int, error) {
-	full := append([]string{"--endpoint", r.endpoint, "--token-file", r.tokenFile, "--preview"}, args...)
-	cmd := exec.CommandContext(ctx, r.bin, full...)
-	var outBuf, errBuf strings.Builder
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	if err == nil {
-		return outBuf.String(), errBuf.String(), 0, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return outBuf.String(), errBuf.String(), exitErr.ExitCode(), nil
-	}
-	return outBuf.String(), errBuf.String(), -1, err
-}
-
-// Reconciler reconciles the active golden-snapshot ActorTemplate against an OCI image tag.
+// Reconciler reconciles the active golden-snapshot ActorTemplate against an OCI image tag
+// directly via Agent Substrate's gRPC Control API.
 type Reconciler struct {
-	cfg        Config
-	httpClient *http.Client
-	cli        CLIRunner
-	logger     *slog.Logger
+	cfg           Config
+	control       ateapi.ControlClient
+	resolveDigest DigestResolver
+	logger        *slog.Logger
 }
 
-// New constructs a Reconciler.
-func New(cfg Config, logger *slog.Logger) *Reconciler {
+// New constructs a gRPC-backed Reconciler.
+func New(cfg Config, conn grpc.ClientConnInterface, logger *slog.Logger) (*Reconciler, error) {
+	if strings.TrimSpace(cfg.ImageRepo) == "" {
+		return nil, errors.New("image repo is required")
+	}
+	if strings.TrimSpace(cfg.Atespace) == "" {
+		return nil, errors.New("atespace is required")
+	}
+	if strings.TrimSpace(cfg.GoldenTemplatePrefix) == "" {
+		return nil, errors.New("golden template prefix is required")
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 3 * time.Second
+	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &Reconciler{
-		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
-		cli: execRunner{
-			bin:       cfg.ATEBin,
-			endpoint:  cfg.ATEEndpoint,
-			tokenFile: cfg.ATETokenFile,
-		},
-		logger: logger,
+	r := &Reconciler{
+		cfg:     cfg,
+		control: ateapi.NewControlClient(conn),
+		logger:  logger,
 	}
+	r.resolveDigest = r.resolveOCIDigest
+	return r, nil
 }
 
-// ReadRegistryBasicAuth reads Basic auth credentials for registryHost from a dockerconfigjson file.
-func ReadRegistryBasicAuth(path, registryHost string) string {
-	data, err := os.ReadFile(path)
+func (r *Reconciler) resolveOCIDigest(ctx context.Context) (string, error) {
+	refStr := fmt.Sprintf("%s/%s:%s", r.cfg.RegistryHost, r.cfg.ImageRepo, r.cfg.ImageTag)
+	var nameOpts []name.Option
+	if r.cfg.InsecureRegistry {
+		nameOpts = append(nameOpts, name.Insecure)
+	}
+	ref, err := name.ParseReference(refStr, nameOpts...)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("parse image ref %q: %w", refStr, err)
 	}
-	var cfg struct {
-		Auths map[string]struct {
-			Auth     string `json:"auth"`
-			Username string `json:"username"`
-			Password string `json:"password"`
-		} `json:"auths"`
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return ""
-	}
-	for _, host := range []string{registryHost, "https://" + registryHost, "https://" + registryHost + "/v2/"} {
-		entry, ok := cfg.Auths[host]
-		if !ok {
-			continue
-		}
-		if entry.Auth != "" {
-			return "Basic " + entry.Auth
-		}
-		if entry.Username != "" && entry.Password != "" {
-			raw := entry.Username + ":" + entry.Password
-			return "Basic " + base64.StdEncoding.EncodeToString([]byte(raw))
-		}
-	}
-	return ""
-}
 
-// ResolveImageDigest resolves registry/repo:tag to its immutable sha256 digest via OCI Registry v2.
-func (r *Reconciler) ResolveImageDigest(ctx context.Context) (string, error) {
-	basicAuth := ReadRegistryBasicAuth(r.cfg.DockerConfigFile, r.cfg.RegistryHost)
-	token, err := r.fetchRegistryToken(ctx, basicAuth)
+	kc, err := loadKeychain(r.cfg.DockerConfigFile)
 	if err != nil {
 		return "", err
 	}
-	manifestURL := fmt.Sprintf("https://%s/v2/%s/manifests/%s", r.cfg.RegistryHost, r.cfg.ImageRepo, r.cfg.ImageTag)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+	desc, err := remote.Head(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(kc))
 	if err != nil {
-		return "", err
+		var terr *transport.Error
+		if errors.As(err, &terr) && terr.StatusCode == http.StatusNotFound {
+			return "", fmt.Errorf("%w: %s", ErrImageNotPublished, refStr)
+		}
+		return "", fmt.Errorf("resolve OCI digest for %s: %w", refStr, err)
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	req.Header.Set("Accept", manifestAccept)
-
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("fetch manifest: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode == http.StatusNotFound {
-		return "", fmt.Errorf("%w: %s/%s:%s", ErrImageNotPublished, r.cfg.RegistryHost, r.cfg.ImageRepo, r.cfg.ImageTag)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("manifest fetch HTTP %d for %s:%s", resp.StatusCode, r.cfg.ImageRepo, r.cfg.ImageTag)
-	}
-
-	digest := strings.TrimSpace(resp.Header.Get("Docker-Content-Digest"))
-	if digest == "" {
-		sum := sha256.Sum256(body)
-		digest = "sha256:" + hex.EncodeToString(sum[:])
-	}
+	digest := desc.Digest.String()
 	if !digestRe.MatchString(digest) {
 		return "", fmt.Errorf("invalid digest from registry: %q", digest)
 	}
 	return digest, nil
 }
 
-func (r *Reconciler) fetchRegistryToken(ctx context.Context, basicAuth string) (string, error) {
-	q := url.Values{}
-	q.Set("scope", fmt.Sprintf("repository:%s:pull", r.cfg.ImageRepo))
-	tokenURL := fmt.Sprintf("https://%s/token?%s", r.cfg.RegistryHost, q.Encode())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Accept", "application/json")
-	if basicAuth != "" {
-		req.Header.Set("Authorization", basicAuth)
-	}
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("registry token request: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("registry token HTTP %d", resp.StatusCode)
-	}
-	var payload struct {
-		Token       string `json:"token"`
-		AccessToken string `json:"access_token"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return "", fmt.Errorf("decode registry token: %w", err)
-	}
-	tok := payload.Token
-	if tok == "" {
-		tok = payload.AccessToken
-	}
-	if tok == "" {
-		return "", errors.New("registry token response omitted token")
-	}
-	return tok, nil
-}
-
-// BuildTemplate builds the protojson ActorTemplate document for a digest-pinned golden snapshot.
-func BuildTemplate(cfg Config, digest string) (map[string]any, string, error) {
-	m := digestRe.FindStringSubmatch(digest)
-	if m == nil {
-		return nil, "", fmt.Errorf("invalid digest %q", digest)
-	}
-	name := cfg.GoldenTemplatePrefix + m[1][:12]
-	image := fmt.Sprintf("%s/%s@%s", cfg.RegistryHost, cfg.ImageRepo, digest)
-
+// TemplateFingerprint computes a deterministic 12-hex-char fingerprint covering the full
+// ActorTemplate specification and immutable image digest (M1).
+func TemplateFingerprint(cfg Config, digest string) string {
 	envKeys := make([]string, 0, len(cfg.ContainerEnv))
 	for k := range cfg.ContainerEnv {
 		envKeys = append(envKeys, k)
 	}
 	sort.Strings(envKeys)
-	envList := []map[string]string{
-		{"name": "HOME", "value": "/tmp"},
-		{"name": "NODE_EXTRA_CA_CERTS", "value": "/etc/substrate/ca/egress-mitm.crt"},
+	envPairs := make([]string, 0, len(envKeys))
+	for _, k := range envKeys {
+		envPairs = append(envPairs, k+"="+cfg.ContainerEnv[k])
+	}
+	canonical, _ := json.Marshal(struct {
+		Image        string   `json:"image"`
+		Workload     string   `json:"workload"`
+		Container    string   `json:"container"`
+		Command      []string `json:"command"`
+		Env          []string `json:"env"`
+		CPU          int64    `json:"cpu"`
+		Memory       int64    `json:"memory"`
+		WakeupSecond int32    `json:"wakeup_s"`
+	}{
+		Image:        fmt.Sprintf("%s/%s@%s", cfg.RegistryHost, cfg.ImageRepo, digest),
+		Workload:     cfg.WorkloadLabel,
+		Container:    cfg.ContainerName,
+		Command:      cfg.ContainerCommand,
+		Env:          envPairs,
+		CPU:          cfg.CPUMillicores,
+		Memory:       cfg.MemoryBytes,
+		WakeupSecond: cfg.WakeupProbeTimeoutS,
+	})
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+// BuildTemplate constructs the vanilla Agent Substrate v1.0.1 ActorTemplate proto message.
+func BuildTemplate(cfg Config, digest string) (*ateapi.ActorTemplate, string, error) {
+	if !digestRe.MatchString(digest) {
+		return nil, "", fmt.Errorf("invalid digest %q", digest)
+	}
+	name := cfg.GoldenTemplatePrefix + TemplateFingerprint(cfg, digest)
+	image := fmt.Sprintf("%s/%s@%s", cfg.RegistryHost, cfg.ImageRepo, digest)
+
+	envKeys := make([]string, 0, len(cfg.ContainerEnv))
+	for k := range cfg.ContainerEnv {
+		if k == "HOME" || k == "NODE_EXTRA_CA_CERTS" {
+			continue
+		}
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+
+	envVars := []*ateapi.EnvVar{
+		{Name: "HOME", Value: "/tmp"},
+		{Name: "NODE_EXTRA_CA_CERTS", Value: "/etc/substrate/ca/egress-mitm.crt"},
 	}
 	for _, k := range envKeys {
-		envList = append(envList, map[string]string{"name": k, "value": cfg.ContainerEnv[k]})
+		envVars = append(envVars, &ateapi.EnvVar{Name: k, Value: cfg.ContainerEnv[k]})
 	}
 
-	doc := map[string]any{
-		"metadata": map[string]any{
-			"atespace": cfg.Atespace,
-			"name":     name,
+	tpl := &ateapi.ActorTemplate{
+		Metadata: &ateapi.ResourceMetadata{
+			Atespace: cfg.Atespace,
+			Name:     name,
 		},
-		"workerSelector": map[string]any{
-			"matchLabels": map[string]any{
+		WorkerSelector: &ateapi.Selector{
+			MatchLabels: map[string]string{
 				"workload": cfg.WorkloadLabel,
 			},
 		},
-		"containers": []map[string]any{
+		Containers: []*ateapi.Container{
 			{
-				"name":    cfg.ContainerName,
-				"image":   image,
-				"command": cfg.ContainerCommand,
-				"env":     envList,
-				"volumeMounts": []map[string]any{
+				Name:    cfg.ContainerName,
+				Image:   image,
+				Command: append([]string(nil), cfg.ContainerCommand...),
+				Env:     envVars,
+				VolumeMounts: []*ateapi.VolumeMount{
 					{
-						"name":      "egress-mitm-ca",
-						"mountPath": "/etc/substrate/ca",
+						Name:      "egress-mitm-ca",
+						MountPath: "/etc/substrate/ca",
 					},
 				},
-				"wakeupProbe": map[string]any{
-					"httpGet":        map[string]any{"path": "/healthz", "port": 80},
-					"timeoutSeconds": cfg.WakeupProbeTimeoutS,
+				WakeupProbe: &ateapi.WakeupProbe{
+					HttpGet: &ateapi.HttpGetAction{
+						Path: "/healthz",
+						Port: 80,
+					},
+					TimeoutSeconds: cfg.WakeupProbeTimeoutS,
 				},
 			},
 		},
-		"volumes": []map[string]any{
+		Volumes: []*ateapi.Volume{
 			{
-				"name": "egress-mitm-ca",
-				"systemInfo": map[string]any{
-					"dataSources": []map[string]any{
+				Name: "egress-mitm-ca",
+				SystemInfo: &ateapi.SystemInfoVolumeSource{
+					DataSources: []*ateapi.SystemInfoDataSource{
 						{
-							"trustBundle": map[string]any{
-								"names": []string{"egress-mitm.ate.dev"},
-								"path":  "egress-mitm.crt",
+							TrustBundle: &ateapi.TrustBundleDataSource{
+								Names: []string{"egress-mitm.ate.dev"},
+								Path:  "egress-mitm.crt",
 							},
 						},
 					},
 				},
 			},
 		},
-		"resources": map[string]any{
-			"limits": map[string]any{
-				"cpuMillicores": cfg.CPUMillicores,
-				"memoryBytes":   cfg.MemoryBytes,
+		Resources: &ateapi.ResourceRequirements{
+			Limits: &ateapi.Resources{
+				CpuMillicores: cfg.CPUMillicores,
+				MemoryBytes:   cfg.MemoryBytes,
 			},
 		},
-		"snapshotConfig": map[string]any{
-			"preferredFidelity": "SNAPSHOT_FIDELITY_MEMORY",
-			"goldenSnapshotConfig": map[string]any{
-				"mode": "GOLDEN_SNAPSHOT_MODE_ENABLED",
+		SnapshotConfig: &ateapi.SnapshotConfig{
+			PreferredFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+			GoldenSnapshotConfig: &ateapi.GoldenSnapshotConfig{
+				Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_ENABLED,
 			},
 		},
 	}
-	return doc, name, nil
+	return tpl, name, nil
 }
 
-// GoldenStatus extracts (goldenTagName, errorMessage) from an ActorTemplate JSON object.
-func GoldenStatus(doc map[string]any) (string, string) {
-	st, _ := doc["status"].(map[string]any)
-	gs, _ := st["goldenSnapshotStatus"].(map[string]any)
-	if gs == nil {
+// GoldenStatus extracts (goldenTagName, errorMessage) from an ActorTemplate.
+func GoldenStatus(tpl *ateapi.ActorTemplate) (string, string) {
+	if tpl == nil {
 		return "", ""
 	}
-	tag, _ := gs["goldenTag"].(map[string]any)
-	tagName, _ := tag["name"].(string)
-	errMsg, _ := gs["errorMessage"].(string)
-	return tagName, errMsg
+	gs := tpl.GetStatus().GetGoldenSnapshotStatus()
+	return gs.GetGoldenTag().GetName(), gs.GetErrorMessage()
 }
 
-// SelectStaleForRollover splits stale templates into (pruneNow, retireAfter), keeping at most
-// one newest ready golden-snapshot template alive during blue/green rollover.
-func SelectStaleForRollover(byName map[string]map[string]any, stale []string) ([]string, []string) {
+// SelectStaleForRollover splits stale managed templates into (pruneNow, retireAfter),
+// excluding deleting templates and keeping at most one newest ready golden-snapshot template
+// alive during blue/green rollover (M3).
+func SelectStaleForRollover(byName map[string]*ateapi.ActorTemplate, stale []string) ([]string, []string) {
 	if len(stale) == 0 {
 		return nil, nil
 	}
 	type readyEntry struct {
-		created string
+		created time.Time
 		name    string
 	}
 	var ready []readyEntry
 	for _, name := range stale {
-		doc := byName[name]
-		tag, errMsg := GoldenStatus(doc)
+		tpl := byName[name]
+		if tpl == nil || tpl.GetMetadata().GetDeleteTime() != nil {
+			continue
+		}
+		tag, errMsg := GoldenStatus(tpl)
 		if tag != "" && errMsg == "" {
-			meta, _ := doc["metadata"].(map[string]any)
-			created, _ := meta["createTime"].(string)
-			ready = append(ready, readyEntry{created: created, name: name})
+			ready = append(ready, readyEntry{
+				created: tpl.GetMetadata().GetCreateTime().AsTime(),
+				name:    name,
+			})
 		}
 	}
 	var keep string
 	if len(ready) > 0 {
 		sort.Slice(ready, func(i, j int) bool {
-			if ready[i].created != ready[j].created {
-				return ready[i].created < ready[j].created
+			if !ready[i].created.Equal(ready[j].created) {
+				return ready[i].created.Before(ready[j].created)
 			}
 			return ready[i].name < ready[j].name
 		})
@@ -371,6 +318,10 @@ func SelectStaleForRollover(byName map[string]map[string]any, stale []string) ([
 	}
 	var pruneNow, retireAfter []string
 	for _, name := range stale {
+		tpl := byName[name]
+		if tpl != nil && tpl.GetMetadata().GetDeleteTime() != nil {
+			continue
+		}
 		if name == keep {
 			retireAfter = append(retireAfter, name)
 		} else {
@@ -380,10 +331,10 @@ func SelectStaleForRollover(byName map[string]map[string]any, stale []string) ([
 	return pruneNow, retireAfter
 }
 
-// Run executes one blue/green golden-snapshot reconciliation cycle.
+// Run executes one blue/green golden-snapshot reconciliation cycle via gRPC.
 func (r *Reconciler) Run(ctx context.Context) error {
 	start := time.Now()
-	digest, err := r.ResolveImageDigest(ctx)
+	digest, err := r.resolveDigest(ctx)
 	if err != nil {
 		if errors.Is(err, ErrImageNotPublished) && !r.cfg.RequireImage {
 			r.logger.Info("seed image not yet published; skipping", slog.String("detail", err.Error()))
@@ -392,7 +343,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		return err
 	}
 
-	desiredDoc, desiredName, err := BuildTemplate(r.cfg, digest)
+	desiredTpl, desiredName, err := BuildTemplate(r.cfg, digest)
 	if err != nil {
 		return err
 	}
@@ -411,23 +362,22 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	byName := make(map[string]map[string]any, len(templates))
+	byName := make(map[string]*ateapi.ActorTemplate, len(templates))
 	for _, t := range templates {
-		if meta, ok := t["metadata"].(map[string]any); ok {
-			if name, ok := meta["name"].(string); ok && name != "" {
-				byName[name] = t
-			}
+		if name := t.GetMetadata().GetName(); name != "" {
+			byName[name] = t
 		}
 	}
 	var stale []string
 	for name := range byName {
-		if strings.HasPrefix(name, r.cfg.TemplatePrefix) && name != desiredName {
+		// Manage ONLY templates created under GoldenTemplatePrefix (H4).
+		if strings.HasPrefix(name, r.cfg.GoldenTemplatePrefix) && name != desiredName {
 			stale = append(stale, name)
 		}
 	}
 	sort.Strings(stale)
 
-	if existing, ok := byName[desiredName]; ok {
+	if existing, ok := byName[desiredName]; ok && existing.GetMetadata().GetDeleteTime() == nil {
 		tag, errMsg := GoldenStatus(existing)
 		if tag != "" && errMsg == "" && len(stale) == 0 {
 			r.logger.Info("golden snapshot up to date",
@@ -460,33 +410,43 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		r.logger.Info("pruned excess stale template", slog.String("template", old))
 	}
 
-	if _, ok := byName[desiredName]; !ok {
-		raw, err := json.MarshalIndent(desiredDoc, "", "  ")
-		if err != nil {
-			return err
-		}
-		manifestPath := filepath.Join(r.cfg.WorkDir, desiredName+".json")
-		if err := os.WriteFile(manifestPath, append(raw, '\n'), 0o600); err != nil {
-			return err
-		}
-		if _, err := r.ateOK(ctx, "create", "actor-template", "-f", manifestPath); err != nil {
-			return err
+	if existing, ok := byName[desiredName]; !ok || existing.GetMetadata().GetDeleteTime() != nil {
+		if _, err := r.control.CreateActorTemplate(ctx, &ateapi.CreateActorTemplateRequest{
+			ActorTemplate: desiredTpl,
+		}); err != nil && status.Code(err) != codes.AlreadyExists {
+			return fmt.Errorf("create actor template %s: %w", desiredName, err)
 		}
 		r.logger.Info("created golden-snapshot template", slog.String("template", desiredName))
 	}
 
 	if err := r.waitFor(ctx, "golden snapshot "+desiredName, r.cfg.SeedWait, func() (bool, error) {
-		doc, err := r.getJSON(ctx, "get", "actor-template", desiredName, "-a", r.cfg.Atespace)
+		got, err := r.control.GetActorTemplate(ctx, &ateapi.GetActorTemplateRequest{
+			ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: desiredName},
+		})
 		if err != nil {
 			return false, err
 		}
-		tag, errMsg := GoldenStatus(doc)
+		if got.GetMetadata().GetDeleteTime() != nil {
+			return false, fmt.Errorf("template %s is being deleted", desiredName)
+		}
+		tag, errMsg := GoldenStatus(got)
 		if errMsg != "" {
 			return false, fmt.Errorf("golden snapshot build failed for %s: %s", desiredName, errMsg)
 		}
 		return tag != "", nil
 	}); err != nil {
 		return err
+	}
+
+	// Recheck replacement readiness immediately before retiring previous template (M3).
+	got, err := r.control.GetActorTemplate(ctx, &ateapi.GetActorTemplateRequest{
+		ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: desiredName},
+	})
+	if err != nil {
+		return fmt.Errorf("recheck ready template %s: %w", desiredName, err)
+	}
+	if tag, errMsg := GoldenStatus(got); tag == "" || errMsg != "" || got.GetMetadata().GetDeleteTime() != nil {
+		return fmt.Errorf("replacement template %s not ready before retirement", desiredName)
 	}
 
 	for _, old := range retireAfter {
@@ -505,195 +465,153 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	return nil
 }
 
-func (r *Reconciler) ateOK(ctx context.Context, args ...string) (string, error) {
-	stdout, stderr, code, err := r.cli.Run(ctx, args...)
-	if err != nil {
-		return "", err
-	}
-	if code != 0 {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = strings.TrimSpace(stdout)
-		}
-		return "", fmt.Errorf("kubectl-ate %s: exit %d: %s", strings.Join(args, " "), code, msg)
-	}
-	return stdout, nil
-}
-
-func (r *Reconciler) getJSON(ctx context.Context, args ...string) (map[string]any, error) {
-	out, err := r.ateOK(ctx, append(args, "-o", "json")...)
-	if err != nil {
-		return nil, err
-	}
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
-		return nil, fmt.Errorf("parse JSON from kubectl-ate %s: %w", strings.Join(args, " "), err)
-	}
-	return parsed, nil
-}
-
 func (r *Reconciler) ensureAtespace(ctx context.Context) error {
-	_, _, code, err := r.cli.Run(ctx, "get", "atespace", r.cfg.Atespace, "-o", "json")
-	if err != nil {
-		return err
-	}
-	if code == 0 {
+	_, err := r.control.GetAtespace(ctx, &ateapi.GetAtespaceRequest{
+		Atespace: &ateapi.ObjectRef{Name: r.cfg.Atespace},
+	})
+	if err == nil {
 		return nil
 	}
-	_, err = r.ateOK(ctx, "create", "atespace", r.cfg.Atespace)
-	return err
+	if status.Code(err) != codes.NotFound {
+		return fmt.Errorf("get atespace %s: %w", r.cfg.Atespace, err)
+	}
+	_, err = r.control.CreateAtespace(ctx, &ateapi.CreateAtespaceRequest{
+		Atespace: &ateapi.Atespace{
+			Metadata: &ateapi.ResourceMetadata{Name: r.cfg.Atespace},
+		},
+	})
+	if err != nil && status.Code(err) != codes.AlreadyExists {
+		return fmt.Errorf("create atespace %s: %w", r.cfg.Atespace, err)
+	}
+	return nil
 }
 
 func (r *Reconciler) ensureAccessPolicy(ctx context.Context, member string) error {
-	stdout, stderr, code, err := r.cli.Run(ctx, "get", "access-policy", "-a", r.cfg.Atespace, "-o", "json")
+	atespaceRef := &ateapi.ObjectRef{Name: r.cfg.Atespace}
+	current, err := r.control.GetAtespaceAccessPolicy(ctx, &ateapi.GetAtespaceAccessPolicyRequest{
+		Atespace: atespaceRef,
+		Name:     "default",
+	})
 	if err != nil {
-		return err
-	}
-	var current map[string]any
-	if code == 0 && strings.TrimSpace(stdout) != "" {
-		if err := json.Unmarshal([]byte(stdout), &current); err != nil {
-			return fmt.Errorf("parse access policy: %w", err)
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("get access policy: %w", err)
 		}
-	} else {
-		lower := strings.ToLower(stderr + "\n" + stdout)
-		if !strings.Contains(lower, "not found") && !strings.Contains(lower, "notfound") && !strings.Contains(lower, "has no access policy") {
-			return fmt.Errorf("get access-policy: %s", strings.TrimSpace(stderr))
-		}
+		current = nil
 	}
-
-	manifest, changed := policyWithEditor(current, member)
+	updated, changed := policyWithEditor(current, member)
 	if !changed {
 		return nil
 	}
-	raw, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return err
+	if current == nil {
+		_, err = r.control.CreateAtespaceAccessPolicy(ctx, &ateapi.CreateAtespaceAccessPolicyRequest{
+			Atespace:     atespaceRef,
+			AccessPolicy: updated,
+		})
+	} else {
+		_, err = r.control.UpdateAtespaceAccessPolicy(ctx, &ateapi.UpdateAtespaceAccessPolicyRequest{
+			Atespace:     atespaceRef,
+			AccessPolicy: updated,
+		})
 	}
-	policyPath := filepath.Join(r.cfg.WorkDir, "access-policy-"+r.cfg.Atespace+".json")
-	if err := os.WriteFile(policyPath, append(raw, '\n'), 0o600); err != nil {
-		return err
-	}
-	verb := "create"
-	if current != nil {
-		verb = "update"
-	}
-	_, err = r.ateOK(ctx, verb, "access-policy", "-a", r.cfg.Atespace, "-f", policyPath)
 	return err
 }
 
-func policyWithEditor(current map[string]any, member string) (map[string]any, bool) {
-	type binding struct {
-		Role    string   `json:"role"`
-		Members []string `json:"members"`
-	}
-	var bindings []binding
+func policyWithEditor(current *ateapi.AccessPolicy, member string) (*ateapi.AccessPolicy, bool) {
+	var bindings []*ateapi.Binding
+	foundEditor := false
 	if current != nil {
-		if rawList, ok := current["bindings"].([]any); ok {
-			for _, item := range rawList {
-				bMap, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				role, _ := bMap["role"].(string)
-				if role == "" {
-					continue
-				}
-				var members []string
-				if rawMembers, ok := bMap["members"].([]any); ok {
-					for _, m := range rawMembers {
-						if s, ok := m.(string); ok {
-							members = append(members, s)
-						}
+		for _, b := range current.GetBindings() {
+			members := append([]string(nil), b.GetMembers()...)
+			if b.GetRole() == "editor" {
+				foundEditor = true
+				for _, m := range members {
+					if m == member {
+						return nil, false
 					}
 				}
-				bindings = append(bindings, binding{Role: role, Members: members})
+				members = append(members, member)
 			}
+			bindings = append(bindings, &ateapi.Binding{Role: b.GetRole(), Members: members})
 		}
 	}
-	for i := range bindings {
-		if bindings[i].Role == "editor" {
-			for _, m := range bindings[i].Members {
-				if m == member {
-					return nil, false
-				}
-			}
-			bindings[i].Members = append(bindings[i].Members, member)
-			goto build
-		}
+	if !foundEditor {
+		bindings = append(bindings, &ateapi.Binding{Role: "editor", Members: []string{member}})
 	}
-	bindings = append(bindings, binding{Role: "editor", Members: []string{member}})
-
-build:
-	manifest := map[string]any{"bindings": bindings}
+	meta := &ateapi.ResourceMetadata{Name: "default"}
 	if current != nil {
-		if meta, ok := current["metadata"].(map[string]any); ok {
-			if uid, ok := meta["uid"].(string); ok && uid != "" {
-				manifest["metadata"] = map[string]any{
-					"uid":     uid,
-					"version": meta["version"],
-				}
-			}
-		}
+		meta.Uid = current.GetMetadata().GetUid()
+		meta.Version = current.GetMetadata().GetVersion()
 	}
-	return manifest, true
+	return &ateapi.AccessPolicy{Metadata: meta, Bindings: bindings}, true
 }
 
-func (r *Reconciler) listTemplates(ctx context.Context) ([]map[string]any, error) {
-	data, err := r.getJSON(ctx, "get", "actor-templates", "-a", r.cfg.Atespace)
-	if err != nil {
-		return nil, err
-	}
-	for _, key := range []string{"actorTemplates", "items", "templates"} {
-		if items, ok := data[key].([]any); ok {
-			out := make([]map[string]any, 0, len(items))
-			for _, item := range items {
-				if m, ok := item.(map[string]any); ok {
-					out = append(out, m)
-				}
-			}
-			return out, nil
+func (r *Reconciler) listTemplates(ctx context.Context) ([]*ateapi.ActorTemplate, error) {
+	var all []*ateapi.ActorTemplate
+	var pageToken string
+	for {
+		resp, err := r.control.ListActorTemplates(ctx, &ateapi.ListActorTemplatesRequest{
+			Atespace: r.cfg.Atespace,
+			Options:  &ateapi.ListOptions{PageSize: 200, PageToken: pageToken},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list actor templates: %w", err)
+		}
+		all = append(all, resp.GetActorTemplates()...)
+		pageToken = resp.GetNextPageToken()
+		if pageToken == "" {
+			return all, nil
 		}
 	}
-	return nil, nil
 }
 
 func (r *Reconciler) hasActiveWorker(ctx context.Context) (bool, error) {
-	data, err := r.getJSON(ctx, "get", "workers", "--sandbox-class", "gvisor")
-	if err != nil {
-		return false, err
+	var pageToken string
+	for {
+		resp, err := r.control.ListWorkers(ctx, &ateapi.ListWorkersRequest{
+			Options: &ateapi.ListOptions{PageSize: 200, PageToken: pageToken},
+		})
+		if err != nil {
+			return false, fmt.Errorf("list workers: %w", err)
+		}
+		for _, w := range resp.GetWorkers() {
+			if !matchesWorkerPool(w, r.cfg) {
+				continue
+			}
+			if w.GetStatus().GetState() == ateapi.WorkerState_WORKER_STATE_ACTIVE {
+				return true, nil
+			}
+		}
+		pageToken = resp.GetNextPageToken()
+		if pageToken == "" {
+			return false, nil
+		}
 	}
-	workers, _ := data["workers"].([]any)
-	for _, w := range workers {
-		wm, ok := w.(map[string]any)
-		if !ok {
-			continue
-		}
-		if wm["workerPool"] != r.cfg.WorkloadLabel {
-			continue
-		}
-		if st, ok := wm["status"].(map[string]any); ok && st["state"] == "WORKER_STATE_ACTIVE" {
-			return true, nil
-		}
+}
+
+// matchesWorkerPool checks explicit pool namespace, pool name, and workload label (M2).
+func matchesWorkerPool(w *ateapi.Worker, cfg Config) bool {
+	if cfg.PoolNamespace != "" && w.GetWorkerNamespace() != cfg.PoolNamespace {
+		return false
 	}
-	return false, nil
+	if cfg.PoolName != "" && w.GetWorkerPool() != cfg.PoolName {
+		return false
+	}
+	if cfg.WorkloadLabel != "" && w.GetLabels()["workload"] != cfg.WorkloadLabel {
+		return false
+	}
+	return true
 }
 
 func (r *Reconciler) deleteTemplate(ctx context.Context, name string) error {
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
-		stdout, stderr, code, err := r.cli.Run(ctx, "delete", "actor-template", name, "-a", r.cfg.Atespace)
-		if err != nil {
-			return err
-		}
-		if code == 0 {
+		_, err := r.control.DeleteActorTemplate(ctx, &ateapi.DeleteActorTemplateRequest{
+			ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: name},
+		})
+		if err == nil || status.Code(err) == codes.NotFound {
 			return nil
 		}
-		combined := stderr + "\n" + stdout
-		if strings.Contains(strings.ToLower(combined), "not found") || strings.Contains(combined, "NotFound") {
-			return nil
-		}
-		transient := strings.Contains(combined, "another operation is in progress") || strings.Contains(combined, "code = Aborted")
-		if transient && time.Now().Before(deadline) {
+		if status.Code(err) == codes.Aborted && time.Now().Before(deadline) {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -701,7 +619,7 @@ func (r *Reconciler) deleteTemplate(ctx context.Context, name string) error {
 			}
 			continue
 		}
-		return fmt.Errorf("delete actor-template %s: %s", name, strings.TrimSpace(combined))
+		return fmt.Errorf("delete actor-template %s: %w", name, err)
 	}
 }
 
@@ -724,4 +642,65 @@ func (r *Reconciler) waitFor(ctx context.Context, what string, limit time.Durati
 		case <-time.After(r.cfg.PollInterval):
 		}
 	}
+}
+
+type explicitKeychain struct {
+	auths map[string]authn.AuthConfig
+}
+
+func loadKeychain(dockerConfigPath string) (authn.Keychain, error) {
+	if strings.TrimSpace(dockerConfigPath) == "" {
+		return &explicitKeychain{}, nil
+	}
+	raw, err := os.ReadFile(dockerConfigPath)
+	if err != nil {
+		return nil, fmt.Errorf("read docker config %s: %w", dockerConfigPath, err)
+	}
+	var doc struct {
+		Auths map[string]struct {
+			Auth     string `json:"auth"`
+			Username string `json:"username"`
+			Password string `json:"password"`
+		} `json:"auths"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse docker config %s: %w", dockerConfigPath, err)
+	}
+	kc := &explicitKeychain{auths: make(map[string]authn.AuthConfig, len(doc.Auths))}
+	for rawKey, entry := range doc.Auths {
+		key := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rawKey), "https://"), "http://")
+		key = strings.TrimSuffix(key, "/v2/")
+		key = strings.TrimSuffix(key, "/")
+		cfg := authn.AuthConfig{Username: entry.Username, Password: entry.Password}
+		if entry.Auth != "" && cfg.Username == "" {
+			dec, err := base64.StdEncoding.DecodeString(entry.Auth)
+			if err != nil {
+				return nil, fmt.Errorf("decode auth for %s: %w", rawKey, err)
+			}
+			if u, p, ok := strings.Cut(string(dec), ":"); ok {
+				cfg.Username, cfg.Password = u, p
+			}
+		}
+		kc.auths[key] = cfg
+	}
+	return kc, nil
+}
+
+func (k *explicitKeychain) Resolve(res authn.Resource) (authn.Authenticator, error) {
+	// Match most-specific repository path first, then registry host (M4).
+	full := res.String()
+	for len(full) > 0 {
+		if cfg, ok := k.auths[full]; ok {
+			return authn.FromConfig(cfg), nil
+		}
+		idx := strings.LastIndex(full, "/")
+		if idx < 0 {
+			break
+		}
+		full = full[:idx]
+	}
+	if cfg, ok := k.auths[res.RegistryStr()]; ok {
+		return authn.FromConfig(cfg), nil
+	}
+	return authn.Anonymous, nil
 }

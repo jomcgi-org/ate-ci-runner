@@ -7,7 +7,7 @@
 ```
 ┌───────────────────────────────────────────────────────────────────────┐
 │  Controller Pod (ate-system)                                          │
-│  - Holds long-lived CI credentials (e.g. GitHub App private key)      │
+│  - Holds long-lived CI credentials (GitHub App key or webhook secret) │
 │  - Zero Kubernetes API RBAC (automountServiceAccountToken: false)     │
 │  - Talks only to: CI API, ate-api-server (gRPC), atenet-router (mTLS) │
 └───────────────────────────────┬───────────────────────────────────────┘
@@ -24,28 +24,53 @@
 └───────────────────────────────────────────────────────────────────────┘
 ```
 
+## Seed builder credential isolation (3-container CronJob)
+
+Because Bazel repository rules (and custom warmup commands) can execute repository-controlled code, the Kubernetes `seedBuilder` CronJob isolates credentials across 3 separate containers:
+
+1. **`initContainer: checkout`** — mounts `gitTokenSecret` **only** (never registry push credentials). Passes git auth via `GIT_CONFIG_*` environment variables (never argv), rewrites a minimal credential-free `.git/config`, and executes no repo code.
+2. **`initContainer: warm`** — mounts **zero Secrets**. Runs `preLayer2Cmd`, `warmCmd`, and `preLayer3Cmd` safely against `/work`. Even compromised repo code cannot read git tokens or registry push credentials.
+3. **`container: publish`** — distroless `ate-ci-runner` image mounting `registryPushSecret` **only** and executing **zero repo code**. Verifies `.git/config` is credential-free before appending OCI layers.
+
+Operators should still point `seedBuilder` only at protected, trusted branches (e.g. `main`) and use narrowly scoped registry push credentials.
+
+## Webhook provider authentication & TLS
+
+When using `provider.type: webhook`:
+
+- **Terminate TLS** at an Ingress / Gateway / service mesh in front of the `ClusterIP` Service, and restrict `networkPolicy.webhookIngress` to trusted caller namespaces/pods.
+- **v1 HMAC-SHA256 signing** (recommended over static Bearer tokens) binds every request to its method, canonical path, timestamp (±5 min window), unique `X-Delivery-Id` (replay-checked), and SHA-256 body digest:
+  ```text
+  canonical = "v1\n" + METHOD + "\n" + PATH + "\n" + X-Timestamp + "\n" + X-Delivery-Id + "\n" + sha256_hex(body)
+  X-Signature-256: sha256=<hex(HMAC-SHA256(secret, canonical))>
+  ```
+
 ## Privilege inventory
 
-- **Controller (`ate-ci-runner serve`)**:
+- **Controller (`ate-ci-runner serve`)**, **Refresher (`ate-ci-runner refresh`)**, and **Seed Builder (`ate-ci-runner seed-build`)**:
   - `runAsNonRoot: true`, `UID/GID 65532`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`.
   - `automountServiceAccountToken: false` — requires **no Kubernetes `Role` or `ClusterRole`**.
-  - Uses projected `serviceAccountToken` scoped solely to `api.ate-system.svc` and rotating `podCertificate` (`podidentity.podcert.ate.dev/identity`) for `atenet-router`.
-- **Seed refresher (`ate-ci-runner refresh`, optional CronJob)**:
-  - Same hardened pod security context (`runAsNonRoot`, read-only rootfs, dropped capabilities).
-  - Resolves seed image tags to immutable `sha256` digests before creating `ActorTemplate` objects.
+  - `serve` and `refresh` authenticate to `ate-api-server` via projected `serviceAccountToken` (`audience: api.ate-system.svc`) and rotating `clusterTrustBundle` (`servicedns.podcert.ate.dev/identity`). `serve` additionally presents a rotating `podCertificate` (`podidentity.podcert.ate.dev/identity`) to `atenet-router`.
 - **Worker pods (`WorkerPool`, optional)**:
   - `automountServiceAccountToken: false`.
-  - Optional Cilium `CiliumNetworkPolicy` restricts ingress to `atenet-router:8443` and egress to `atenet-egress:8443`.
+  - Optional standard `NetworkPolicy` or `CiliumNetworkPolicy` restricts ingress to `atenet-router:8443` and egress to DNS + `atenet-egress:443,8443`.
 
 ## Verifying published artifacts
 
-Every tagged release builds and signs both the multi-arch distroless OCI image (`ko`) and the OCI Helm chart (`helm push`) from GitHub Actions with Sigstore keyless signing, SLSA Build Provenance, and an SPDX SBOM attached as OCI referrers:
+Every tagged `vX.Y.Z` release builds, signs, and attests from GitHub Actions:
+- **Multi-arch controller OCI image**: Sigstore `cosign` signature + **SLSA Build Provenance** + **SPDX SBOM** OCI referrers.
+- **Digest-pinned OCI Helm chart**: Sigstore `cosign` signature + **SLSA Build Provenance** OCI referrer.
 
 ```bash
-# Verify SLSA provenance and SPDX SBOM via GitHub CLI
+# Verify SLSA provenance and SPDX SBOM on the controller image
 gh attestation verify oci://ghcr.io/jomcgi-org/ate-ci-runner@sha256:<digest> \
   --owner jomcgi-org
 
+gh attestation verify oci://ghcr.io/jomcgi-org/ate-ci-runner@sha256:<digest> \
+  --owner jomcgi-org \
+  --predicate-type https://spdx.dev/Document
+
+# Verify SLSA provenance on the OCI Helm chart
 gh attestation verify oci://ghcr.io/jomcgi-org/charts/ate-ci-runner@sha256:<digest> \
   --owner jomcgi-org
 

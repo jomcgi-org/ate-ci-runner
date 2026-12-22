@@ -311,7 +311,6 @@ func (p *Provider) MintBootstrap(ctx context.Context, runnerName string) (provid
 			"RUNNER_ALLOW_RUNASROOT":       "1",
 			"DOTNET_EnableDiagnostics":     "0",
 			"DOTNET_EnableWriteXorExecute": "0",
-			"RUNNER_WORKDIR":               p.cfg.RunnerWorkDir,
 		},
 	}, nil
 }
@@ -395,7 +394,8 @@ type scalerAdapter struct {
 
 func (a *scalerAdapter) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
 	if msg == nil {
-		return nil
+		// Retry any unsatisfied demand (e.g. after HPA adds capacity following ResourceExhausted).
+		return a.handler.HandleEvent(ctx, provider.Event{RetryPending: true})
 	}
 	if len(msg.JobAvailableMessages) > 0 {
 		requestIDs := make([]int64, 0, len(msg.JobAvailableMessages))

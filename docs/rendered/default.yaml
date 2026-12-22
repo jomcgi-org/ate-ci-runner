@@ -43,6 +43,7 @@ metadata:
     app.kubernetes.io/instance: ate-ci-runner
     app.kubernetes.io/version: "0.1.0"
     app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: controller
 spec:
   replicas: 1
   revisionHistoryLimit: 3
@@ -53,11 +54,13 @@ spec:
     matchLabels:
       app.kubernetes.io/name: ate-ci-runner
       app.kubernetes.io/instance: ate-ci-runner
+      app.kubernetes.io/component: controller
   template:
     metadata:
       labels:
         app.kubernetes.io/name: ate-ci-runner
         app.kubernetes.io/instance: ate-ci-runner
+        app.kubernetes.io/component: controller
       annotations:
         checksum/egress: b2386e28fab06bdae7ce22766489b6e7be16a374ae2da741b49b603039bd617a
         prometheus.io/scrape: "true"
@@ -97,9 +100,9 @@ spec:
             - "--router-server-name=atenet-router.ate-system.svc"
             - --ca-file=/var/run/router-ca/trust-bundle.pem
             - --router-cert-file=/var/run/router/credential-bundle.pem
-            - "--atespace=ci-runners"
-            - "--template-prefix=ci-runner-"
-            - "--actor-prefix=ci-runner-"
+            - "--atespace=ate-ci-runner"
+            - "--template-prefix=ate-ci-runner-gs-"
+            - "--actor-prefix=ate-ci-runner-"
             - "--dispatch-mode=dispatch"
             - --egress-config=/etc/ate-ci-runner/egress.yaml
             - "--runner-work-dir=/tmp/runner-work"

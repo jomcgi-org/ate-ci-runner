@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -38,24 +39,59 @@ const (
 	DispatchModeRunJIT DispatchMode = "run-jit"
 )
 
+// ActorInfo describes an actor observed on Agent Substrate.
+type ActorInfo struct {
+	Name       string
+	UID        string
+	CreateTime time.Time
+}
+
+// SpawnResult reports the outcome of spawning a single-use runner actor.
+type SpawnResult struct {
+	UID      string
+	Duration time.Duration
+}
+
 // Runtime is the subset of Agent Substrate control + router operations used by the controller.
 type Runtime interface {
 	ActiveSeedTemplate(ctx context.Context) (string, error)
-	SpawnRunner(ctx context.Context, actorName, templateName string, bootstrap provider.Bootstrap) (time.Duration, error)
-	DeleteRunner(ctx context.Context, actorName string) error
-	ListActiveRunners(ctx context.Context) (active map[string]bool, exited []string, err error)
+	SpawnRunner(ctx context.Context, actorName, templateName string, bootstrap provider.Bootstrap) (SpawnResult, error)
+	DeleteRunner(ctx context.Context, actorName, uid string) error
+	ListActiveRunners(ctx context.Context) (active map[string]ActorInfo, exited []ActorInfo, err error)
 }
 
 // ClientConfig configures Client.
 type ClientConfig struct {
-	Atespace     string
-	TemplatePref string
-	ActorPrefix  string
-	DispatchMode DispatchMode
-	HTTPEgress   []HTTPEgressRule
-	TLSHosts     []string
-	ExtraEnv     map[string]string
-	RBEEndpoint  string
+	Atespace            string
+	TemplatePref        string
+	ActorPrefix         string
+	DispatchMode        DispatchMode
+	HTTPEgress          []HTTPEgressRule
+	TLSHosts            []string
+	ExtraEnv            map[string]string
+	RBEEndpoint         string
+	AllowInsecureRouter bool // only for local httptest unit tests
+}
+
+// ValidateRouterEndpoint enforces HTTPS, a valid host, no userinfo, and a non-empty TLS server name.
+func ValidateRouterEndpoint(routerURL, serverName string) error {
+	u, err := url.Parse(routerURL)
+	if err != nil {
+		return fmt.Errorf("invalid router URL %q: %w", routerURL, err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("router URL %q must use https scheme", routerURL)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("router URL %q must include a host", routerURL)
+	}
+	if u.User != nil {
+		return fmt.Errorf("router URL %q must not embed userinfo", routerURL)
+	}
+	if strings.TrimSpace(serverName) == "" {
+		return errors.New("router TLS server name is required")
+	}
+	return nil
 }
 
 // Client spawns single-use actors from golden-snapshot ActorTemplates on Agent Substrate
@@ -75,7 +111,25 @@ func NewClient(
 	routerTLS *tls.Config,
 	cfg ClientConfig,
 	logger *slog.Logger,
-) *Client {
+) (*Client, error) {
+	if strings.TrimSpace(cfg.Atespace) == "" {
+		return nil, errors.New("substrate atespace is required")
+	}
+	if strings.TrimSpace(cfg.TemplatePref) == "" {
+		return nil, errors.New("substrate template prefix is required")
+	}
+	if strings.TrimSpace(cfg.ActorPrefix) == "" {
+		return nil, errors.New("substrate actor prefix is required")
+	}
+	if !cfg.AllowInsecureRouter {
+		serverName := ""
+		if routerTLS != nil {
+			serverName = routerTLS.ServerName
+		}
+		if err := ValidateRouterEndpoint(routerURL, serverName); err != nil {
+			return nil, err
+		}
+	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
@@ -103,7 +157,7 @@ func NewClient(
 		routerBaseURL: strings.TrimRight(routerURL, "/"),
 		cfg:           cfg,
 		logger:        logger,
-	}
+	}, nil
 }
 
 func (c *Client) listAllActors(ctx context.Context) ([]*ateapi.Actor, error) {
@@ -150,53 +204,32 @@ func (c *Client) listAllActorTemplates(ctx context.Context) ([]*ateapi.ActorTemp
 	}
 }
 
-// ActiveSeedTemplate returns the newest ActorTemplate matching TemplatePref whose golden
-// snapshot is ready (goldenTag set and no errorMessage). Falls back to RUNNING fork seeds
-// if golden templates are absent.
+// ActiveSeedTemplate returns the newest non-deleting ActorTemplate matching TemplatePref
+// whose golden snapshot is ready (goldenTag set and no errorMessage).
 func (c *Client) ActiveSeedTemplate(ctx context.Context) (string, error) {
 	templates, err := c.listAllActorTemplates(ctx)
-	if err != nil && status.Code(errors.Unwrap(err)) != codes.Unimplemented {
+	if err != nil {
 		return "", err
 	}
 	var bestName string
 	var bestTime time.Time
 	for _, tpl := range templates {
-		name := tpl.GetMetadata().GetName()
+		meta := tpl.GetMetadata()
+		name := meta.GetName()
 		if !strings.HasPrefix(name, c.cfg.TemplatePref) {
+			continue
+		}
+		// Exclude templates marked for deletion (M3).
+		if meta.GetDeleteTime() != nil {
 			continue
 		}
 		gs := tpl.GetStatus().GetGoldenSnapshotStatus()
 		if gs.GetGoldenTag().GetName() == "" || gs.GetErrorMessage() != "" {
 			continue
 		}
-		created := tpl.GetMetadata().GetCreateTime().AsTime()
+		created := meta.GetCreateTime().AsTime()
 		if bestName == "" || created.After(bestTime) {
 			bestName = name
-			bestTime = created
-		}
-	}
-	if bestName != "" {
-		return bestName, nil
-	}
-
-	actors, err := c.listAllActors(ctx)
-	if err != nil {
-		return "", err
-	}
-	for _, actor := range actors {
-		if actor.GetStatus().GetFork().GetRole() != ateapi.ForkRole_FORK_ROLE_SEED {
-			continue
-		}
-		if actor.GetStatus().GetState() != ateapi.ActorState_ACTOR_STATE_RUNNING {
-			continue
-		}
-		tpl := actor.GetActorTemplate().GetName()
-		if !strings.HasPrefix(tpl, c.cfg.TemplatePref) {
-			continue
-		}
-		created := actor.GetMetadata().GetCreateTime().AsTime()
-		if bestName == "" || created.After(bestTime) {
-			bestName = tpl
 			bestTime = created
 		}
 	}
@@ -220,25 +253,27 @@ type runJITPayload struct {
 
 // SpawnRunner creates a single-use actor, attaches its EgressPolicy, resumes it from the
 // golden snapshot, and dispatches the ephemeral bootstrap over the mTLS router.
-func (c *Client) SpawnRunner(ctx context.Context, actorName, templateName string, bootstrap provider.Bootstrap) (time.Duration, error) {
+func (c *Client) SpawnRunner(ctx context.Context, actorName, templateName string, bootstrap provider.Bootstrap) (SpawnResult, error) {
 	start := time.Now()
 	actorRef := &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: actorName}
 
-	if _, err := c.control.CreateActor(ctx, &ateapi.CreateActorRequest{
+	created, err := c.control.CreateActor(ctx, &ateapi.CreateActorRequest{
 		Actor: &ateapi.Actor{
 			Metadata:      &ateapi.ResourceMetadata{Atespace: c.cfg.Atespace, Name: actorName},
 			ActorTemplate: &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: templateName},
 		},
-	}); err != nil {
-		return 0, fmt.Errorf("create actor %s: %w", actorName, err)
+	})
+	if err != nil {
+		return SpawnResult{}, fmt.Errorf("create actor %s: %w", actorName, err)
 	}
+	uid := created.GetMetadata().GetUid()
 
 	cleanup := true
 	defer func() {
 		if cleanup {
 			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
-			if err := c.DeleteRunner(delCtx, actorName); err != nil {
+			if err := c.DeleteRunner(delCtx, actorName, uid); err != nil {
 				c.logger.Warn("rollback delete actor failed", slog.String("actor", actorName), slog.String("error", err.Error()))
 			}
 		}
@@ -248,21 +283,21 @@ func (c *Client) SpawnRunner(ctx context.Context, actorName, templateName string
 		Actor:        actorRef,
 		EgressPolicy: c.BuildChildEgressPolicy(),
 	}); err != nil {
-		return 0, fmt.Errorf("create egress policy for %s: %w", actorName, err)
+		return SpawnResult{}, fmt.Errorf("create egress policy for %s: %w", actorName, err)
 	}
 
 	if _, err := c.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{
 		Actor: actorRef,
 	}); err != nil {
-		return 0, fmt.Errorf("resume actor %s: %w", actorName, err)
+		return SpawnResult{}, fmt.Errorf("resume actor %s: %w", actorName, err)
 	}
 
 	if err := c.dispatch(ctx, actorName, bootstrap); err != nil {
-		return 0, fmt.Errorf("dispatch to %s: %w", actorName, err)
+		return SpawnResult{}, fmt.Errorf("dispatch to %s: %w", actorName, err)
 	}
 
 	cleanup = false
-	return time.Since(start), nil
+	return SpawnResult{UID: uid, Duration: time.Since(start)}, nil
 }
 
 func (c *Client) dispatch(ctx context.Context, actorName string, bootstrap provider.Bootstrap) error {
@@ -289,7 +324,7 @@ func (c *Client) dispatch(ctx context.Context, actorName string, bootstrap provi
 		merged := bootstrap
 		merged.RunnerName = actorName
 		if len(c.cfg.ExtraEnv) > 0 || c.cfg.RBEEndpoint != "" {
-			env := make(map[string]string, len(bootstrap.Env)+len(c.cfg.ExtraEnv)+1)
+			env := make(map[string]string, len(bootstrap.Env)+len(c.cfg.ExtraEnv)+2)
 			for k, v := range c.cfg.ExtraEnv {
 				env[k] = v
 			}
@@ -349,11 +384,15 @@ func (c *Client) dispatch(ctx context.Context, actorName string, bootstrap provi
 	return lastErr
 }
 
-// DeleteRunner deletes a runner actor, ignoring NotFound.
-func (c *Client) DeleteRunner(ctx context.Context, actorName string) error {
-	_, err := c.control.DeleteActor(ctx, &ateapi.DeleteActorRequest{
+// DeleteRunner deletes a runner actor using UID precondition when known, ignoring NotFound.
+func (c *Client) DeleteRunner(ctx context.Context, actorName, uid string) error {
+	req := &ateapi.DeleteActorRequest{
 		Actor: &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: actorName},
-	})
+	}
+	if uid != "" {
+		req.Options = &ateapi.DeleteOptions{Uid: uid}
+	}
+	_, err := c.control.DeleteActor(ctx, req)
 	if err != nil && status.Code(err) != codes.NotFound {
 		return fmt.Errorf("delete actor %s: %w", actorName, err)
 	}
@@ -361,34 +400,39 @@ func (c *Client) DeleteRunner(ctx context.Context, actorName string) error {
 }
 
 // ListActiveRunners returns runner actors matching ActorPrefix split into active
-// (RESUMING/RUNNING) and exited (CRASHED/SUSPENDED or fork.exit_time set).
-func (c *Client) ListActiveRunners(ctx context.Context) (map[string]bool, []string, error) {
+// (RESUMING/RUNNING) and exited (CRASHED/SUSPENDED). Callers must exclude newly-created
+// actors still between CreateActor and ResumeActor from reaping.
+func (c *Client) ListActiveRunners(ctx context.Context) (map[string]ActorInfo, []ActorInfo, error) {
 	actors, err := c.listAllActors(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	active := make(map[string]bool)
-	var exited []string
+	active := make(map[string]ActorInfo)
+	var exited []ActorInfo
 	for _, actor := range actors {
-		name := actor.GetMetadata().GetName()
+		meta := actor.GetMetadata()
+		name := meta.GetName()
 		if !strings.HasPrefix(name, c.cfg.ActorPrefix) {
 			continue
 		}
-		st := actor.GetStatus()
-		if st.GetFork().GetRole() == ateapi.ForkRole_FORK_ROLE_SEED {
+		if meta.GetDeleteTime() != nil {
 			continue
 		}
-		state := st.GetState()
+		state := actor.GetStatus().GetState()
 		if state == ateapi.ActorState_ACTOR_STATE_DELETING {
 			continue
 		}
-		if st.GetFork().GetExitTime() != nil ||
-			state == ateapi.ActorState_ACTOR_STATE_CRASHED ||
+		info := ActorInfo{
+			Name:       name,
+			UID:        meta.GetUid(),
+			CreateTime: meta.GetCreateTime().AsTime(),
+		}
+		if state == ateapi.ActorState_ACTOR_STATE_CRASHED ||
 			state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
-			exited = append(exited, name)
+			exited = append(exited, info)
 			continue
 		}
-		active[name] = true
+		active[name] = info
 	}
 	return active, exited, nil
 }

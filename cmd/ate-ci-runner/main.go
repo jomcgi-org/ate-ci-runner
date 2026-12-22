@@ -20,7 +20,9 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/controller"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/webhook"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/refresh"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/seedbuild"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 )
 
@@ -39,8 +41,12 @@ func main() {
 		err = runServe(os.Args[2:], logger)
 	case "agent":
 		err = runAgent(os.Args[2:], logger)
+	case "seed-build":
+		err = runSeedBuild(os.Args[2:], logger)
 	case "refresh":
 		err = runRefresh(os.Args[2:], logger)
+	case "copy-self":
+		err = runCopySelf(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Println(version)
 		return
@@ -63,10 +69,11 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `ate-ci-runner %s — ephemeral sandboxed CI runners on Agent Substrate
 
 Usage:
-  ate-ci-runner serve    [flags]   Run the CI runner controller (bridges a CI provider to Substrate)
-  ate-ci-runner agent    [flags]   Run the in-sandbox golden-snapshot actor entrypoint
-  ate-ci-runner refresh  [flags]   Reconcile a seed OCI tag to a blue/green golden ActorTemplate
-  ate-ci-runner version            Print version
+  ate-ci-runner serve       [flags]   Run the CI runner controller (github or webhook provider)
+  ate-ci-runner agent       [flags]   Run the in-sandbox golden-snapshot actor entrypoint
+  ate-ci-runner seed-build  [flags]   Build and push a 3-layer warm seed OCI image (no Docker needed)
+  ate-ci-runner refresh     [flags]   Reconcile a seed OCI tag to a blue/green golden ActorTemplate
+  ate-ci-runner version               Print version
 `, version)
 }
 
@@ -74,13 +81,14 @@ func runServe(args []string, logger *slog.Logger) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 
 	var (
-		providerName     = fs.String("provider", "github", "CI provider implementation (currently: github)")
+		providerName     = fs.String("provider", "github", "CI provider implementation (github or webhook)")
 		ghURL            = fs.String("github-url", "", "GitHub repository or organization URL for scale set registration")
 		ghName           = fs.String("github-name", "", "GitHub Actions runner scale set name")
 		ghGroup          = fs.String("github-runner-group", "default", "GitHub Actions runner group name")
 		ghLabelsCSV      = fs.String("github-labels", "", "Comma-separated runner labels (defaults to --github-name)")
-		ghSecretDir      = fs.String("github-secret-dir", "/var/run/ci-secret", "Directory holding GitHub App or PAT secret files")
+		ghSecretDir      = fs.String("github-secret-dir", "/var/run/ci-secret", "Directory holding provider secret files")
 		ghRunnerBinary   = fs.String("github-runner-binary", github.DefaultRunnerBinary, "Path to Runner.Listener inside the seed image")
+		webhookAddr      = fs.String("webhook-addr", ":8080", "Listen address for the neutral webhook provider HTTP API")
 		minRunners       = fs.Int("min-runners", 0, "Minimum warm idle runners")
 		maxRunners       = fs.Int("max-runners", 4, "Maximum concurrent ephemeral runners")
 		runnersPerWorker = fs.Int("runners-per-worker", 2, "Concurrent runner actors that fit per Substrate worker pod (for HPA demand metric)")
@@ -106,6 +114,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		metricsAddr      = fs.String("metrics-addr", ":9090", "Listen address for /healthz, /readyz, and /metrics")
 		reapInterval     = fs.Duration("reap-interval", 30*time.Second, "Interval between background exited-actor sweeps")
 		spawnTimeout     = fs.Duration("spawn-timeout", 60*time.Second, "Per-runner spawn timeout")
+		deleteOnShutdown = fs.Bool("delete-on-shutdown", false, "Delete running runner actors when the controller exits (default false to keep active CI jobs running across rollouts)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -153,8 +162,18 @@ func runServe(args []string, logger *slog.Logger) error {
 		if err != nil {
 			return err
 		}
+	case "webhook":
+		var err error
+		prov, err = webhook.New(webhook.Config{
+			ListenAddr:    *webhookAddr,
+			SecretDir:     *ghSecretDir,
+			RunnerWorkDir: *runnerWorkDir,
+		}, logger.With("provider", "webhook"), metrics.SetReady)
+		if err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("unsupported provider %q (supported: github)", *providerName)
+		return fmt.Errorf("unsupported provider %q (supported: github, webhook)", *providerName)
 	}
 
 	egressCfg, err := loadEgressConfig(*egressConfigFile, splitCSV(*egressPresetsCSV), splitCSV(*egressHostsCSV), *rbeService)
@@ -177,7 +196,7 @@ func runServe(args []string, logger *slog.Logger) error {
 	}
 	defer conn.Close()
 
-	rt := substrate.NewClient(conn, *routerURL, tlsSrc.Config(*routerServerName, true), substrate.ClientConfig{
+	rt, err := substrate.NewClient(conn, *routerURL, tlsSrc.Config(*routerServerName, true), substrate.ClientConfig{
 		Atespace:     *atespace,
 		TemplatePref: *templatePrefix,
 		ActorPrefix:  *actorPrefix,
@@ -186,6 +205,9 @@ func runServe(args []string, logger *slog.Logger) error {
 		TLSHosts:     tlsHosts,
 		RBEEndpoint:  *rbeEndpoint,
 	}, logger.With("component", "substrate"))
+	if err != nil {
+		return fmt.Errorf("create substrate client: %w", err)
+	}
 
 	ctrl := controller.New(controller.Config{
 		MinRunners:       *minRunners,
@@ -193,6 +215,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		RunnersPerWorker: *runnersPerWorker,
 		ActorPrefix:      *actorPrefix,
 		SpawnTimeout:     *spawnTimeout,
+		DeleteOnShutdown: *deleteOnShutdown,
 	}, prov, rt, metrics, logger.With("component", "controller"))
 	defer func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -286,32 +309,109 @@ func parseEnvPairs(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
+func runSeedBuild(args []string, logger *slog.Logger) error {
+	cfg := seedbuild.DefaultConfig()
+	var phaseStr string
+	var lockFilesCSV string
+	var entrypointCSV string
+	var maxLayerMB int64 = 950
+	fs := flag.NewFlagSet("seed-build", flag.ContinueOnError)
+	fs.StringVar(&phaseStr, "phase", string(seedbuild.PhaseAll), "Build phase: all, checkout, warm, or publish")
+	fs.StringVar(&cfg.WorkDir, "work-dir", "", "Shared scratch directory (required for split checkout/warm/publish phases)")
+	fs.StringVar(&cfg.GitURL, "git-url", "", "Git repository URL to clone")
+	fs.StringVar(&cfg.GitRef, "git-ref", cfg.GitRef, "Git branch or ref to track")
+	fs.StringVar(&cfg.GitUsername, "git-username", cfg.GitUsername, "Git HTTP username when --git-token-file is set")
+	fs.StringVar(&cfg.GitTokenFile, "git-token-file", "", "Optional path to a git access token (never written to .git/config)")
+	fs.StringVar(&cfg.BaseImage, "base-image", "", "Layer 1 OCI base image reference")
+	fs.StringVar(&cfg.TargetRepo, "target-repo", "", "Target OCI repository for Layer 3 (e.g. ghcr.io/org/repo/seed)")
+	fs.StringVar(&cfg.TargetTag, "target-tag", cfg.TargetTag, "Target mutable OCI tag")
+	fs.StringVar(&cfg.CacheRepo, "cache-repo", "", "Optional Layer 2 cache OCI repository (defaults to <target-repo>-cache)")
+	fs.StringVar(&cfg.DockerConfigFile, "docker-config-file", "", "Optional Kubernetes .dockerconfigjson path for registry auth")
+	fs.BoolVar(&cfg.InsecureRegistry, "insecure-registry", false, "Allow HTTP registries (local/in-cluster only)")
+	fs.StringVar(&cfg.WorkspaceMount, "workspace-mount", cfg.WorkspaceMount, "In-image workspace path")
+	fs.StringVar(&cfg.CacheMount, "cache-mount", cfg.CacheMount, "In-image cache path")
+	fs.StringVar(&lockFilesCSV, "lock-files", strings.Join(cfg.LockFiles, ","), "Comma-separated lockfiles hashed for Layer 2 cache key")
+	fs.StringVar(&cfg.WarmTargets, "warm-targets", "", "Warm target spec recorded in image labels and WARM_TARGETS env")
+	fs.StringVar(&cfg.PrefetchTargets, "prefetch-targets", "", "Prefetch target spec exposed as PREFETCH_TARGETS env")
+	fs.StringVar(&cfg.PreLayer2Cmd, "pre-layer2-cmd", "", "Optional shell hook before --warm-cmd")
+	fs.StringVar(&cfg.WarmCmd, "warm-cmd", "", "Optional shell command populating $SEED_CACHE_DIR for Layer 2")
+	fs.StringVar(&cfg.PreLayer3Cmd, "pre-layer3-cmd", "", "Optional shell hook before packing Layer 3")
+	fs.StringVar(&cfg.PruneSubdir, "prune-subdir", cfg.PruneSubdir, "Subdirectory inside cache to prune large duplicate archives")
+	fs.Int64Var(&cfg.PruneMaxBytes, "prune-max-bytes", cfg.PruneMaxBytes, "Prune files larger than this byte threshold (0 disables)")
+	fs.StringVar(&entrypointCSV, "entrypoint", "", "Comma-separated OCI entrypoint override")
+	fs.StringVar(&cfg.CacheSchema, "cache-schema", cfg.CacheSchema, "Layer 2 cache schema version token")
+	fs.Int64Var(&maxLayerMB, "max-layer-mb", maxLayerMB, "Maximum uncompressed tar stream size in MiB (0 disables)")
+	fs.DurationVar(&cfg.MinAge, "min-age", 0, "Minimum time between source-only rebuilds (lockfile/base changes always bypass)")
+	fs.BoolVar(&cfg.ForceRebuild, "force", false, "Force rebuild even if revision matches published tag")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg.Phase = seedbuild.Phase(phaseStr)
+	if lockFilesCSV != "" {
+		cfg.LockFiles = splitCSV(lockFilesCSV)
+	}
+	if entrypointCSV != "" {
+		cfg.Entrypoint = splitCSV(entrypointCSV)
+	}
+	cfg.MaxLayerBytes = maxLayerMB * 1024 * 1024
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	b, err := seedbuild.New(cfg, logger.With("component", "seed-build"))
+	if err != nil {
+		return err
+	}
+	res, err := b.Run(ctx)
+	if err != nil {
+		return err
+	}
+	logger.Info("seed-build finished",
+		slog.Bool("skipped", res.Skipped),
+		slog.String("reason", res.SkipReason),
+		slog.String("revision", res.Revision),
+		slog.String("digest", res.Digest),
+	)
+	return nil
+}
+
 func runRefresh(args []string, logger *slog.Logger) error {
 	cfg := refresh.DefaultConfig()
-	var commandCSV string
-	var envPairs envSliceFlag
+	var (
+		ateEndpoint   string
+		ateServerName string
+		ateTokenFile  string
+		caFile        string
+		commandCSV    string
+		wakeupSec     int
+		envPairs      envSliceFlag
+	)
 	fs := flag.NewFlagSet("refresh", flag.ContinueOnError)
-	fs.StringVar(&cfg.ATEBin, "ate-bin", cfg.ATEBin, "Path to kubectl-ate binary")
-	fs.StringVar(&cfg.ATEEndpoint, "ate-endpoint", cfg.ATEEndpoint, "Substrate ate-api-server host:port")
-	fs.StringVar(&cfg.ATETokenFile, "ate-token-file", cfg.ATETokenFile, "Projected ServiceAccount token path")
-	fs.StringVar(&cfg.DockerConfigFile, "docker-config-file", cfg.DockerConfigFile, "Optional dockerconfigjson path for private registries")
+	fs.StringVar(&ateEndpoint, "ate-api-endpoint", "api.ate-system.svc:443", "Substrate ate-api-server host:port")
+	fs.StringVar(&ateServerName, "ate-api-server-name", "api.ate-system.svc", "TLS server name for ate-api-server")
+	fs.StringVar(&ateTokenFile, "ate-api-token-file", "/var/run/ate/token", "Projected ServiceAccount token path")
+	fs.StringVar(&caFile, "ca-file", "/var/run/router-ca/trust-bundle.pem", "Rotating servicedns CA trust bundle PEM path")
+	fs.StringVar(&cfg.DockerConfigFile, "docker-config-file", "", "Optional dockerconfigjson path for private registries")
+	fs.BoolVar(&cfg.InsecureRegistry, "insecure-registry", false, "Allow HTTP registries (local/in-cluster only)")
 	fs.StringVar(&cfg.RegistryHost, "registry", cfg.RegistryHost, "OCI registry host")
 	fs.StringVar(&cfg.ImageRepo, "image-repo", cfg.ImageRepo, "OCI repository path (e.g. org/repo/seed)")
 	fs.StringVar(&cfg.ImageTag, "image-tag", cfg.ImageTag, "Mutable OCI tag to track")
 	fs.StringVar(&cfg.Atespace, "atespace", cfg.Atespace, "Substrate atespace")
+	fs.StringVar(&cfg.PoolNamespace, "pool-namespace", cfg.PoolNamespace, "Substrate WorkerPool namespace")
+	fs.StringVar(&cfg.PoolName, "pool-name", cfg.PoolName, "Substrate WorkerPool name")
 	fs.StringVar(&cfg.WorkloadLabel, "workload", cfg.WorkloadLabel, "WorkerPool workload label")
-	fs.StringVar(&cfg.TemplatePrefix, "template-prefix", cfg.TemplatePrefix, "Prefix for managed ActorTemplates")
-	fs.StringVar(&cfg.GoldenTemplatePrefix, "golden-template-prefix", cfg.GoldenTemplatePrefix, "Prefix for golden-snapshot ActorTemplates")
+	fs.StringVar(&cfg.GoldenTemplatePrefix, "golden-template-prefix", cfg.GoldenTemplatePrefix, "Prefix for managed golden-snapshot ActorTemplates")
 	fs.StringVar(&cfg.BridgeEditor, "bridge-editor", cfg.BridgeEditor, "Principal granted editor access on atespace (optional)")
 	fs.StringVar(&commandCSV, "command", "", "Comma-separated container command override")
 	fs.Var(&envPairs, "env", "Container environment variable KEY=VALUE passed into the golden-snapshot ActorTemplate (repeatable)")
-	fs.IntVar(&cfg.CPUMillicores, "cpu-millicores", cfg.CPUMillicores, "Actor CPU limit in millicores")
+	fs.Int64Var(&cfg.CPUMillicores, "cpu-millicores", cfg.CPUMillicores, "Actor CPU limit in millicores")
 	fs.Int64Var(&cfg.MemoryBytes, "memory-bytes", cfg.MemoryBytes, "Actor memory limit in bytes")
-	fs.IntVar(&cfg.WakeupProbeTimeoutS, "wakeup-timeout-seconds", cfg.WakeupProbeTimeoutS, "Golden snapshot wakeupProbe timeout")
+	fs.IntVar(&wakeupSec, "wakeup-timeout-seconds", int(cfg.WakeupProbeTimeoutS), "Golden snapshot wakeupProbe timeout")
 	fs.BoolVar(&cfg.RequireImage, "require-image", cfg.RequireImage, "Fail if the seed tag returns 404")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	cfg.WakeupProbeTimeoutS = int32(wakeupSec)
 	if commandCSV != "" {
 		cfg.ContainerCommand = splitCSV(commandCSV)
 	}
@@ -320,15 +420,46 @@ func runRefresh(args []string, logger *slog.Logger) error {
 		return err
 	}
 	cfg.ContainerEnv = envMap
-	if cfg.ImageRepo == "" {
-		return errors.New("--image-repo is required")
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	rec := refresh.New(cfg, logger.With("component", "refresh"))
+	tlsSrc := substrate.NewTLSSource(caFile, "")
+	conn, err := substrate.DialATEAPI(ateEndpoint, ateServerName, ateTokenFile, tlsSrc)
+	if err != nil {
+		return fmt.Errorf("dial ate-api-server: %w", err)
+	}
+	defer conn.Close()
+
+	rec, err := refresh.New(cfg, conn, logger.With("component", "refresh"))
+	if err != nil {
+		return err
+	}
 	return rec.Run(ctx)
+}
+
+func runCopySelf(args []string) error {
+	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
+		return errors.New("usage: ate-ci-runner copy-self <dest-path>")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	src, err := os.Open(exe)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", exe, err)
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(args[0], os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", args[0], err)
+	}
+	if _, err := src.WriteTo(dst); err != nil {
+		_ = dst.Close()
+		return fmt.Errorf("copy binary: %w", err)
+	}
+	return dst.Close()
 }
 
 func loadEgressConfig(path string, presets, hosts []string, rbeHostPort string) (substrate.EgressConfig, error) {

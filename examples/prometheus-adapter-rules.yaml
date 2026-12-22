@@ -27,13 +27,13 @@ externalRules:
       )
 
 # Option B (multiple repos/orgs sharing ONE WorkerPool): compute exact packed workers
-# from total desired actors across all releases (replace `2` with your runnersPerWorker):
+# from total actors across all releases (replace `2` with your runnersPerWorker).
+# Uses a single metric regex selector so zero-valued active series never mask nonzero desired demand:
 #   metricsQuery: >-
 #     ceil(
 #       sum by (pool_namespace, pool) (
 #         max by (pool_namespace, pool, instance) (
-#           ate_ci_runner_actors_active{<<.LabelMatchers>>}
-#           or ate_ci_runner_actors_desired{<<.LabelMatchers>>}
+#           {__name__=~"ate_ci_runner_actors_(active|desired)",<<.LabelMatchers>>}
 #         )
 #       ) / 2
 #     )

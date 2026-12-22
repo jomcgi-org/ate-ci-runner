@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 )
 
 type fakeProvider struct {
@@ -34,45 +36,51 @@ func (f *fakeProvider) MintBootstrap(_ context.Context, runnerName string) (prov
 }
 
 type fakeRuntime struct {
-	mu          sync.Mutex
-	seed        string
-	spawned     []string
-	deleted     []string
-	spawnErr    error
-	activeList  map[string]bool
-	exitedList  []string
-	spawnCalled int
+	mu         sync.Mutex
+	seed       string
+	spawned    []string
+	deleted    []string
+	spawnErr   error
+	deleteErr  error
+	activeList map[string]substrate.ActorInfo
+	exitedList []substrate.ActorInfo
+	onSpawn    func(name string)
 }
 
 func (r *fakeRuntime) ActiveSeedTemplate(context.Context) (string, error) {
 	return r.seed, nil
 }
 
-func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName, _ string, _ provider.Bootstrap) (time.Duration, error) {
+func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName, _ string, _ provider.Bootstrap) (substrate.SpawnResult, error) {
+	if r.onSpawn != nil {
+		r.onSpawn(actorName)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.spawnCalled++
 	if r.spawnErr != nil {
-		return 0, r.spawnErr
+		return substrate.SpawnResult{}, r.spawnErr
 	}
 	r.spawned = append(r.spawned, actorName)
-	return 150 * time.Millisecond, nil
+	return substrate.SpawnResult{UID: "uid-" + actorName, Duration: 150 * time.Millisecond}, nil
 }
 
-func (r *fakeRuntime) DeleteRunner(_ context.Context, actorName string) error {
+func (r *fakeRuntime) DeleteRunner(_ context.Context, actorName, _ string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.deleteErr != nil {
+		return r.deleteErr
+	}
 	r.deleted = append(r.deleted, actorName)
 	return nil
 }
 
-func (r *fakeRuntime) ListActiveRunners(context.Context) (map[string]bool, []string, error) {
+func (r *fakeRuntime) ListActiveRunners(context.Context) (map[string]substrate.ActorInfo, []substrate.ActorInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.activeList, r.exitedList, nil
 }
 
-func TestControllerScaleUpAndCompletion(t *testing.T) {
+func TestControllerScaleUpCompletionAndDeleteRetry(t *testing.T) {
 	prov := &fakeProvider{}
 	rt := &fakeRuntime{seed: "ci-runner-gs-1"}
 	metrics := NewMetrics("ns", "pool")
@@ -91,50 +99,70 @@ func TestControllerScaleUpAndCompletion(t *testing.T) {
 		t.Fatalf("expected 2 spawned runners, got %d", len(rt.spawned))
 	}
 
+	// Simulate transient DeleteRunner failure: actor stays in stateDeleting and retries on Reap (H6).
 	done := rt.spawned[0]
+	rt.deleteErr = errors.New("transient rpc error")
 	assignedAfter := 1
-	if err := ctrl.HandleEvent(context.Background(), provider.Event{
+	err := ctrl.HandleEvent(context.Background(), provider.Event{
 		Completed:    []provider.JobCompleted{{RunnerName: done, JobID: "j1", Result: "succeeded"}},
 		AssignedJobs: &assignedAfter,
-	}); err != nil {
-		t.Fatalf("HandleEvent complete: %v", err)
+	})
+	if err == nil {
+		t.Fatal("expected error surfaced when DeleteRunner fails")
 	}
+
+	rt.deleteErr = nil
+	rt.activeList = map[string]substrate.ActorInfo{
+		rt.spawned[1]: {Name: rt.spawned[1], UID: "uid-" + rt.spawned[1]},
+	}
+	ctrl.Reap(context.Background())
 	if len(rt.deleted) != 1 || rt.deleted[0] != done {
-		t.Fatalf("expected %s deleted, got %v", done, rt.deleted)
+		t.Fatalf("expected %s retried and deleted on Reap, got %v", done, rt.deleted)
 	}
 }
 
-func TestControllerResourceExhaustedDoesNotFailBatch(t *testing.T) {
+func TestControllerReapDoesNotKillInFlightCreatingActor(t *testing.T) {
+	prov := &fakeProvider{}
+	rt := &fakeRuntime{seed: "ci-runner-gs-1"}
+	ctrl := New(Config{MaxRunners: 4, RunnersPerWorker: 2, ActorPrefix: "ci-runner-"}, prov, rt, nil, nil)
+
+	// Simulate Reap running concurrently while SpawnRunner is mid-flight and actor is SUSPENDED (H5).
+	rt.onSpawn = func(name string) {
+		rt.mu.Lock()
+		rt.exitedList = []substrate.ActorInfo{{Name: name, UID: "uid-" + name, CreateTime: time.Now()}}
+		rt.mu.Unlock()
+		ctrl.Reap(context.Background())
+	}
+
+	if err := ctrl.HandleEvent(context.Background(), provider.Event{SpawnRequests: 1}); err != nil {
+		t.Fatalf("spawn failed: %v", err)
+	}
+	if len(rt.deleted) != 0 {
+		t.Fatalf("Reap must not delete in-flight creating actor, deleted=%v", rt.deleted)
+	}
+	if ctrl.activeCount() != 1 {
+		t.Fatalf("in-flight actor must not be pruned by stale sweep, active=%d", ctrl.activeCount())
+	}
+}
+
+func TestControllerReapAdoptsExistingActorsAndRetriesResourceExhausted(t *testing.T) {
 	prov := &fakeProvider{}
 	rt := &fakeRuntime{
-		seed:     "ci-runner-gs-1",
-		spawnErr: status.Error(codes.ResourceExhausted, "pool full"),
+		seed:       "ci-runner-gs-1",
+		spawnErr:   status.Error(codes.ResourceExhausted, "pool full"),
+		activeList: map[string]substrate.ActorInfo{"ci-runner-adopted": {Name: "ci-runner-adopted", UID: "uid-adopted"}},
 	}
-	ctrl := New(Config{MaxRunners: 4, RunnersPerWorker: 2}, prov, rt, nil, nil)
+	ctrl := New(Config{MaxRunners: 4, RunnersPerWorker: 2, ActorPrefix: "ci-runner-"}, prov, rt, nil, nil)
 
 	assigned := 2
 	if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err != nil {
-		t.Fatalf("ResourceExhausted should return nil to keep session alive, got %v", err)
+		t.Fatalf("ResourceExhausted should return nil, got %v", err)
 	}
-}
 
-func TestControllerReapDeletesExitedAndPrunesMissing(t *testing.T) {
-	prov := &fakeProvider{}
-	rt := &fakeRuntime{seed: "ci-runner-gs-1"}
-	ctrl := New(Config{MaxRunners: 4, RunnersPerWorker: 2}, prov, rt, nil, nil)
-
-	assigned := 1
-	if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err != nil {
-		t.Fatal(err)
-	}
-	rt.activeList = map[string]bool{}
-	rt.exitedList = []string{"ci-runner-dead"}
-
+	// Clear ResourceExhausted and run Reap: should adopt existing actor AND spawn the remaining 1 (H6 + H12).
+	rt.spawnErr = nil
 	ctrl.Reap(context.Background())
-	if ctrl.activeCount() != 0 {
-		t.Fatalf("expected active count pruned to 0, got %d", ctrl.activeCount())
-	}
-	if len(rt.deleted) != 1 || rt.deleted[0] != "ci-runner-dead" {
-		t.Fatalf("expected ci-runner-dead reaped, got %v", rt.deleted)
+	if ctrl.activeCount() != 2 {
+		t.Fatalf("expected 2 active (1 adopted + 1 retried spawn), got %d", ctrl.activeCount())
 	}
 }

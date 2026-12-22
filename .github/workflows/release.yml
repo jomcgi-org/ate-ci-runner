@@ -3,8 +3,8 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
-  workflow_dispatch:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
 
 permissions:
   contents: read
@@ -14,10 +14,12 @@ permissions:
 
 jobs:
   release:
-    name: Build, sign, and attest OCI image & Helm chart
+    name: Build, sign, attest & verify OCI image and Helm chart
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -35,17 +37,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Determine release version
+      - name: Validate semver release tag
         id: meta
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME}"
-            chart_ver="${tag#v}"
-          else
-            tag="sha-${GITHUB_SHA:0:12}"
-            chart_ver="0.0.0-${GITHUB_SHA:0:12}"
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid semver release tag: ${tag}" >&2
+            exit 1
           fi
+          chart_ver="${tag#v}"
           repo="ghcr.io/${GITHUB_REPOSITORY,,}"
           org="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
@@ -133,3 +134,12 @@ jobs:
 
       - name: Sign OCI Helm chart with Sigstore cosign
         run: cosign sign --yes "${{ steps.helm.outputs.name }}@${{ steps.helm.outputs.digest }}"
+
+      - name: Verify published attestations
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${{ steps.meta.outputs.image_repo }}@${{ steps.ko.outputs.digest }}" --owner "${{ github.repository_owner }}"
+          gh attestation verify "oci://${{ steps.meta.outputs.image_repo }}@${{ steps.ko.outputs.digest }}" --owner "${{ github.repository_owner }}" --predicate-type https://spdx.dev/Document
+          gh attestation verify "oci://${{ steps.helm.outputs.name }}@${{ steps.helm.outputs.digest }}" --owner "${{ github.repository_owner }}"

@@ -24,29 +24,47 @@ type Config struct {
 	RunnersPerWorker int
 	ActorPrefix      string
 	SpawnTimeout     time.Duration
+	// DeleteOnShutdown controls whether running jobs are deleted when the controller exits.
+	// Defaults to false so routine controller upgrades do not abort active CI jobs.
+	DeleteOnShutdown bool
+	// SuspendedGracePeriod prevents reaping an untracked SUSPENDED actor that may have been
+	// created seconds ago before ResumeActor completed.
+	SuspendedGracePeriod time.Duration
 }
 
-type runnerStatus int
+type runnerState int
 
 const (
-	runnerIdle runnerStatus = iota
-	runnerBusy
+	stateCreating runnerState = iota
+	stateIdle
+	stateBusy
+	stateDeleting
 )
+
+type runnerRecord struct {
+	state      runnerState
+	uid        string
+	createdAt  time.Time
+	edgeDriven bool // true for webhook/edge spawns; false for level-triggered scale sets
+}
 
 // Controller reconciles CI job demand from any provider.Provider onto Agent Substrate actors.
 type Controller struct {
-	mu               sync.Mutex
-	runners          map[string]runnerStatus
-	desiredTarget    int
-	minRunners       int
-	maxRunners       int
-	runnersPerWorker int
-	actorPrefix      string
-	spawnTimeout     time.Duration
-	provider         provider.Provider
-	runtime          substrate.Runtime
-	metrics          *Metrics
-	logger           *slog.Logger
+	mu                   sync.Mutex
+	runners              map[string]*runnerRecord
+	levelAssignedJobs    int
+	hasLevelDemand       bool
+	minRunners           int
+	maxRunners           int
+	runnersPerWorker     int
+	actorPrefix          string
+	spawnTimeout         time.Duration
+	deleteOnShutdown     bool
+	suspendedGracePeriod time.Duration
+	provider             provider.Provider
+	runtime              substrate.Runtime
+	metrics              *Metrics
+	logger               *slog.Logger
 }
 
 // New constructs a Controller binding a CI provider to an Agent Substrate Runtime.
@@ -69,17 +87,22 @@ func New(
 	if cfg.ActorPrefix == "" {
 		cfg.ActorPrefix = "ci-runner-"
 	}
+	if cfg.SuspendedGracePeriod <= 0 {
+		cfg.SuspendedGracePeriod = 2 * time.Minute
+	}
 	return &Controller{
-		runners:          make(map[string]runnerStatus),
-		minRunners:       cfg.MinRunners,
-		maxRunners:       cfg.MaxRunners,
-		runnersPerWorker: cfg.RunnersPerWorker,
-		actorPrefix:      cfg.ActorPrefix,
-		spawnTimeout:     cfg.SpawnTimeout,
-		provider:         prov,
-		runtime:          rt,
-		metrics:          metrics,
-		logger:           logger,
+		runners:              make(map[string]*runnerRecord),
+		minRunners:           cfg.MinRunners,
+		maxRunners:           cfg.MaxRunners,
+		runnersPerWorker:     cfg.RunnersPerWorker,
+		actorPrefix:          cfg.ActorPrefix,
+		spawnTimeout:         cfg.SpawnTimeout,
+		deleteOnShutdown:     cfg.DeleteOnShutdown,
+		suspendedGracePeriod: cfg.SuspendedGracePeriod,
+		provider:             prov,
+		runtime:              rt,
+		metrics:              metrics,
+		logger:               logger,
 	}
 }
 
@@ -88,19 +111,46 @@ func (c *Controller) HandleEvent(ctx context.Context, ev provider.Event) error {
 	for _, started := range ev.Started {
 		c.handleJobStarted(started)
 	}
+	var firstDeleteErr error
 	for _, completed := range ev.Completed {
-		c.handleJobCompleted(ctx, completed)
+		if err := c.handleJobCompleted(ctx, completed); err != nil && firstDeleteErr == nil {
+			firstDeleteErr = err
+		}
 	}
-	if ev.AssignedJobs == nil {
-		return nil
+	if ev.SpawnRequests > 0 {
+		if err := c.spawnEdge(ctx, ev.SpawnRequests); err != nil {
+			return err
+		}
 	}
-	return c.reconcileDesiredCount(ctx, *ev.AssignedJobs)
+	if ev.AssignedJobs != nil {
+		if err := c.reconcileLevelDemand(ctx, *ev.AssignedJobs); err != nil {
+			return err
+		}
+	} else if ev.RetryPending {
+		if err := c.retryLevelDemand(ctx); err != nil {
+			return err
+		}
+	}
+	return firstDeleteErr
+}
+
+func normalizeResult(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "succeeded", "success":
+		return "succeeded"
+	case "failed", "failure", "error":
+		return "failed"
+	case "cancelled", "canceled":
+		return "cancelled"
+	default:
+		return "unknown"
+	}
 }
 
 func (c *Controller) handleJobStarted(job provider.JobStarted) {
 	c.mu.Lock()
-	if _, ok := c.runners[job.RunnerName]; ok {
-		c.runners[job.RunnerName] = runnerBusy
+	if rec, ok := c.runners[job.RunnerName]; ok && rec.state == stateIdle {
+		rec.state = stateBusy
 	}
 	c.mu.Unlock()
 	c.logger.Info("job started",
@@ -109,20 +159,39 @@ func (c *Controller) handleJobStarted(job provider.JobStarted) {
 	)
 }
 
-func (c *Controller) handleJobCompleted(ctx context.Context, job provider.JobCompleted) {
+func (c *Controller) handleJobCompleted(ctx context.Context, job provider.JobCompleted) error {
+	if job.RunnerName == "" {
+		return nil
+	}
+
 	c.mu.Lock()
-	_, tracked := c.runners[job.RunnerName]
-	delete(c.runners, job.RunnerName)
-	active := len(c.runners)
-	desired := c.desiredTarget
+	rec, tracked := c.runners[job.RunnerName]
+	var uid string
+	shouldRecordMetric := false
+	shouldDelete := false
+	if tracked {
+		uid = rec.uid
+		if rec.state == stateCreating {
+			// Still mid-creation; let the creation path handle cleanup if needed.
+			c.mu.Unlock()
+			return nil
+		}
+		if rec.state != stateDeleting {
+			rec.state = stateDeleting
+			shouldRecordMetric = true
+		}
+		shouldDelete = true
+	} else if strings.HasPrefix(job.RunnerName, c.actorPrefix) {
+		// Unadopted actor from before restart; still delete when provider reports completion.
+		shouldDelete = true
+	}
+	c.publishMetricsLocked()
 	c.mu.Unlock()
 
-	c.updateDemandMetrics(active, desired)
-	result := job.Result
-	if result == "" {
-		result = "unknown"
+	result := normalizeResult(job.Result)
+	if shouldRecordMetric {
+		c.metrics.jobsCompleted.WithLabelValues(result).Inc()
 	}
-	c.metrics.jobsCompleted.WithLabelValues(result).Inc()
 
 	c.logger.Info("job completed",
 		slog.String("job_id", job.JobID),
@@ -131,25 +200,44 @@ func (c *Controller) handleJobCompleted(ctx context.Context, job provider.JobCom
 		slog.Bool("tracked", tracked),
 	)
 
-	if job.RunnerName != "" && (tracked || strings.HasPrefix(job.RunnerName, c.actorPrefix)) {
-		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		if err := c.runtime.DeleteRunner(delCtx, job.RunnerName); err != nil {
-			c.logger.Warn("delete completed runner actor failed",
-				slog.String("runner", job.RunnerName),
-				slog.String("error", err.Error()),
-			)
-		}
+	if !shouldDelete {
+		return nil
 	}
+
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := c.runtime.DeleteRunner(delCtx, job.RunnerName, uid); err != nil {
+		c.logger.Warn("delete completed runner actor failed; will retry on reap",
+			slog.String("runner", job.RunnerName),
+			slog.String("error", err.Error()),
+		)
+		return err
+	}
+
+	c.mu.Lock()
+	delete(c.runners, job.RunnerName)
+	c.publishMetricsLocked()
+	c.mu.Unlock()
+	return nil
 }
 
-func (c *Controller) reconcileDesiredCount(ctx context.Context, assignedJobs int) error {
-	desired := min(c.maxRunners, c.minRunners+assignedJobs)
+func (c *Controller) spawnEdge(ctx context.Context, count int) error {
+	for range count {
+		if err := c.reserveAndStartRunner(ctx, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Controller) reconcileLevelDemand(ctx context.Context, assignedJobs int) error {
 	c.mu.Lock()
-	current := len(c.runners)
-	c.desiredTarget = desired
+	c.hasLevelDemand = true
+	c.levelAssignedJobs = max(0, assignedJobs)
+	desired := min(c.maxRunners, c.minRunners+c.levelAssignedJobs)
+	current := c.nonDeletingCountLocked()
+	c.publishMetricsLocked()
 	c.mu.Unlock()
-	c.updateDemandMetrics(current, desired)
 
 	if desired <= current {
 		return nil
@@ -163,9 +251,9 @@ func (c *Controller) reconcileDesiredCount(ctx context.Context, assignedJobs int
 	)
 
 	for range scaleUp {
-		if err := c.startRunner(ctx); err != nil {
-			if isResourceExhausted(err) {
-				c.logger.Warn("worker pool at capacity; keeping active runners and waiting for free slot",
+		if err := c.reserveAndStartRunner(ctx, false); err != nil {
+			if errors.Is(err, provider.ErrAtCapacity) || isResourceExhausted(err) {
+				c.logger.Warn("worker pool at capacity; keeping active runners and retrying later",
 					slog.Int("active_runners", c.activeCount()),
 					slog.Int("desired", desired),
 					slog.String("error", err.Error()),
@@ -178,6 +266,35 @@ func (c *Controller) reconcileDesiredCount(ctx context.Context, assignedJobs int
 	return nil
 }
 
+func (c *Controller) retryLevelDemand(ctx context.Context) error {
+	c.mu.Lock()
+	if !c.hasLevelDemand {
+		c.mu.Unlock()
+		return nil
+	}
+	assigned := c.levelAssignedJobs
+	c.mu.Unlock()
+	return c.reconcileLevelDemand(ctx, assigned)
+}
+
+func (c *Controller) nonDeletingCountLocked() int {
+	n := 0
+	for _, rec := range c.runners {
+		if rec.state != stateDeleting {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *Controller) desiredCountLocked() int {
+	active := c.nonDeletingCountLocked()
+	if c.hasLevelDemand {
+		return max(active, min(c.maxRunners, c.minRunners+c.levelAssignedJobs))
+	}
+	return active
+}
+
 func (c *Controller) workersForRunners(runners int) int {
 	if runners <= 0 {
 		return 0
@@ -185,7 +302,9 @@ func (c *Controller) workersForRunners(runners int) int {
 	return (runners + c.runnersPerWorker - 1) / c.runnersPerWorker
 }
 
-func (c *Controller) updateDemandMetrics(active, desired int) {
+func (c *Controller) publishMetricsLocked() {
+	active := c.nonDeletingCountLocked()
+	desired := c.desiredCountLocked()
 	c.metrics.SetActorCounts(active, desired)
 	actorWorkers := c.workersForRunners(active)
 	desiredWorkers := c.workersForRunners(desired)
@@ -196,7 +315,7 @@ func (c *Controller) updateDemandMetrics(active, desired int) {
 func (c *Controller) activeCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.runners)
+	return c.nonDeletingCountLocked()
 }
 
 func isResourceExhausted(err error) bool {
@@ -210,7 +329,33 @@ func isResourceExhausted(err error) bool {
 	return false
 }
 
-func (c *Controller) startRunner(ctx context.Context) error {
+func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool) error {
+	name := c.actorPrefix + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+
+	// Reserve capacity & runner name BEFORE any remote calls (fixes H5 & H6 races).
+	c.mu.Lock()
+	if c.nonDeletingCountLocked() >= c.maxRunners {
+		c.mu.Unlock()
+		return provider.ErrAtCapacity
+	}
+	c.runners[name] = &runnerRecord{
+		state:      stateCreating,
+		createdAt:  time.Now(),
+		edgeDriven: edgeDriven,
+	}
+	c.publishMetricsLocked()
+	c.mu.Unlock()
+
+	releaseReservation := true
+	defer func() {
+		if releaseReservation {
+			c.mu.Lock()
+			delete(c.runners, name)
+			c.publishMetricsLocked()
+			c.mu.Unlock()
+		}
+	}()
+
 	spawnCtx := ctx
 	var cancel context.CancelFunc
 	if c.spawnTimeout > 0 {
@@ -224,87 +369,159 @@ func (c *Controller) startRunner(ctx context.Context) error {
 		return fmt.Errorf("find warm seed: %w", err)
 	}
 
-	name := c.actorPrefix + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	bootstrap, err := c.provider.MintBootstrap(spawnCtx, name)
 	if err != nil {
 		c.metrics.spawnsTotal.WithLabelValues("bootstrap_error").Inc()
 		return fmt.Errorf("mint bootstrap for %s: %w", name, err)
 	}
 
-	dur, err := c.runtime.SpawnRunner(spawnCtx, name, tpl, bootstrap)
+	res, err := c.runtime.SpawnRunner(spawnCtx, name, tpl, bootstrap)
 	if err != nil {
 		c.metrics.spawnsTotal.WithLabelValues("spawn_error").Inc()
 		return fmt.Errorf("spawn runner %s from %s: %w", name, tpl, err)
 	}
 
 	c.mu.Lock()
-	c.runners[name] = runnerIdle
-	active := len(c.runners)
-	desired := c.desiredTarget
+	if rec, ok := c.runners[name]; ok {
+		rec.state = stateIdle
+		rec.uid = res.UID
+	}
+	active := c.nonDeletingCountLocked()
+	c.publishMetricsLocked()
 	c.mu.Unlock()
+	releaseReservation = false
 
-	c.updateDemandMetrics(active, desired)
 	c.metrics.spawnsTotal.WithLabelValues("ok").Inc()
-	c.metrics.spawnDuration.Observe(dur.Seconds())
+	c.metrics.spawnDuration.Observe(res.Duration.Seconds())
 
 	c.logger.Info("ephemeral runner started",
 		slog.String("provider", c.provider.Name()),
 		slog.String("runner", name),
 		slog.String("template", tpl),
-		slog.Duration("spawn_duration", dur),
+		slog.Duration("spawn_duration", res.Duration),
 		slog.Int("active_runners", active),
 	)
 	return nil
 }
 
-// Reap deletes exited/crashed actors and prunes vanished runners from local tracking.
+// Reap deletes exited/crashed actors (never killing in-flight creating actors), retries
+// failed deletions, adopts running actors after controller restart, prunes vanished runners
+// created before the sweep began, and retries unsatisfied level-triggered demand.
 func (c *Controller) Reap(ctx context.Context) {
+	sweepStart := time.Now()
 	activeOnCluster, exited, err := c.runtime.ListActiveRunners(ctx)
 	if err != nil {
 		c.logger.Warn("reap list actors failed", slog.String("error", err.Error()))
 		return
 	}
 
-	for _, name := range exited {
-		if err := c.runtime.DeleteRunner(ctx, name); err != nil {
+	// Retry any pending stateDeleting records first.
+	c.mu.Lock()
+	var retryDeletes []substrate.ActorInfo
+	for name, rec := range c.runners {
+		if rec.state == stateDeleting {
+			retryDeletes = append(retryDeletes, substrate.ActorInfo{Name: name, UID: rec.uid})
+		}
+	}
+	c.mu.Unlock()
+
+	for _, info := range retryDeletes {
+		if err := c.runtime.DeleteRunner(ctx, info.Name, info.UID); err != nil {
+			c.logger.Warn("reap retry delete failed", slog.String("runner", info.Name), slog.String("error", err.Error()))
+		} else {
+			c.mu.Lock()
+			delete(c.runners, info.Name)
+			c.publishMetricsLocked()
+			c.mu.Unlock()
+		}
+	}
+
+	// Delete exited/crashed/old-suspended actors, skipping anything currently being created.
+	for _, info := range exited {
+		c.mu.Lock()
+		rec, tracked := c.runners[info.Name]
+		isCreating := tracked && rec.state == stateCreating
+		c.mu.Unlock()
+		if isCreating {
+			continue
+		}
+		if !tracked && !info.CreateTime.IsZero() && sweepStart.Sub(info.CreateTime) < c.suspendedGracePeriod {
+			// Untracked recently-created actor in SUSPENDED state: allow Create->Resume to finish.
+			continue
+		}
+		if err := c.runtime.DeleteRunner(ctx, info.Name, info.UID); err != nil {
 			c.logger.Warn("reap delete exited actor failed",
-				slog.String("runner", name),
+				slog.String("runner", info.Name),
 				slog.String("error", err.Error()),
 			)
 		} else {
-			c.logger.Info("reaped exited runner actor", slog.String("runner", name))
+			c.logger.Info("reaped exited runner actor", slog.String("runner", info.Name))
 			c.metrics.reapedTotal.Inc()
+			c.mu.Lock()
+			delete(c.runners, info.Name)
+			c.publishMetricsLocked()
+			c.mu.Unlock()
 		}
 	}
 
 	c.mu.Lock()
-	for name := range c.runners {
-		if !activeOnCluster[name] {
+	// Adopt running actors left over from a previous controller pod instance (H6).
+	for name, info := range activeOnCluster {
+		if _, exists := c.runners[name]; !exists {
+			createdAt := info.CreateTime
+			if createdAt.IsZero() {
+				createdAt = sweepStart
+			}
+			c.runners[name] = &runnerRecord{
+				state:     stateBusy,
+				uid:       info.UID,
+				createdAt: createdAt,
+			}
+			c.logger.Info("adopted running runner actor", slog.String("runner", name))
+		}
+	}
+	// Prune only runners created BEFORE sweepStart that are absent from cluster state (H5).
+	for name, rec := range c.runners {
+		if rec.state == stateCreating || rec.state == stateDeleting {
+			continue
+		}
+		if !rec.createdAt.Before(sweepStart) {
+			continue
+		}
+		if _, ok := activeOnCluster[name]; !ok {
 			delete(c.runners, name)
 		}
 	}
-	active := len(c.runners)
-	desired := c.desiredTarget
+	c.publishMetricsLocked()
 	c.mu.Unlock()
-	c.updateDemandMetrics(active, desired)
+
+	// Retry unsatisfied level-triggered demand in case HPA added worker capacity (H12).
+	if err := c.retryLevelDemand(ctx); err != nil {
+		c.logger.Warn("reap retry demand failed", slog.String("error", err.Error()))
+	}
 }
 
-// Shutdown deletes any remaining tracked actors when the controller terminates.
+// Shutdown optionally deletes tracked actors when the controller terminates.
+// When DeleteOnShutdown is false (default), running jobs continue uninterrupted across rollouts.
 func (c *Controller) Shutdown(ctx context.Context) {
+	if !c.deleteOnShutdown {
+		return
+	}
 	c.mu.Lock()
-	names := make([]string, 0, len(c.runners))
-	for name := range c.runners {
-		names = append(names, name)
+	toDelete := make([]substrate.ActorInfo, 0, len(c.runners))
+	for name, rec := range c.runners {
+		toDelete = append(toDelete, substrate.ActorInfo{Name: name, UID: rec.uid})
 	}
 	clear(c.runners)
-	c.desiredTarget = 0
+	c.hasLevelDemand = false
+	c.levelAssignedJobs = 0
+	c.publishMetricsLocked()
 	c.mu.Unlock()
-	c.updateDemandMetrics(0, 0)
 
-	for _, name := range names {
-		if err := c.runtime.DeleteRunner(ctx, name); err != nil {
+	for _, info := range toDelete {
+		if err := c.runtime.DeleteRunner(ctx, info.Name, info.UID); err != nil {
 			c.logger.Warn("shutdown delete actor failed",
-				slog.String("runner", name),
+				slog.String("runner", info.Name),
 				slog.String("error", err.Error()),
 			)
 		}

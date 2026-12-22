@@ -4,50 +4,91 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/jomcgi-org/ate-ci-runner/pkg/ateapi"
 )
 
-func TestBuildTemplateGoldenSnapshot(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.ImageRepo = "jomcgi-org/example/seed"
-	cfg.ContainerEnv = map[string]string{"WARMUP_CMD": "bazel build --nobuild //..."}
+func TestBuildTemplateFingerprintIncludesConfig(t *testing.T) {
+	cfg1 := DefaultConfig()
+	cfg1.ImageRepo = "jomcgi-org/example/seed"
+	cfg1.ContainerEnv = map[string]string{"WARMUP_CMD": "bazel build --nobuild //..."}
 	digest := "sha256:" + strings.Repeat("a", 64)
 
-	doc, name, err := BuildTemplate(cfg, digest)
+	tpl1, name1, err := BuildTemplate(cfg1, digest)
 	if err != nil {
 		t.Fatalf("BuildTemplate: %v", err)
 	}
-	if name != "ci-runner-gs-aaaaaaaaaaaa" {
-		t.Fatalf("unexpected template name: %q", name)
+	if tpl1.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() != ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_ENABLED {
+		t.Fatalf("expected GOLDEN_SNAPSHOT_MODE_ENABLED")
 	}
-	sc := doc["snapshotConfig"].(map[string]any)
-	gsc := sc["goldenSnapshotConfig"].(map[string]any)
-	if gsc["mode"] != "GOLDEN_SNAPSHOT_MODE_ENABLED" {
-		t.Fatalf("expected GOLDEN_SNAPSHOT_MODE_ENABLED, got %v", gsc["mode"])
+
+	// Changing memory must change template fingerprint/name (M1).
+	cfg2 := cfg1
+	cfg2.MemoryBytes = 8 * 1024 * 1024 * 1024
+	_, name2, err := BuildTemplate(cfg2, digest)
+	if err != nil {
+		t.Fatalf("BuildTemplate 2: %v", err)
+	}
+	if name1 == name2 {
+		t.Fatalf("expected different template names on memory change, both %q", name1)
 	}
 }
 
-func TestSelectStaleForRolloverKeepsNewestReady(t *testing.T) {
-	byName := map[string]map[string]any{
+func TestSelectStaleForRolloverExcludesDeletingAndKeepsNewestReady(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	t3 := t2.Add(time.Hour)
+
+	byName := map[string]*ateapi.ActorTemplate{
 		"ci-runner-gs-old": {
-			"metadata": map[string]any{"name": "ci-runner-gs-old", "createTime": "2026-12-01T00:00:00Z"},
-			"status":   map[string]any{"goldenSnapshotStatus": map[string]any{"goldenTag": map[string]any{"name": "t1"}}},
+			Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-gs-old", CreateTime: timestamppb.New(t1)},
+			Status:   &ateapi.ActorTemplateStatus{GoldenSnapshotStatus: &ateapi.GoldenSnapshotStatus{GoldenTag: &ateapi.ObjectRef{Name: "t1"}}},
 		},
 		"ci-runner-gs-mid": {
-			"metadata": map[string]any{"name": "ci-runner-gs-mid", "createTime": "2026-12-02T00:00:00Z"},
-			"status":   map[string]any{"goldenSnapshotStatus": map[string]any{"goldenTag": map[string]any{"name": "t2"}}},
+			Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-gs-mid", CreateTime: timestamppb.New(t2)},
+			Status:   &ateapi.ActorTemplateStatus{GoldenSnapshotStatus: &ateapi.GoldenSnapshotStatus{GoldenTag: &ateapi.ObjectRef{Name: "t2"}}},
+		},
+		"ci-runner-gs-deleting": {
+			Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-gs-deleting", CreateTime: timestamppb.New(t3), DeleteTime: timestamppb.New(t3)},
+			Status:   &ateapi.ActorTemplateStatus{GoldenSnapshotStatus: &ateapi.GoldenSnapshotStatus{GoldenTag: &ateapi.ObjectRef{Name: "t3"}}},
 		},
 		"ci-runner-gs-broken": {
-			"metadata": map[string]any{"name": "ci-runner-gs-broken", "createTime": "2026-12-03T00:00:00Z"},
-			"status":   map[string]any{"goldenSnapshotStatus": map[string]any{"errorMessage": "boom"}},
+			Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-gs-broken", CreateTime: timestamppb.New(t3)},
+			Status:   &ateapi.ActorTemplateStatus{GoldenSnapshotStatus: &ateapi.GoldenSnapshotStatus{ErrorMessage: "boom"}},
 		},
 	}
 
-	pruneNow, retireAfter := SelectStaleForRollover(byName, []string{"ci-runner-gs-broken", "ci-runner-gs-mid", "ci-runner-gs-old"})
+	pruneNow, retireAfter := SelectStaleForRollover(byName, []string{
+		"ci-runner-gs-broken", "ci-runner-gs-deleting", "ci-runner-gs-mid", "ci-runner-gs-old",
+	})
 	if !slices.Equal(retireAfter, []string{"ci-runner-gs-mid"}) {
 		t.Fatalf("expected ci-runner-gs-mid kept for blue/green rollover, got %v", retireAfter)
 	}
 	if len(pruneNow) != 2 || !slices.Contains(pruneNow, "ci-runner-gs-old") || !slices.Contains(pruneNow, "ci-runner-gs-broken") {
 		t.Fatalf("unexpected pruneNow: %v", pruneNow)
+	}
+}
+
+func TestMatchesWorkerPoolChecksNamespacePoolAndWorkload(t *testing.T) {
+	cfg := Config{PoolNamespace: "ns-a", PoolName: "pool-a", WorkloadLabel: "wl-a"}
+	good := &ateapi.Worker{
+		WorkerNamespace: "ns-a",
+		WorkerPool:      "pool-a",
+		Labels:          map[string]string{"workload": "wl-a"},
+	}
+	if !matchesWorkerPool(good, cfg) {
+		t.Fatal("expected match")
+	}
+	wrongNS := &ateapi.Worker{
+		WorkerNamespace: "ns-b",
+		WorkerPool:      "pool-a",
+		Labels:          map[string]string{"workload": "wl-a"},
+	}
+	if matchesWorkerPool(wrongNS, cfg) {
+		t.Fatal("expected namespace mismatch")
 	}
 }
 
@@ -57,12 +98,9 @@ func TestPolicyWithEditorIdempotent(t *testing.T) {
 	if !changed || doc == nil {
 		t.Fatal("expected initial policy creation")
 	}
-
-	existing := map[string]any{
-		"metadata": map[string]any{"uid": "u1", "version": 3},
-		"bindings": []any{
-			map[string]any{"role": "editor", "members": []any{member}},
-		},
+	existing := &ateapi.AccessPolicy{
+		Metadata: &ateapi.ResourceMetadata{Name: "default", Uid: "u1", Version: 3},
+		Bindings: []*ateapi.Binding{{Role: "editor", Members: []string{member}}},
 	}
 	if _, changed := policyWithEditor(existing, member); changed {
 		t.Fatal("expected idempotent no-op when member already present")

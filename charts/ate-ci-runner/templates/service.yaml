@@ -1,0 +1,23 @@
+{{- if and (eq .Values.provider.type "webhook") .Values.provider.webhook.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ate-ci-runner.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+  {{- with .Values.provider.webhook.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.provider.webhook.service.type }}
+  selector:
+    {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: webhook
+      port: {{ int .Values.provider.webhook.port }}
+      targetPort: webhook
+      protocol: TCP
+{{- end }}

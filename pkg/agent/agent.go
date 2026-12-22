@@ -4,7 +4,7 @@
 // Lifecycle:
 //  1. Optional warmup phase before golden snapshot capture (e.g. warming a Bazel Skyframe JVM
 //     or language toolchain cache offline).
-//  2. HTTP server on :80 (or --port) serving:
+//  2. HTTP server on :80 (or --listen) serving:
 //     - GET  /healthz   200 JSON (Substrate wakeupProbe)
 //     - POST /dispatch  Starts one provider-agnostic ephemeral runner command, returns 202 Accepted,
 //     and exits the actor when the runner process finishes.
@@ -39,7 +39,20 @@ const (
 var (
 	safeRunnerNameRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`)
 	safeEndpointRe   = regexp.MustCompile(`^grpcs?://[0-9A-Za-z._:-]{1,253}$`)
+	validEnvKeyRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
+
+// reservedEnvKeys cannot be overridden by caller-supplied dispatch payloads (M6).
+var reservedEnvKeys = map[string]bool{
+	"SSL_CERT_FILE":       true,
+	"GIT_SSL_CAINFO":      true,
+	"CURL_CA_BUNDLE":      true,
+	"REQUESTS_CA_BUNDLE":  true,
+	"NODE_EXTRA_CA_CERTS": true,
+	"RUNNER_WORKDIR":      true,
+	"LD_PRELOAD":          true,
+	"LD_LIBRARY_PATH":     true,
+}
 
 // Config configures the in-sandbox agent server.
 type Config struct {
@@ -64,7 +77,7 @@ func DefaultConfig() Config {
 		RunnerDir:        "/opt/actions-runner",
 		SystemCABundle:   "/etc/ssl/certs/ca-certificates.crt",
 		EgressMITMCA:     "/etc/substrate/ca/egress-mitm.crt",
-		CombinedCABundle: "/tmp/substrate-ca-bundle.crt",
+		CombinedCABundle: "/tmp/.ate-ca/substrate-ca-bundle.crt",
 		MetaFile:         "/etc/ate-ci-seed-meta.json",
 		DefaultWorkDir:   "/tmp/runner-work",
 	}
@@ -118,7 +131,7 @@ func (s *Server) RunWarmup(ctx context.Context) error {
 		return nil
 	}
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", s.cfg.WarmupCmd)
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-eu", "-c", s.cfg.WarmupCmd)
 	if s.cfg.WorkspaceDir != "" {
 		cmd.Dir = s.cfg.WorkspaceDir
 	}
@@ -163,16 +176,48 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func validateWorkDir(raw, fallback string) (string, error) {
+func validateAndCreateWorkDir(raw, fallback string) (string, error) {
 	val := strings.TrimSpace(raw)
 	if val == "" {
 		val = fallback
+	}
+	if strings.ContainsRune(val, 0) {
+		return "", errors.New("work_dir must not contain NUL bytes")
 	}
 	clean := filepath.Clean(val)
 	if !filepath.IsAbs(clean) || (clean != "/tmp" && !strings.HasPrefix(clean, "/tmp/")) {
 		return "", fmt.Errorf("work_dir must stay under /tmp/: %q", raw)
 	}
-	return clean, nil
+	if err := os.MkdirAll(clean, 0o755); err != nil {
+		return "", fmt.Errorf("create work_dir: %w", err)
+	}
+	resolvedTmp, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		resolvedTmp = "/tmp"
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", fmt.Errorf("resolve work_dir: %w", err)
+	}
+	if resolved != resolvedTmp && !strings.HasPrefix(resolved, resolvedTmp+string(os.PathSeparator)) {
+		return "", fmt.Errorf("work_dir resolves outside /tmp: %q", raw)
+	}
+	return resolved, nil
+}
+
+func validateExtraEnv(extra map[string]string) error {
+	for k, v := range extra {
+		if !validEnvKeyRe.MatchString(k) {
+			return fmt.Errorf("invalid env key %q", k)
+		}
+		if strings.ContainsRune(v, 0) {
+			return fmt.Errorf("env value for %q contains NUL byte", k)
+		}
+		if reservedEnvKeys[k] {
+			return fmt.Errorf("env key %q is reserved", k)
+		}
+	}
+	return nil
 }
 
 func (s *Server) buildCombinedCA() (string, error) {
@@ -184,7 +229,7 @@ func (s *Server) buildCombinedCA() (string, error) {
 			}
 			return "", nil
 		}
-		return "", err
+		return "", fmt.Errorf("read egress CA %s: %w", s.cfg.EgressMITMCA, err)
 	}
 	var parts []string
 	if sysPEM, err := os.ReadFile(s.cfg.SystemCABundle); err == nil {
@@ -198,24 +243,56 @@ func (s *Server) buildCombinedCA() (string, error) {
 	if len(parts) == 0 {
 		return "", nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.cfg.CombinedCABundle), 0o755); err != nil {
+	caDir := filepath.Dir(s.cfg.CombinedCABundle)
+	if err := os.MkdirAll(caDir, 0o700); err != nil {
+		return "", fmt.Errorf("create CA dir: %w", err)
+	}
+	tmpFile, err := os.CreateTemp(caDir, "ca-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp CA bundle: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	content := strings.Join(parts, "\n\n") + "\n"
+	if _, err := tmpFile.WriteString(content); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return "", fmt.Errorf("write temp CA bundle: %w", err)
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return "", fmt.Errorf("chmod CA bundle: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
 		return "", err
 	}
-	content := strings.Join(parts, "\n\n") + "\n"
-	if err := os.WriteFile(s.cfg.CombinedCABundle, []byte(content), 0o644); err != nil {
-		return "", err
+	if err := os.Rename(tmpName, s.cfg.CombinedCABundle); err != nil {
+		_ = os.Remove(tmpName)
+		return "", fmt.Errorf("rename CA bundle: %w", err)
 	}
 	return s.cfg.CombinedCABundle, nil
 }
 
-func (s *Server) buildEnv(extra map[string]string, workDir string) []string {
+func (s *Server) buildEnv(extra map[string]string, workDir string) ([]string, error) {
+	if err := validateExtraEnv(extra); err != nil {
+		return nil, err
+	}
 	merged := make(map[string]string)
 	for _, kv := range os.Environ() {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			merged[k] = v
 		}
 	}
-	if bundle, err := s.buildCombinedCA(); err == nil && bundle != "" {
+	for k, v := range extra {
+		merged[k] = v
+	}
+	// Policy-controlled variables always win after user extras (M6).
+	bundle, err := s.buildCombinedCA()
+	if err != nil {
+		return nil, err
+	}
+	if bundle != "" {
 		merged["SSL_CERT_FILE"] = bundle
 		merged["GIT_SSL_CAINFO"] = bundle
 		merged["CURL_CA_BUNDLE"] = bundle
@@ -228,25 +305,37 @@ func (s *Server) buildEnv(extra map[string]string, workDir string) []string {
 		merged["HOME"] = "/tmp"
 	}
 	merged["RUNNER_WORKDIR"] = workDir
-	for k, v := range extra {
-		if k != "" {
-			merged[k] = v
-		}
-	}
+
 	out := make([]string, 0, len(merged))
 	for k, v := range merged {
 		out = append(out, k+"="+v)
 	}
-	return out
+	return out, nil
 }
 
-func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []string, workDir string, procDir string, extraEnv map[string]string) {
+func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []string, rawWorkDir string, procDir string, extraEnv map[string]string) {
 	if len(argv) == 0 || !filepath.IsAbs(argv[0]) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "command[0] must be an absolute executable path"})
 		return
 	}
+	for _, a := range argv {
+		if strings.ContainsRune(a, 0) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "command arguments must not contain NUL bytes"})
+			return
+		}
+	}
 	if _, err := os.Stat(argv[0]); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": fmt.Sprintf("runner binary missing: %s", argv[0])})
+		return
+	}
+	workDir, err := validateAndCreateWorkDir(rawWorkDir, s.cfg.DefaultWorkDir)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	env, err := s.buildEnv(extraEnv, workDir)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 
@@ -264,19 +353,13 @@ func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []s
 	s.runnerStarted = true
 	s.mu.Unlock()
 
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		s.resetStarted()
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-
 	cmd := exec.Command(argv[0], argv[1:]...)
 	if procDir != "" {
 		if _, err := os.Stat(procDir); err == nil {
 			cmd.Dir = procDir
 		}
 	}
-	cmd.Env = s.buildEnv(extraEnv, workDir)
+	cmd.Env = env
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -326,8 +409,14 @@ func (s *Server) resetStarted() {
 }
 
 func (s *Server) handleDispatch(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "request body too large"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -340,16 +429,11 @@ func (s *Server) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid runner_name"})
 		return
 	}
-	workDir, err := validateWorkDir(req.WorkDir, s.cfg.DefaultWorkDir)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
 	procDir := s.cfg.RunnerDir
 	if len(req.Command) > 0 && req.Command[0] != s.cfg.RunnerBinary {
-		procDir = workDir
+		procDir = ""
 	}
-	s.startProcess(w, req.RunnerName, req.Command, workDir, procDir, req.Env)
+	s.startProcess(w, req.RunnerName, req.Command, req.WorkDir, procDir, req.Env)
 }
 
 type legacyRunJITRequest struct {
@@ -360,8 +444,14 @@ type legacyRunJITRequest struct {
 }
 
 func (s *Server) handleRunJIT(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "request body too large"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -393,11 +483,6 @@ func (s *Server) handleRunJIT(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid nativelink_endpoint"})
 		return
 	}
-	workDir, err := validateWorkDir(req.WorkDir, s.cfg.DefaultWorkDir)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
 	env := map[string]string{
 		"RUNNER_ALLOW_RUNASROOT":       "1",
 		"DOTNET_EnableDiagnostics":     "0",
@@ -408,5 +493,5 @@ func (s *Server) handleRunJIT(w http.ResponseWriter, r *http.Request) {
 		env["RBE_ENDPOINT"] = req.NativeLinkEndpoint
 	}
 	argv := []string{s.cfg.RunnerBinary, "run", "--jitconfig", jit}
-	s.startProcess(w, req.RunnerName, argv, workDir, s.cfg.RunnerDir, env)
+	s.startProcess(w, req.RunnerName, argv, req.WorkDir, s.cfg.RunnerDir, env)
 }

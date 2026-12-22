@@ -1,11 +1,14 @@
 {{- if .Values.seedRefresh.enabled }}
+# Native gRPC golden-snapshot reconciler: zero kubectl-ate binary, zero OCI image
+# volume dependency, and zero Kubernetes API RBAC required (H1 + M9).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ include "ate-ci-runner.fullname" . }}-refresh
+  name: {{ include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "refresh") }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: seed-refresh
 spec:
   schedule: {{ .Values.seedRefresh.schedule | quote }}
   concurrencyPolicy: Forbid
@@ -26,6 +29,7 @@ spec:
           restartPolicy: Never
           terminationGracePeriodSeconds: 30
           automountServiceAccountToken: false
+          enableServiceLinks: false
           {{- with .Values.imagePullSecrets }}
           imagePullSecrets:
             {{- toYaml . | nindent 12 }}
@@ -43,19 +47,24 @@ spec:
               imagePullPolicy: {{ .Values.image.pullPolicy }}
               args:
                 - refresh
-                - --ate-bin=/cli/ko-app/kubectl-ate
-                - {{ printf "--ate-endpoint=%s" .Values.substrate.ateApiEndpoint | quote }}
-                - --ate-token-file=/var/run/ate/token
+                - {{ printf "--ate-api-endpoint=%s" .Values.substrate.ateApiEndpoint | quote }}
+                - {{ printf "--ate-api-server-name=%s" .Values.substrate.ateApiServerName | quote }}
+                - --ate-api-token-file=/var/run/ate/token
+                - --ca-file=/var/run/router-ca/trust-bundle.pem
                 {{- if .Values.seedRefresh.registryPullSecret }}
                 - --docker-config-file=/var/run/registry/.dockerconfigjson
+                {{- end }}
+                {{- if .Values.seedRefresh.insecureRegistry }}
+                - --insecure-registry=true
                 {{- end }}
                 - {{ printf "--registry=%s" .Values.seedRefresh.registryHost | quote }}
                 - {{ printf "--image-repo=%s" (required "seedRefresh.imageRepo is required when seedRefresh.enabled=true" .Values.seedRefresh.imageRepo) | quote }}
                 - {{ printf "--image-tag=%s" .Values.seedRefresh.imageTag | quote }}
-                - {{ printf "--atespace=%s" .Values.substrate.atespace | quote }}
+                - {{ printf "--atespace=%s" (include "ate-ci-runner.atespace" .) | quote }}
+                - {{ printf "--pool-namespace=%s" .Values.workerPool.namespace | quote }}
+                - {{ printf "--pool-name=%s" .Values.workerPool.name | quote }}
                 - {{ printf "--workload=%s" .Values.workerPool.workloadLabel | quote }}
-                - {{ printf "--template-prefix=%s" .Values.substrate.templatePrefix | quote }}
-                - {{ printf "--golden-template-prefix=%s" .Values.seedRefresh.goldenTemplatePrefix | quote }}
+                - {{ printf "--golden-template-prefix=%s" (include "ate-ci-runner.goldenTemplatePrefix" .) | quote }}
                 - {{ printf "--bridge-editor=user:system:serviceaccount:%s:%s" .Release.Namespace (include "ate-ci-runner.serviceAccountName" .) | quote }}
                 {{- if .Values.seedRefresh.containerCommand }}
                 - {{ printf "--command=%s" (join "," .Values.seedRefresh.containerCommand) | quote }}
@@ -82,13 +91,11 @@ spec:
                   drop:
                     - ALL
               volumeMounts:
-                - name: tmp
-                  mountPath: /tmp
-                - name: cli
-                  mountPath: /cli
-                  readOnly: true
                 - name: ate-token
                   mountPath: /var/run/ate
+                  readOnly: true
+                - name: router-ca
+                  mountPath: /var/run/router-ca
                   readOnly: true
                 {{- if .Values.seedRefresh.registryPullSecret }}
                 - name: registry-pull
@@ -96,13 +103,6 @@ spec:
                   readOnly: true
                 {{- end }}
           volumes:
-            - name: tmp
-              emptyDir:
-                sizeLimit: 32Mi
-            - name: cli
-              image:
-                reference: {{ .Values.seedRefresh.kubectlAteImage | quote }}
-                pullPolicy: IfNotPresent
             - name: ate-token
               projected:
                 sources:
@@ -110,6 +110,15 @@ spec:
                       audience: {{ .Values.substrate.ateApiTokenAudience | quote }}
                       expirationSeconds: 1800
                       path: token
+            - name: router-ca
+              projected:
+                sources:
+                  - clusterTrustBundle:
+                      signerName: servicedns.podcert.ate.dev/identity
+                      labelSelector:
+                        matchLabels:
+                          podcert.ate.dev/canarying: live
+                      path: trust-bundle.pem
             {{- if .Values.seedRefresh.registryPullSecret }}
             - name: registry-pull
               secret:

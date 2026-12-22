@@ -4,12 +4,12 @@ Ephemeral, gVisor-sandboxed CI runners powered by **Agent Substrate** (`ate.dev`
 
 Instead of cold-booting a Kubernetes Pod (and a cold JVM/toolchain/cache) per CI job, `ate-ci-runner` restores a pre-warmed **Agent Substrate** golden memory snapshot in ~500ms, attaches a default-deny per-actor `EgressPolicy`, runs exactly one CI job, and deletes the actor when the job finishes.
 
-Works on **vanilla Agent Substrate** (`v1.0.1+` Systrap gVisor with `GOLDEN_SNAPSHOT_MODE_ENABLED`) — no custom runtime fork required.
+Works on **vanilla Agent Substrate** (`v1.0.1+` Systrap gVisor with `GOLDEN_SNAPSHOT_MODE_ENABLED`) — no custom runtime fork and no `kubectl-ate` CLI image required.
 
 ## Architecture
 
 ```
-  CI Queue (GitHub Actions scaleset, GitLab, Buildkite, ...)
+  CI Queue (GitHub Actions scaleset OR neutral HTTP webhook API)
              │
              ▼
   ┌─────────────────────────┐    gRPC + mTLS router    ┌──────────────────────────────┐
@@ -27,43 +27,56 @@ Works on **vanilla Agent Substrate** (`v1.0.1+` Systrap gVisor with `GOLDEN_SNAP
                                                        └──────────────────────────────┘
 ```
 
-## Single binary, three subcommands
+## Single binary, four subcommands
 
-One static distroless Go binary covers the full lifecycle:
+One static distroless Go binary covers the full lifecycle with **zero Docker daemon and zero CI-provider lock-in**:
 
-- **`ate-ci-runner serve`** — Pluggable CI runner controller (`pkg/provider.Provider`) bridging CI job demand to Agent Substrate actors + Prometheus HPA metrics. Ships with **GitHub Actions Runner Scale Sets** (`github.com/actions/scaleset`) built in; see [docs/providers.md](docs/providers.md) to add GitLab, Buildkite, or Forgejo.
+- **`ate-ci-runner serve`** — Pluggable CI runner controller (`pkg/provider.Provider`) bridging CI job demand to Agent Substrate actors + Prometheus HPA metrics. Ships with **GitHub Actions Runner Scale Sets** (`github`) and a neutral authenticated HTTP API (**`webhook`**) built in; see [docs/providers.md](docs/providers.md).
 - **`ate-ci-runner agent`** — In-sandbox actor entrypoint that runs an optional warmup command before snapshot capture, configures Substrate's egress-mitm CA trust bundle, serves `GET /healthz`, `POST /dispatch` (and `/run-jit` for GitHub Actions compatibility), and exits when the single-use runner finishes.
-- **`ate-ci-runner refresh`** — Resolves a mutable seed image tag (e.g. `:main`) to its immutable `sha256` digest and performs blue/green golden-snapshot `ActorTemplate` rollovers while keeping one warm template live.
+- **`ate-ci-runner seed-build`** — Pure-Go, Docker-free 3-layer OCI warm seed builder (`google/go-containerregistry`). Runs in Kubernetes across **3 credential-isolated containers** (`checkout` -> secret-free `warm` -> `publish`) so repository warmup code never sees git or registry push credentials.
+- **`ate-ci-runner refresh`** — Native gRPC golden-snapshot reconciler: resolves a mutable seed image tag (e.g. `:main`) to its immutable `sha256` digest via `google/go-containerregistry` and performs blue/green `ActorTemplate` rollovers directly over `ate-api-server` (zero `kubectl-ate` binary and zero Kubernetes API RBAC).
+
+## Prerequisites (vanilla Agent Substrate v1.0.1+)
+
+1. **Kubernetes cluster** with `PodCertificate` and `ClusterTrustBundle` projected volumes enabled (required by Agent Substrate's `substrate-podcert` mTLS identity).
+2. **Vanilla [Agent Substrate](https://ate.dev)** installed in `ate-system` with `GOLDEN_SNAPSHOT_MODE_ENABLED` and a `gvisor-default` sandbox class.
+3. **Authorize the controller's SPIFFE identity on `atenet-router`**: vanilla Substrate defaults to `ingressAllowedSPIFFEIDs: []`. Add the controller's ServiceAccount SPIFFE ID to `atenet-router`'s allowed list:
+   ```text
+   spiffe://<cluster-trust-domain>/ns/ate-system/sa/<release-name>-ate-ci-runner
+   ```
+   (For example `spiffe://cluster.local/ns/ate-system/sa/ate-ci-runner` when installed with release name `ate-ci-runner` in `ate-system`.)
+4. **Substrate AccessPolicy**: either enable `seedRefresh.enabled: true` (running as an atespace-admin ServiceAccount such as `ate-client`, which automatically grants `editor` on the release's atespace to the controller SA), or create the atespace + `AccessPolicy` manually granting `editor` to `user:system:serviceaccount:ate-system:<controller-sa>`.
+5. **Ready WorkerPool & golden template**: enable `workerPool.enabled: true` + `seedRefresh.enabled: true` (or point `substrate.atespace` / `substrate.templatePrefix` at an existing ready golden template).
 
 ## Quickstart (Helm)
 
-1. Install vanilla [Agent Substrate](https://ate.dev) (`ate-system`) with golden snapshots enabled.
-2. Create a Secret in `ate-system` with your GitHub App credentials (`client-id`, `installation-id`, `private-key`) or PAT (`token`).
-3. Install the signed, digest-pinned OCI Helm chart:
+Create a Secret in `ate-system` with your GitHub App credentials (`client-id`, `installation-id`, `private-key`) or PAT (`token`), then install the signed, digest-pinned OCI Helm chart:
 
 ```bash
 helm upgrade --install ate-ci-runner \
   oci://ghcr.io/jomcgi-org/charts/ate-ci-runner \
   --namespace ate-system \
-  --set provider.existingSecret=github-app-runner-secret \
-  --set provider.github.registrationUrl=https://github.com/my-org/my-repo \
-  --set provider.github.scaleSetName=ate-ci-runner
+  -f examples/bazel-values.yaml \
+  --set provider.github.registrationUrl=https://github.com/my-org/my-repo
 ```
+
+For a 2-minute smoke test without a GitHub App, install with `-f examples/webhook-values.yaml` and trigger a job via `POST /v1/jobs` (see [SECURITY.md](SECURITY.md) for the v1 HMAC signing format).
 
 See:
 - [examples/bazel-values.yaml](examples/bazel-values.yaml) — Complete Bazel + NativeLink RBE + HPA + blue/green seed-refresh Helm values.
-- [examples/bazel-seed/](examples/bazel-seed/) — Copy-pasteable 3-layer warm Bazel seed builder (`docker` + `crane`).
+- [examples/webhook-values.yaml](examples/webhook-values.yaml) — Neutral HTTP `webhook` provider + 3-container credential-isolated Kubernetes `seedBuilder` CronJob.
+- [examples/bazel-seed/](examples/bazel-seed/) — Optional external 3-layer warm Bazel seed builder (`docker` + `crane`).
 - [examples/prometheus-adapter-rules.yaml](examples/prometheus-adapter-rules.yaml) — Prometheus Adapter external metric rules for WorkerPool HPA.
 - [docs/multi-repo.md](docs/multi-repo.md) — 3-tier actor/pool/HPA sizing guide and multi-repo / GitHub Org topologies.
-- [docs/providers.md](docs/providers.md) — Implementing additional CI/SCM providers (GitLab, Buildkite, Forgejo).
+- [docs/providers.md](docs/providers.md) — Built-in `github` & `webhook` providers and implementing additional CI/SCM providers.
 - [docs/rendered/](docs/rendered/) — Rendered Kubernetes manifests (CI-checked) for direct security review.
 - [seed/apko.yaml](seed/apko.yaml) — Reproducible Wolfi glibc Layer 1 seed base image definition.
 
 ## Supply chain transparency
 
-- Built with **`ko`** onto distroless static images (`CGO_ENABLED=0`, `-trimpath`) and **`apko`** Wolfi lockfiles for reproducible seed bases.
-- Minimal `go.mod` — zero `k8s.io/client-go` dependency and zero Kubernetes API RBAC on the controller pod.
-- Every release attaches **SLSA Build Provenance**, **SPDX SBOMs**, and **Sigstore `cosign` signatures** to both the OCI image and the OCI Helm chart. See [SECURITY.md](SECURITY.md) for verification commands.
+- Built with **`ko`** onto digest-pinned distroless static images (`CGO_ENABLED=0`, `-trimpath`) and **`apko`** Wolfi configs validated in CI.
+- Minimal `go.mod` — zero `k8s.io/client-go` dependency and zero Kubernetes API RBAC on the controller, refresher, or seed-builder pods.
+- Tagged releases attach **SLSA Build Provenance**, **SPDX SBOM** (controller image), and **Sigstore `cosign` signatures** (both controller image and OCI Helm chart), verified automatically before release completion. See [SECURITY.md](SECURITY.md).
 
 ## License
 

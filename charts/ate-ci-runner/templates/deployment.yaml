@@ -5,6 +5,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
 spec:
   replicas: 1
   revisionHistoryLimit: 3
@@ -13,11 +14,11 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "ate-ci-runner.selectorLabels" . | nindent 8 }}
+        {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 8 }}
       annotations:
         checksum/egress: {{ toYaml .Values.egress | sha256sum }}
         {{- if .Values.metrics.prometheusScrapeAnnotations }}
@@ -55,6 +56,9 @@ spec:
             {{- end }}
             - --github-secret-dir=/var/run/ci-secret
             - {{ printf "--github-runner-binary=%s" .Values.provider.github.runnerBinary | quote }}
+            {{- else if eq .Values.provider.type "webhook" }}
+            - --github-secret-dir=/var/run/ci-secret
+            - {{ printf "--webhook-addr=:%d" (int .Values.provider.webhook.port) | quote }}
             {{- end }}
             - {{ printf "--min-runners=%d" (int .Values.scaling.minRunners) | quote }}
             - {{ printf "--max-runners=%d" (int .Values.scaling.maxRunners) | quote }}
@@ -68,9 +72,9 @@ spec:
             - {{ printf "--router-server-name=%s" .Values.substrate.routerServerName | quote }}
             - --ca-file=/var/run/router-ca/trust-bundle.pem
             - --router-cert-file=/var/run/router/credential-bundle.pem
-            - {{ printf "--atespace=%s" .Values.substrate.atespace | quote }}
-            - {{ printf "--template-prefix=%s" .Values.substrate.templatePrefix | quote }}
-            - {{ printf "--actor-prefix=%s" .Values.substrate.actorPrefix | quote }}
+            - {{ printf "--atespace=%s" (include "ate-ci-runner.atespace" .) | quote }}
+            - {{ printf "--template-prefix=%s" (include "ate-ci-runner.templatePrefix" .) | quote }}
+            - {{ printf "--actor-prefix=%s" (include "ate-ci-runner.actorPrefix" .) | quote }}
             - {{ printf "--dispatch-mode=%s" .Values.substrate.dispatchMode | quote }}
             - --egress-config=/etc/ate-ci-runner/egress.yaml
             {{- if .Values.rbe.endpoint }}
@@ -80,10 +84,18 @@ spec:
             - {{ printf "--metrics-addr=:%d" (int .Values.metrics.port) | quote }}
             - {{ printf "--reap-interval=%s" .Values.scaling.reapInterval | quote }}
             - {{ printf "--spawn-timeout=%s" .Values.actor.spawnTimeout | quote }}
+            {{- if .Values.scaling.deleteOnShutdown }}
+            - --delete-on-shutdown=true
+            {{- end }}
           ports:
             - name: metrics
               containerPort: {{ int .Values.metrics.port }}
               protocol: TCP
+            {{- if eq .Values.provider.type "webhook" }}
+            - name: webhook
+              containerPort: {{ int .Values.provider.webhook.port }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

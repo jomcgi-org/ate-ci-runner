@@ -1,0 +1,59 @@
+# Example Helm values for the neutral webhook CI provider + Kubernetes-native
+# Docker-free 3-layer seed builder. Works with GitLab CI, Buildkite, Forgejo,
+# Jenkins, or a 1-line curl smoke test on vanilla Agent Substrate.
+
+provider:
+  type: webhook
+  # Secret containing key `token` (Bearer) and/or `hmac-secret` (X-Signature-256).
+  existingSecret: webhook-runner-secret
+  webhook:
+    port: 8080
+
+scaling:
+  minRunners: 0
+  maxRunners: 4
+  runnersPerWorker: 2
+
+substrate:
+  atespace: ci-runners
+  templatePrefix: ci-runner-
+  actorPrefix: wh-runner-
+
+egress:
+  # Default-deny: allow only what your CI jobs actually need.
+  presets:
+    - bazel-bcr
+
+workerPool:
+  enabled: true
+  namespace: substrate-ci-runners
+  name: ci-runners
+  workloadLabel: ci-runners
+  replicas: 1
+
+seedBuilder:
+  enabled: true
+  schedule: "*/15 * * * *"
+  baseImage: ghcr.io/my-org/bazel-seed-base:9.4.0-v1
+  gitUrl: https://github.com/my-org/my-repo
+  gitRef: main
+  targetRepo: ghcr.io/my-org/my-repo/bazel-seed
+  registryPushSecret: registry-push-secret
+  warmTargets: "//..."
+  warmCmd: >-
+    bazel --install_base=/bazel-install --output_user_root="$SEED_CACHE_DIR"
+    build --nobuild --remote_executor= --remote_cache=
+    --noexperimental_repository_cache_hardlinks
+    --repository_cache="$SEED_CACHE_DIR/repo-cache"
+    --repo_contents_cache="$SEED_CACHE_DIR/repo-contents-cache"
+    -- $WARM_TARGETS
+  minAge: "15m"
+
+seedRefresh:
+  enabled: true
+  imageRepo: my-org/my-repo/bazel-seed
+  imageTag: main
+  goldenTemplatePrefix: ci-runner-gs-
+
+networkPolicy:
+  mode: kubernetes
