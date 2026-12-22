@@ -18,7 +18,6 @@
 {{/*
 CronJob names have a 52-character Kubernetes limit (63 minus 11-char job timestamp suffix).
 Truncates cleanly with a 6-char sha256 hash when fullname + suffix exceeds 52 characters.
-Usage: {{ include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "refresh") }}
 */}}
 {{- define "ate-ci-runner.cronjobName" -}}
 {{- $base := include "ate-ci-runner.fullname" .ctx -}}
@@ -66,7 +65,7 @@ app.kubernetes.io/component: controller
 {{- end -}}
 {{- end -}}
 
-{{/* Release-scoped defaults prevent cross-release collisions in a shared cluster (H4). */}}
+{{/* Release-scoped defaults prevent cross-release collisions in a shared cluster. */}}
 {{- define "ate-ci-runner.atespace" -}}
 {{- default (include "ate-ci-runner.fullname" .) .Values.substrate.atespace -}}
 {{- end -}}
@@ -100,5 +99,88 @@ app.kubernetes.io/component: controller
 {{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}
 {{- else -}}
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Parse a Kubernetes CPU quantity string ("500m", "2", "1.5") into millicores. */}}
+{{- define "ate-ci-runner.cpuToMillis" -}}
+{{- $s := toString . | trim -}}
+{{- if hasSuffix "m" $s -}}
+{{- trimSuffix "m" $s | int64 -}}
+{{- else -}}
+{{- round (mulf (float64 $s) 1000) 0 | int64 -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Parse a Kubernetes memory quantity string ("512Mi", "4Gi", "1.5Gi", "2G") into MiB. */}}
+{{- define "ate-ci-runner.memToMi" -}}
+{{- $s := toString . | trim -}}
+{{- if hasSuffix "Ti" $s -}}
+{{- round (mulf (float64 (trimSuffix "Ti" $s)) 1048576) 0 | int64 -}}
+{{- else if hasSuffix "Gi" $s -}}
+{{- round (mulf (float64 (trimSuffix "Gi" $s)) 1024) 0 | int64 -}}
+{{- else if hasSuffix "Mi" $s -}}
+{{- round (float64 (trimSuffix "Mi" $s)) 0 | int64 -}}
+{{- else if hasSuffix "Ki" $s -}}
+{{- ceil (divf (float64 (trimSuffix "Ki" $s)) 1024) | int64 -}}
+{{- else if hasSuffix "G" $s -}}
+{{- ceil (mulf (float64 (trimSuffix "G" $s)) 953.674) | int64 -}}
+{{- else if hasSuffix "M" $s -}}
+{{- ceil (mulf (float64 (trimSuffix "M" $s)) 0.953674) | int64 -}}
+{{- else -}}
+{{- ceil (divf (float64 $s) 1048576) | int64 -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Auto-derive WorkerPool pod CPU limit: perWorker * runners.cpu + 1 core headroom. */}}
+{{- define "ate-ci-runner.workerCPULimit" -}}
+{{- if and .Values.workerPool.resources .Values.workerPool.resources.limits .Values.workerPool.resources.limits.cpu -}}
+{{- .Values.workerPool.resources.limits.cpu -}}
+{{- else -}}
+{{- $per := max 1 (int .Values.runners.perWorker) -}}
+{{- $runnerM := include "ate-ci-runner.cpuToMillis" .Values.runners.cpu | int64 -}}
+{{- $totalM := add (mul $per $runnerM) 1000 -}}
+{{- if eq (mod $totalM 1000) 0 -}}
+{{- printf "%d" (div $totalM 1000) -}}
+{{- else -}}
+{{- printf "%dm" $totalM -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Auto-derive WorkerPool pod memory limit: perWorker * runners.memory + 2Gi headroom. */}}
+{{- define "ate-ci-runner.workerMemoryLimit" -}}
+{{- if and .Values.workerPool.resources .Values.workerPool.resources.limits .Values.workerPool.resources.limits.memory -}}
+{{- .Values.workerPool.resources.limits.memory -}}
+{{- else -}}
+{{- $per := max 1 (int .Values.runners.perWorker) -}}
+{{- $runnerMi := include "ate-ci-runner.memToMi" .Values.runners.memory | int64 -}}
+{{- $totalMi := add (mul $per $runnerMi) 2048 -}}
+{{- if eq (mod $totalMi 1024) 0 -}}
+{{- printf "%dGi" (div $totalMi 1024) -}}
+{{- else -}}
+{{- printf "%dMi" $totalMi -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Auto-derive HPA minReplicas from runners.warmWorkers unless overridden. */}}
+{{- define "ate-ci-runner.hpaMinReplicas" -}}
+{{- if not (kindIs "invalid" .Values.hpa.minReplicas) -}}
+{{- int .Values.hpa.minReplicas -}}
+{{- else -}}
+{{- int .Values.runners.warmWorkers -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Auto-derive HPA maxReplicas = ceil(runners.max / runners.perWorker) unless overridden. */}}
+{{- define "ate-ci-runner.hpaMaxReplicas" -}}
+{{- if not (kindIs "invalid" .Values.hpa.maxReplicas) -}}
+{{- int .Values.hpa.maxReplicas -}}
+{{- else -}}
+{{- $max := max 1 (int .Values.runners.max) -}}
+{{- $per := max 1 (int .Values.runners.perWorker) -}}
+{{- $min := include "ate-ci-runner.hpaMinReplicas" . | int -}}
+{{- max $min (div (add $max (sub $per 1)) $per) -}}
 {{- end -}}
 {{- end -}}

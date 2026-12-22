@@ -332,7 +332,7 @@ spec:
             - --github-secret-dir=/var/run/ci-secret
             - "--github-runner-binary=/opt/actions-runner/bin/Runner.Listener"
             - "--min-runners=0"
-            - "--max-runners=4"
+            - "--max-runners=8"
             - "--runners-per-worker=2"
             - "--pool-namespace=substrate-bazel-rbe"
             - "--pool-name=bazel-rbe"
@@ -344,7 +344,7 @@ spec:
             - --ca-file=/var/run/router-ca/trust-bundle.pem
             - --router-cert-file=/var/run/router/credential-bundle.pem
             - "--atespace=bazel-rbe"
-            - "--template-prefix=bazel-rbe-"
+            - "--template-prefix=bazel-rbe-gs-"
             - "--actor-prefix=gh-bazel-"
             - "--dispatch-mode=dispatch"
             - --egress-config=/etc/ate-ci-runner/egress.yaml
@@ -540,8 +540,8 @@ spec:
                 - "--golden-template-prefix=bazel-rbe-gs-"
                 - "--bridge-editor=user:system:serviceaccount:ate-system:ate-ci-runner"
                 - "--env=WARMUP_CMD=bazel --nohome_rc --max_idle_secs=0 --install_base=/bazel-install --output_user_root=/bazel-out build --nobuild --remote_executor= --remote_cache= --lockfile_mode=error --nofetch --noexperimental_repository_cache_hardlinks --repository_cache=/bazel-out/repo-cache --repo_contents_cache=/bazel-out/repo-contents-cache -- //..."
-                - "--cpu-millicores=2000"
-                - "--memory-bytes=4294967296"
+                - "--cpu=2"
+                - "--memory=4Gi"
                 - "--wakeup-timeout-seconds=300"
               resources:
                 requests:
@@ -602,9 +602,9 @@ spec:
   template:
     serviceAccountName: bazel-rbe-worker
     resources:
-      limits:
-        cpu: "6"
-        memory: 10Gi
       requests:
         cpu: 200m
         memory: 1Gi
+      limits:
+        cpu: "5"
+        memory: "10Gi"

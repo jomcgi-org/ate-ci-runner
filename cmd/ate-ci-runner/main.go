@@ -21,6 +21,7 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/webhook"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/quantity"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/refresh"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/seedbuild"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
@@ -383,6 +384,10 @@ func runRefresh(args []string, logger *slog.Logger) error {
 		ateTokenFile  string
 		caFile        string
 		commandCSV    string
+		cpuStr        string
+		memStr        string
+		cpuMillis     int64
+		memBytes      int64
 		wakeupSec     int
 		envPairs      envSliceFlag
 	)
@@ -404,12 +409,32 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	fs.StringVar(&cfg.BridgeEditor, "bridge-editor", cfg.BridgeEditor, "Principal granted editor access on atespace (optional)")
 	fs.StringVar(&commandCSV, "command", "", "Comma-separated container command override")
 	fs.Var(&envPairs, "env", "Container environment variable KEY=VALUE passed into the golden-snapshot ActorTemplate (repeatable)")
-	fs.Int64Var(&cfg.CPUMillicores, "cpu-millicores", cfg.CPUMillicores, "Actor CPU limit in millicores")
-	fs.Int64Var(&cfg.MemoryBytes, "memory-bytes", cfg.MemoryBytes, "Actor memory limit in bytes")
+	fs.StringVar(&cpuStr, "cpu", "2", "Actor CPU limit as Kubernetes quantity (e.g. 500m, 2, 4)")
+	fs.StringVar(&memStr, "memory", "4Gi", "Actor memory limit as Kubernetes quantity (e.g. 512Mi, 4Gi, 8Gi)")
+	fs.Int64Var(&cpuMillis, "cpu-millicores", 0, "Deprecated: actor CPU limit in millicores (overrides --cpu if > 0)")
+	fs.Int64Var(&memBytes, "memory-bytes", 0, "Deprecated: actor memory limit in bytes (overrides --memory if > 0)")
 	fs.IntVar(&wakeupSec, "wakeup-timeout-seconds", int(cfg.WakeupProbeTimeoutS), "Golden snapshot wakeupProbe timeout")
 	fs.BoolVar(&cfg.RequireImage, "require-image", cfg.RequireImage, "Fail if the seed tag returns 404")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if cpuMillis > 0 {
+		cfg.CPUMillicores = cpuMillis
+	} else {
+		parsedCPU, err := quantity.ParseCPU(cpuStr)
+		if err != nil {
+			return fmt.Errorf("parse --cpu: %w", err)
+		}
+		cfg.CPUMillicores = parsedCPU
+	}
+	if memBytes > 0 {
+		cfg.MemoryBytes = memBytes
+	} else {
+		parsedMem, err := quantity.ParseMemory(memStr)
+		if err != nil {
+			return fmt.Errorf("parse --memory: %w", err)
+		}
+		cfg.MemoryBytes = parsedMem
 	}
 	cfg.WakeupProbeTimeoutS = int32(wakeupSec)
 	if commandCSV != "" {

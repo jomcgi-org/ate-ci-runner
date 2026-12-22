@@ -31,7 +31,11 @@ metadata:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
   {{- if not .Values.hpa.enabled }}
+  {{- if not (kindIs "invalid" .Values.workerPool.replicas) }}
   replicas: {{ int .Values.workerPool.replicas }}
+  {{- else }}
+  replicas: {{ max 1 (int .Values.runners.warmWorkers) }}
+  {{- end }}
   {{- end }}
   workerImage: {{ .Values.workerPool.workerImage | quote }}
   sandboxClasses:
@@ -49,5 +53,9 @@ spec:
       {{- toYaml . | nindent 6 }}
     {{- end }}
     resources:
-      {{- toYaml .Values.workerPool.resources | nindent 6 }}
+      requests:
+        {{- toYaml .Values.workerPool.resources.requests | nindent 8 }}
+      limits:
+        cpu: {{ include "ate-ci-runner.workerCPULimit" . | quote }}
+        memory: {{ include "ate-ci-runner.workerMemoryLimit" . | quote }}
 {{- end }}

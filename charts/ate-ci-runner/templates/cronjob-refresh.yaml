@@ -72,9 +72,9 @@ spec:
                 {{- range $k := keys .Values.seedRefresh.containerEnv | sortAlpha }}
                 - {{ printf "--env=%s=%s" $k (index $.Values.seedRefresh.containerEnv $k) | quote }}
                 {{- end }}
-                - {{ printf "--cpu-millicores=%d" (int .Values.actor.cpuMillicores) | quote }}
-                - {{ printf "--memory-bytes=%d" (int64 .Values.actor.memoryBytes) | quote }}
-                - {{ printf "--wakeup-timeout-seconds=%d" (int .Values.actor.wakeupTimeoutSeconds) | quote }}
+                - {{ printf "--cpu=%s" (toString .Values.runners.cpu) | quote }}
+                - {{ printf "--memory=%s" (toString .Values.runners.memory) | quote }}
+                - {{ printf "--wakeup-timeout-seconds=%d" (int .Values.runners.wakeupTimeoutSeconds) | quote }}
                 {{- if .Values.seedRefresh.requireImage }}
                 - --require-image=true
                 {{- end }}

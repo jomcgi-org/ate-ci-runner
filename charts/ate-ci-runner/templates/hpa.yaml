@@ -11,8 +11,8 @@ spec:
     apiVersion: ate.dev/v1
     kind: WorkerPool
     name: {{ .Values.workerPool.name }}
-  minReplicas: {{ int .Values.hpa.minReplicas }}
-  maxReplicas: {{ int .Values.hpa.maxReplicas }}
+  minReplicas: {{ include "ate-ci-runner.hpaMinReplicas" . }}
+  maxReplicas: {{ include "ate-ci-runner.hpaMaxReplicas" . }}
   metrics:
     - type: External
       external:

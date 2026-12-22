@@ -38,32 +38,23 @@ provider:
       type: ClusterIP
       annotations: {}
 
-# ---------------------------------------------------------------------------
-# 3-tier sizing guide (Actor -> WorkerPool -> HPA):
-#   1. actor.*        Size of ONE ephemeral CI runner sandbox (e.g. 2 CPU / 4GiB).
-#   2. scaling.*      How many concurrent actors this release spawns, and how many
-#                     actors fit per Substrate worker pod (runnersPerWorker).
-#                     Rule of thumb:
-#                       workerPool.resources.limits.memory >= (runnersPerWorker * actor.memoryBytes) + 2GiB
-#   3. workerPool/hpa How many Substrate worker pods back the pool:
-#                       hpa.maxReplicas >= ceil(total maxRunners across releases / runnersPerWorker)
-# ---------------------------------------------------------------------------
-
-# Per-actor sandbox sizing & lifecycle settings.
-actor:
-  cpuMillicores: 2000
-  memoryBytes: 4294967296
+# Runner sizing & scaling — WorkerPool pod limits and HPA bounds are auto-derived from
+# these values (you only need to override workerPool.resources or hpa.* for shared pools).
+runners:
+  # Per-job sandbox CPU and memory (standard Kubernetes quantities).
+  cpu: "2"
+  memory: 4Gi
+  # Maximum concurrent ephemeral CI jobs for this Helm release.
+  max: 4
+  # Idle runner actors (0 recommended; golden snapshots restore in ~500ms on demand).
+  min: 0
+  # Concurrent runner actors packed onto one Substrate WorkerPool pod.
+  perWorker: 2
+  # Idle ~12MiB WorkerPool host pods kept warm for ~500ms restores & seed refreshes (0 = scale to zero).
+  warmWorkers: 1
   workDir: /tmp/runner-work
   spawnTimeout: 60s
   wakeupTimeoutSeconds: 300
-
-scaling:
-  # Keep 0 idle actors (golden snapshots restore on demand in ~500ms).
-  minRunners: 0
-  # Maximum concurrent ephemeral CI jobs for this Helm release / scale set.
-  maxRunners: 4
-  # Concurrent runner actors that fit on one Substrate WorkerPool pod.
-  runnersPerWorker: 2
   reapInterval: 30s
   # Keep active CI jobs running across controller upgrades (set true only to abort on exit).
   deleteOnShutdown: false
@@ -97,14 +88,17 @@ rbe:
   endpoint: ""
 
 # Optional: manage a vanilla Agent Substrate Systrap gVisor WorkerPool.
+# Leave resources.limits empty to auto-size:
+#   cpu    = runners.perWorker * runners.cpu + 1 core headroom
+#   memory = runners.perWorker * runners.memory + 2Gi headroom
 workerPool:
   enabled: false
   namespace: substrate-ci-runners
   createNamespace: true
   name: ci-runners
   workloadLabel: ci-runners
-  # Initial replicas when hpa.enabled=false (omitted from WorkerPool spec when hpa.enabled=true).
-  replicas: 1
+  # Fixed replicas when hpa.enabled=false (defaults to runners.warmWorkers; omitted when hpa.enabled=true).
+  replicas: null
   # Upstream Agent Substrate Systrap gVisor worker image (pin by digest in production).
   workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.1@sha256:97ca74cd2cabc3fd28ac67790ed3b1f25b7b4247709a316ff374a428822c420e
   sandboxClassConfigRef: gvisor-default
@@ -117,15 +111,15 @@ workerPool:
     requests:
       cpu: 200m
       memory: 1Gi
-    limits:
-      cpu: "6"
-      memory: 10Gi
+    limits: {}
 
 # Optional: HorizontalPodAutoscaler for the WorkerPool using Prometheus Adapter external metrics.
+# Leave minReplicas / maxReplicas null to auto-derive from runners.warmWorkers and
+# ceil(runners.max / runners.perWorker). Set explicitly when multiple releases share one pool.
 hpa:
   enabled: false
-  minReplicas: 1
-  maxReplicas: 4
+  minReplicas: null
+  maxReplicas: null
   metricName: ate_ci_runner_worker_pool_workers_wanted
 
 # Optional: CronJob that tracks a mutable seed OCI tag and performs blue/green
@@ -149,26 +143,22 @@ seedRefresh:
   containerEnv: {}
 
 # Optional: Kubernetes-native, Docker-free 3-layer warm seed builder CronJob.
-# Runs in 3 strictly isolated containers to protect credentials (C1):
+# Runs in 3 strictly isolated containers to protect credentials:
 #   1. initContainer "checkout" — mounts gitTokenSecret ONLY (no registry Secret, no repo code)
 #   2. initContainer "warm"     — mounts ZERO Secrets (runs Bazel/toolchain warmup safely)
 #   3. container "publish"      — mounts registryPushSecret ONLY (executes ZERO repo code)
 seedBuilder:
   enabled: false
   schedule: "*/15 * * * *"
-  # Layer 1 OCI base image containing git, bazel (or your toolchain), and CI runner binary.
   baseImage: ""
   gitUrl: ""
   gitRef: main
-  # Optional Secret containing key `token` for private git repos (never written to .git/config).
   gitTokenSecret: ""
   gitTokenKey: token
   gitUsername: x-access-token
-  # Target OCI repository for Layer 3 (e.g. ghcr.io/org/repo/bazel-seed or registry.internal/seed).
   targetRepo: ""
   targetTag: main
   cacheRepo: ""
-  # Optional Kubernetes dockerconfigjson Secret with push access to targetRepo.
   registryPushSecret: ""
   insecureRegistry: false
   lockFiles:
@@ -193,21 +183,14 @@ seedBuilder:
       cpu: "4"
       memory: 6Gi
 
-# Optional network policies.
-# Modes:
-#   - "none":       No NetworkPolicy manifests emitted (works on any cluster).
-#   - "kubernetes": Standard networking.k8s.io/v1 NetworkPolicy (full Ingress + Egress).
-#   - "cilium":     Cilium cilium.io/v2 CiliumNetworkPolicy (FQDN-aware Egress + Ingress).
+# Optional network policies ("none", "kubernetes", or "cilium").
 networkPolicy:
   mode: none
   substrateNamespace: ate-system
-  # Emit an ingress policy allowing controller & seedRefresh pods to reach app=ate-api-server:443.
   allowSubstrateApiIngress: true
-  # Optional selectors restricting who can scrape the controller's metrics port (empty = any pod).
   metricsIngress:
     namespaceSelector: {}
     podSelector: {}
-  # Optional selectors restricting who can call the webhook API (empty = any pod; restrict in prod).
   webhookIngress:
     namespaceSelector: {}
     podSelector: {}
@@ -223,7 +206,6 @@ networkPolicy:
       - api.github.com
     dnsPatterns:
       - "*.actions.githubusercontent.com"
-    # Additional FQDNs allowed from seedBuilder CronJob pods (git host, OCI registry, Bazel mirrors).
     seedBuilderDnsHostnames:
       - github.com
       - ghcr.io

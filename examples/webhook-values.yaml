@@ -4,23 +4,24 @@
 
 provider:
   type: webhook
-  # Secret containing key `token` (Bearer) and/or `hmac-secret` (X-Signature-256).
+  # Secret containing key `token` (Bearer) and/or `hmac-secret` (v1 X-Signature-256).
   existingSecret: webhook-runner-secret
   webhook:
     port: 8080
 
-scaling:
-  minRunners: 0
-  maxRunners: 4
-  runnersPerWorker: 2
+runners:
+  cpu: "2"
+  memory: 4Gi
+  max: 4
+  perWorker: 2
+  warmWorkers: 1
 
 substrate:
   atespace: ci-runners
-  templatePrefix: ci-runner-
+  templatePrefix: ci-runner-gs-
   actorPrefix: wh-runner-
 
 egress:
-  # Default-deny: allow only what your CI jobs actually need.
   presets:
     - bazel-bcr
 
@@ -29,7 +30,6 @@ workerPool:
   namespace: substrate-ci-runners
   name: ci-runners
   workloadLabel: ci-runners
-  replicas: 1
 
 seedBuilder:
   enabled: true
@@ -53,7 +53,6 @@ seedRefresh:
   enabled: true
   imageRepo: my-org/my-repo/bazel-seed
   imageTag: main
-  goldenTemplatePrefix: ci-runner-gs-
 
 networkPolicy:
   mode: kubernetes

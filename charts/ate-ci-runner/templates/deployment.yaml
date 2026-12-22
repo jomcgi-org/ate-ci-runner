@@ -60,9 +60,9 @@ spec:
             - --github-secret-dir=/var/run/ci-secret
             - {{ printf "--webhook-addr=:%d" (int .Values.provider.webhook.port) | quote }}
             {{- end }}
-            - {{ printf "--min-runners=%d" (int .Values.scaling.minRunners) | quote }}
-            - {{ printf "--max-runners=%d" (int .Values.scaling.maxRunners) | quote }}
-            - {{ printf "--runners-per-worker=%d" (int .Values.scaling.runnersPerWorker) | quote }}
+            - {{ printf "--min-runners=%d" (int .Values.runners.min) | quote }}
+            - {{ printf "--max-runners=%d" (int .Values.runners.max) | quote }}
+            - {{ printf "--runners-per-worker=%d" (int .Values.runners.perWorker) | quote }}
             - {{ printf "--pool-namespace=%s" .Values.workerPool.namespace | quote }}
             - {{ printf "--pool-name=%s" .Values.workerPool.name | quote }}
             - {{ printf "--ate-api-endpoint=%s" .Values.substrate.ateApiEndpoint | quote }}
@@ -80,11 +80,11 @@ spec:
             {{- if .Values.rbe.endpoint }}
             - {{ printf "--rbe-endpoint=%s" .Values.rbe.endpoint | quote }}
             {{- end }}
-            - {{ printf "--runner-work-dir=%s" .Values.actor.workDir | quote }}
+            - {{ printf "--runner-work-dir=%s" .Values.runners.workDir | quote }}
             - {{ printf "--metrics-addr=:%d" (int .Values.metrics.port) | quote }}
-            - {{ printf "--reap-interval=%s" .Values.scaling.reapInterval | quote }}
-            - {{ printf "--spawn-timeout=%s" .Values.actor.spawnTimeout | quote }}
-            {{- if .Values.scaling.deleteOnShutdown }}
+            - {{ printf "--reap-interval=%s" .Values.runners.reapInterval | quote }}
+            - {{ printf "--spawn-timeout=%s" .Values.runners.spawnTimeout | quote }}
+            {{- if .Values.runners.deleteOnShutdown }}
             - --delete-on-shutdown=true
             {{- end }}
           ports:
