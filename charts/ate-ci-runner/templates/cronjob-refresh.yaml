@@ -60,9 +60,12 @@ spec:
                 {{- if .Values.seedRefresh.containerCommand }}
                 - {{ printf "--command=%s" (join "," .Values.seedRefresh.containerCommand) | quote }}
                 {{- end }}
-                - {{ printf "--cpu-millicores=%d" (int .Values.seedRefresh.cpuMillicores) | quote }}
-                - {{ printf "--memory-bytes=%d" (int64 .Values.seedRefresh.memoryBytes) | quote }}
-                - {{ printf "--wakeup-timeout-seconds=%d" (int .Values.seedRefresh.wakeupTimeoutSeconds) | quote }}
+                {{- range $k := keys .Values.seedRefresh.containerEnv | sortAlpha }}
+                - {{ printf "--env=%s=%s" $k (index $.Values.seedRefresh.containerEnv $k) | quote }}
+                {{- end }}
+                - {{ printf "--cpu-millicores=%d" (int .Values.actor.cpuMillicores) | quote }}
+                - {{ printf "--memory-bytes=%d" (int64 .Values.actor.memoryBytes) | quote }}
+                - {{ printf "--wakeup-timeout-seconds=%d" (int .Values.actor.wakeupTimeoutSeconds) | quote }}
                 {{- if .Values.seedRefresh.requireImage }}
                 - --require-image=true
                 {{- end }}

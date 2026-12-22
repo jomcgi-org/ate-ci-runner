@@ -32,14 +32,33 @@ provider:
     labels: []
     runnerBinary: /opt/actions-runner/bin/Runner.Listener
 
+# ---------------------------------------------------------------------------
+# 3-tier sizing guide (Actor -> WorkerPool -> HPA):
+#   1. actor.*        Size of ONE ephemeral CI runner sandbox (e.g. 2 CPU / 4GiB).
+#   2. scaling.*      How many concurrent actors this release spawns, and how many
+#                     actors fit per Substrate worker pod (runnersPerWorker).
+#                     Rule of thumb:
+#                       workerPool.resources.limits.memory >= (runnersPerWorker * actor.memoryBytes) + 2GiB
+#   3. workerPool/hpa How many Substrate worker pods back the pool:
+#                       hpa.maxReplicas >= ceil(total maxRunners across releases / runnersPerWorker)
+# ---------------------------------------------------------------------------
+
+# Per-actor sandbox sizing & lifecycle settings.
+actor:
+  cpuMillicores: 2000
+  memoryBytes: 4294967296
+  workDir: /tmp/runner-work
+  spawnTimeout: 60s
+  wakeupTimeoutSeconds: 300
+
 scaling:
+  # Keep 0 idle actors (golden snapshots restore on demand in ~500ms).
   minRunners: 0
+  # Maximum concurrent ephemeral CI jobs for this Helm release / scale set.
   maxRunners: 4
-  # Concurrent runner actors that fit on one Substrate WorkerPool pod (for HPA demand metric).
+  # Concurrent runner actors that fit on one Substrate WorkerPool pod.
   runnersPerWorker: 2
   reapInterval: 30s
-  spawnTimeout: 60s
-  runnerWorkDir: /tmp/runner-work
 
 # Agent Substrate control plane & router coordinates (vanilla ate-system defaults).
 substrate:
@@ -115,19 +134,47 @@ seedRefresh:
   goldenTemplatePrefix: ci-runner-gs-
   kubectlAteImage: ghcr.io/kagent-dev/substrate/kubectl-ate:v1.0.1
   registryPullSecret: ""
-  cpuMillicores: 2000
-  memoryBytes: 4294967296
-  wakeupTimeoutSeconds: 300
   requireImage: false
   containerCommand: []
+  # Extra environment variables passed into the golden-snapshot ActorTemplate
+  # (e.g. WARMUP_CMD or BAZEL_WARM_TARGETS).
+  containerEnv: {}
 
-# Optional network policies. Choose "none", "kubernetes", or "cilium".
+# Optional network policies.
+# Modes:
+#   - "none":       No NetworkPolicy manifests emitted (works on any cluster).
+#   - "kubernetes": Standard networking.k8s.io/v1 NetworkPolicy (full Ingress + Egress).
+#   - "cilium":     Cilium cilium.io/v2 CiliumNetworkPolicy (FQDN-aware Egress + Ingress).
 networkPolicy:
   mode: none
-  ciliumDnsHostnames:
-    - api.github.com
-  ciliumDnsPatterns:
-    - "*.actions.githubusercontent.com"
+  # Namespace where Agent Substrate control plane components run (ate-api-server, atenet-router, atenet-egress).
+  substrateNamespace: ate-system
+  # Emit an ingress policy allowing the controller (and seedRefresh) to reach app=ate-api-server:443.
+  allowSubstrateApiIngress: true
+  # Optional selectors restricting who can scrape the controller's metrics port (empty = allow from any pod).
+  metricsIngress:
+    namespaceSelector: {}
+    podSelector: {}
+  # Standard Kubernetes NetworkPolicy settings (mode: "kubernetes").
+  kubernetes:
+    dnsNamespaceLabels:
+      kubernetes.io/metadata.name: kube-system
+    # CIDR blocks allowed for outbound HTTPS (port 443) to CI control planes / OCI registries.
+    # Default allows any public/private IPv4 endpoint on 443; tighten for air-gapped or proxy clusters.
+    egressHttpsCIDRs:
+      - cidr: 0.0.0.0/0
+    # Optional raw networking.k8s.io/v1 NetworkPolicyIngressRule / NetworkPolicyEgressRule lists.
+    extraIngress: []
+    extraEgress: []
+  # CiliumNetworkPolicy settings (mode: "cilium").
+  cilium:
+    dnsHostnames:
+      - api.github.com
+    dnsPatterns:
+      - "*.actions.githubusercontent.com"
+    # Optional raw cilium.io/v2 ingress / egress rules appended to the controller policy.
+    extraIngress: []
+    extraEgress: []
 
 metrics:
   port: 9090

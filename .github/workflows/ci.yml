@@ -46,8 +46,19 @@ jobs:
           KO_DOCKER_REPO: ko.local
         run: ko build --local --bare --sbom=none ./cmd/ate-ci-runner
 
+  apko:
+    name: Validate seed/apko.yaml against Wolfi
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: chainguard-dev/actions/setup-apko@eb10cf748eddaeeef43f501a721d60a34ab90e1a # v1.8.7
+
+      - name: Resolve Wolfi packages with apko lock
+        run: apko lock seed/apko.yaml --output /tmp/apko.lock.json
+
   helm:
-    name: Helm lint & template
+    name: Helm lint, render matrix & golden manifest check
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,14 +71,29 @@ jobs:
             --set provider.existingSecret=github-app \
             --set provider.github.registrationUrl=https://github.com/example/repo
 
-      - name: Render default and Bazel example manifests
+      - name: Render all networkPolicy modes (none, kubernetes, cilium)
         run: |
+          set -euo pipefail
+          for mode in none kubernetes cilium; do
+            helm template ate-ci-runner charts/ate-ci-runner \
+              --namespace ate-system \
+              -f examples/bazel-values.yaml \
+              --set "networkPolicy.mode=${mode}" \
+              > "/tmp/rendered-${mode}.yaml"
+          done
+
+      - name: Verify checked-in rendered manifests are up to date
+        run: |
+          set -euo pipefail
           helm template ate-ci-runner charts/ate-ci-runner \
             --namespace ate-system \
             --set provider.existingSecret=github-app \
             --set provider.github.registrationUrl=https://github.com/example/repo \
-            > /tmp/rendered-default.yaml
+            > /tmp/default.yaml
+          diff -u docs/rendered/default.yaml /tmp/default.yaml
+
           helm template ate-ci-runner charts/ate-ci-runner \
             --namespace ate-system \
             -f examples/bazel-values.yaml \
-            > /tmp/rendered-bazel.yaml
+            > /tmp/bazel.yaml
+          diff -u docs/rendered/bazel.yaml /tmp/bazel.yaml

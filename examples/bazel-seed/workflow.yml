@@ -1,0 +1,54 @@
+# Copy this file to .github/workflows/bazel-warm-seed.yml in your repository.
+name: Bazel warm seed
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: bazel-warm-seed
+  cancel-in-progress: false
+
+jobs:
+  seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install crane
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/crane.tar.gz \
+            "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  /tmp/crane.tar.gz" | sha256sum -c --quiet
+          tar -xzf /tmp/crane.tar.gz -C /tmp crane
+          sudo install -m 0755 /tmp/crane /usr/local/bin/crane
+
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "${TOKEN}" | docker login ghcr.io --username "${ACTOR}" --password-stdin
+          echo "${TOKEN}" | crane auth login ghcr.io -u "${ACTOR}" --password-stdin
+
+      - name: Build and push warm Bazel seed
+        env:
+          IMAGE_REPO: ghcr.io/${{ github.repository }}/bazel-seed
+          WARM_TARGETS: //...
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
+        run: ./examples/bazel-seed/build-seed.sh

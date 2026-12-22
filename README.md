@@ -50,7 +50,14 @@ helm upgrade --install ate-ci-runner \
   --set provider.github.scaleSetName=ate-ci-runner
 ```
 
-See [examples/bazel-values.yaml](examples/bazel-values.yaml) for a complete Bazel + NativeLink RBE + HPA + blue/green seed-refresh setup, and [seed/apko.yaml](seed/apko.yaml) for a reproducible Wolfi glibc Layer 1 seed base image.
+See:
+- [examples/bazel-values.yaml](examples/bazel-values.yaml) — Complete Bazel + NativeLink RBE + HPA + blue/green seed-refresh Helm values.
+- [examples/bazel-seed/](examples/bazel-seed/) — Copy-pasteable 3-layer warm Bazel seed builder (`docker` + `crane`).
+- [examples/prometheus-adapter-rules.yaml](examples/prometheus-adapter-rules.yaml) — Prometheus Adapter external metric rules for WorkerPool HPA.
+- [docs/multi-repo.md](docs/multi-repo.md) — 3-tier actor/pool/HPA sizing guide and multi-repo / GitHub Org topologies.
+- [docs/providers.md](docs/providers.md) — Implementing additional CI/SCM providers (GitLab, Buildkite, Forgejo).
+- [docs/rendered/](docs/rendered/) — Rendered Kubernetes manifests (CI-checked) for direct security review.
+- [seed/apko.yaml](seed/apko.yaml) — Reproducible Wolfi glibc Layer 1 seed base image definition.
 
 ## Supply chain transparency
 

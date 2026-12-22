@@ -261,9 +261,35 @@ func runAgent(args []string, logger *slog.Logger) error {
 	return nil
 }
 
+type envSliceFlag []string
+
+func (e *envSliceFlag) String() string { return strings.Join(*e, ",") }
+
+func (e *envSliceFlag) Set(v string) error {
+	*e = append(*e, v)
+	return nil
+}
+
+func parseEnvPairs(pairs []string) (map[string]string, error) {
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(pairs))
+	for _, item := range pairs {
+		k, v, ok := strings.Cut(item, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return nil, fmt.Errorf("invalid --env %q (want KEY=VALUE)", item)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
 func runRefresh(args []string, logger *slog.Logger) error {
 	cfg := refresh.DefaultConfig()
 	var commandCSV string
+	var envPairs envSliceFlag
 	fs := flag.NewFlagSet("refresh", flag.ContinueOnError)
 	fs.StringVar(&cfg.ATEBin, "ate-bin", cfg.ATEBin, "Path to kubectl-ate binary")
 	fs.StringVar(&cfg.ATEEndpoint, "ate-endpoint", cfg.ATEEndpoint, "Substrate ate-api-server host:port")
@@ -278,6 +304,7 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	fs.StringVar(&cfg.GoldenTemplatePrefix, "golden-template-prefix", cfg.GoldenTemplatePrefix, "Prefix for golden-snapshot ActorTemplates")
 	fs.StringVar(&cfg.BridgeEditor, "bridge-editor", cfg.BridgeEditor, "Principal granted editor access on atespace (optional)")
 	fs.StringVar(&commandCSV, "command", "", "Comma-separated container command override")
+	fs.Var(&envPairs, "env", "Container environment variable KEY=VALUE passed into the golden-snapshot ActorTemplate (repeatable)")
 	fs.IntVar(&cfg.CPUMillicores, "cpu-millicores", cfg.CPUMillicores, "Actor CPU limit in millicores")
 	fs.Int64Var(&cfg.MemoryBytes, "memory-bytes", cfg.MemoryBytes, "Actor memory limit in bytes")
 	fs.IntVar(&cfg.WakeupProbeTimeoutS, "wakeup-timeout-seconds", cfg.WakeupProbeTimeoutS, "Golden snapshot wakeupProbe timeout")
@@ -288,6 +315,11 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	if commandCSV != "" {
 		cfg.ContainerCommand = splitCSV(commandCSV)
 	}
+	envMap, err := parseEnvPairs(envPairs)
+	if err != nil {
+		return err
+	}
+	cfg.ContainerEnv = envMap
 	if cfg.ImageRepo == "" {
 		return errors.New("--image-repo is required")
 	}

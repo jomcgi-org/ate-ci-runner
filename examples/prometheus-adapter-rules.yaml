@@ -1,0 +1,39 @@
+# Example Prometheus Adapter externalRules snippet to drive the
+# HorizontalPodAutoscaler for an Agent Substrate WorkerPool.
+#
+# ate-ci-runner exports:
+#   - ate_ci_runner_actors_active{pool_namespace, pool}
+#   - ate_ci_runner_actors_desired{pool_namespace, pool}
+#   - ate_ci_runner_worker_pool_demand{pool_namespace, pool, source="actors|pending"}
+#   - ate_ci_runner_worker_pool_spare{pool_namespace, pool}
+#
+# Option A (single release per WorkerPool): sums per-controller worker demand + spare.
+externalRules:
+  - seriesQuery: 'ate_ci_runner_worker_pool_demand{pool_namespace!="",pool!=""}'
+    resources:
+      overrides: {}
+    name:
+      matches: "^ate_ci_runner_worker_pool_demand$"
+      as: "ate_ci_runner_worker_pool_workers_wanted"
+    metricsQuery: >-
+      (
+        sum by (pool_namespace, pool) (ate_ci_runner_worker_pool_demand{<<.LabelMatchers>>})
+        + on(pool_namespace, pool) group_left()
+        (
+          sum by (pool_namespace, pool) (ate_ci_runner_worker_pool_spare{<<.LabelMatchers>>})
+          or on(pool_namespace, pool)
+          (0 * sum by (pool_namespace, pool) (ate_ci_runner_worker_pool_demand{<<.LabelMatchers>>}))
+        )
+      )
+
+# Option B (multiple repos/orgs sharing ONE WorkerPool): compute exact packed workers
+# from total desired actors across all releases (replace `2` with your runnersPerWorker):
+#   metricsQuery: >-
+#     ceil(
+#       sum by (pool_namespace, pool) (
+#         max by (pool_namespace, pool, instance) (
+#           ate_ci_runner_actors_active{<<.LabelMatchers>>}
+#           or ate_ci_runner_actors_desired{<<.LabelMatchers>>}
+#         )
+#       ) / 2
+#     )

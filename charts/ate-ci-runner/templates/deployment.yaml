@@ -76,10 +76,10 @@ spec:
             {{- if .Values.rbe.endpoint }}
             - {{ printf "--rbe-endpoint=%s" .Values.rbe.endpoint | quote }}
             {{- end }}
-            - {{ printf "--runner-work-dir=%s" .Values.scaling.runnerWorkDir | quote }}
+            - {{ printf "--runner-work-dir=%s" .Values.actor.workDir | quote }}
             - {{ printf "--metrics-addr=:%d" (int .Values.metrics.port) | quote }}
             - {{ printf "--reap-interval=%s" .Values.scaling.reapInterval | quote }}
-            - {{ printf "--spawn-timeout=%s" .Values.scaling.spawnTimeout | quote }}
+            - {{ printf "--spawn-timeout=%s" .Values.actor.spawnTimeout | quote }}
           ports:
             - name: metrics
               containerPort: {{ int .Values.metrics.port }}

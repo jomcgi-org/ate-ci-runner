@@ -11,17 +11,18 @@ import (
 
 // Metrics holds Prometheus metrics and readiness state for ate-ci-runner.
 type Metrics struct {
-	registry      *prometheus.Registry
-	poolNamespace string
-	poolName      string
-	runnersActive prometheus.Gauge
-	spawnsTotal   *prometheus.CounterVec
-	jobsCompleted *prometheus.CounterVec
-	reapedTotal   prometheus.Counter
-	spawnDuration prometheus.Histogram
-	poolDemand    *prometheus.GaugeVec
-	poolSpare     *prometheus.GaugeVec
-	ready         atomic.Bool
+	registry       *prometheus.Registry
+	poolNamespace  string
+	poolName       string
+	runnersActive  *prometheus.GaugeVec
+	runnersDesired *prometheus.GaugeVec
+	spawnsTotal    *prometheus.CounterVec
+	jobsCompleted  *prometheus.CounterVec
+	reapedTotal    prometheus.Counter
+	spawnDuration  prometheus.Histogram
+	poolDemand     *prometheus.GaugeVec
+	poolSpare      *prometheus.GaugeVec
+	ready          atomic.Bool
 }
 
 // NewMetrics constructs an isolated Prometheus registry for the runner controller.
@@ -37,10 +38,14 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 		registry:      reg,
 		poolNamespace: poolNamespace,
 		poolName:      poolName,
-		runnersActive: prometheus.NewGauge(prometheus.GaugeOpts{
+		runnersActive: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "ate_ci_runner_actors_active",
 			Help: "Number of active ephemeral CI runner actors tracked by the controller.",
-		}),
+		}, []string{"pool_namespace", "pool"}),
+		runnersDesired: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "ate_ci_runner_actors_desired",
+			Help: "Target number of ephemeral CI runner actors requested by the controller.",
+		}, []string{"pool_namespace", "pool"}),
 		spawnsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "ate_ci_runner_spawns_total",
 			Help: "Total ephemeral CI runner spawn attempts by result.",
@@ -69,6 +74,7 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 	}
 	reg.MustRegister(
 		m.runnersActive,
+		m.runnersDesired,
 		m.spawnsTotal,
 		m.jobsCompleted,
 		m.reapedTotal,
@@ -76,9 +82,17 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 		m.poolDemand,
 		m.poolSpare,
 	)
+	m.SetActorCounts(0, 0)
 	m.SetPoolDemand(0, 0)
 	m.poolSpare.WithLabelValues(poolNamespace, poolName).Set(0)
 	return m
+}
+
+// SetActorCounts publishes active and desired actor counts labelled by target WorkerPool,
+// allowing shared-pool HPA rules to sum exact actor demand across multiple controller releases.
+func (m *Metrics) SetActorCounts(active, desired int) {
+	m.runnersActive.WithLabelValues(m.poolNamespace, m.poolName).Set(float64(max(0, active)))
+	m.runnersDesired.WithLabelValues(m.poolNamespace, m.poolName).Set(float64(max(0, desired)))
 }
 
 // SetPoolDemand publishes worker pod demand split by active vs pending workers for HPA.

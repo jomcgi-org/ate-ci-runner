@@ -186,7 +186,7 @@ func (c *Controller) workersForRunners(runners int) int {
 }
 
 func (c *Controller) updateDemandMetrics(active, desired int) {
-	c.metrics.runnersActive.Set(float64(active))
+	c.metrics.SetActorCounts(active, desired)
 	actorWorkers := c.workersForRunners(active)
 	desiredWorkers := c.workersForRunners(desired)
 	pendingWorkers := max(0, desiredWorkers-actorWorkers)

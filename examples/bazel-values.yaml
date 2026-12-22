@@ -54,6 +54,16 @@ seedRefresh:
   imageRepo: my-org/my-repo/bazel-seed
   imageTag: main
   goldenTemplatePrefix: bazel-rbe-gs-
+  containerEnv:
+    WARMUP_CMD: >-
+      bazel --nohome_rc --max_idle_secs=0 --install_base=/bazel-install --output_user_root=/bazel-out
+      build --nobuild --remote_executor= --remote_cache= --lockfile_mode=error --nofetch
+      --noexperimental_repository_cache_hardlinks
+      --repository_cache=/bazel-out/repo-cache
+      --repo_contents_cache=/bazel-out/repo-contents-cache
+      -- //...
 
+# Use "kubernetes" for standard networking.k8s.io/v1 NetworkPolicy (any CNI),
+# or "cilium" for FQDN-aware CiliumNetworkPolicy.
 networkPolicy:
-  mode: cilium
+  mode: kubernetes
