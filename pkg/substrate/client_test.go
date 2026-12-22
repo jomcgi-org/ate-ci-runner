@@ -367,3 +367,23 @@ func TestActiveSeedTemplateFallsBackToNonGoldenTemplate(t *testing.T) {
 		t.Fatalf("want microvm-gs-abc, got %q", got)
 	}
 }
+
+func TestQualifyClusterDomainExpandsShortSvcHosts(t *testing.T) {
+	got := QualifyClusterEndpoint("grpc://nativelink.nativelink.svc:50051", "cluster.local")
+	if got != "grpc://nativelink.nativelink.svc.cluster.local:50051" {
+		t.Fatalf("unexpected endpoint %q", got)
+	}
+	if unchanged := QualifyClusterEndpoint("grpc://rbe.example.com:443", "cluster.local"); unchanged != "grpc://rbe.example.com:443" {
+		t.Fatalf("expected non-.svc endpoint unchanged, got %q", unchanged)
+	}
+	cfg := QualifyEgressConfig(EgressConfig{
+		HTTPRules:    []HTTPEgressRule{{Hostnames: []string{"nativelink.nativelink.svc"}, Ports: []int32{50051}}},
+		AllowedHosts: []string{"cache.ci.svc", "github.com"},
+	}, "cluster.local")
+	if cfg.HTTPRules[0].Hostnames[0] != "nativelink.nativelink.svc.cluster.local" {
+		t.Fatalf("unexpected qualified host %v", cfg.HTTPRules[0].Hostnames)
+	}
+	if cfg.AllowedHosts[0] != "cache.ci.svc.cluster.local" || cfg.AllowedHosts[1] != "github.com" {
+		t.Fatalf("unexpected qualified allowed hosts %v", cfg.AllowedHosts)
+	}
+}

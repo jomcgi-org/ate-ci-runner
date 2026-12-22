@@ -168,6 +168,82 @@ func buildRuleEffects(eff *HTTPEgressEffects) *ateapi.HttpRuleEffects {
 	return &ateapi.HttpRuleEffects{ReplaceHeaders: headers}
 }
 
+// QualifyClusterServiceHost appends ".<clusterDomain>" to a short Kubernetes ".svc"
+// hostname (e.g. "nativelink.nativelink.svc" -> "nativelink.nativelink.svc.cluster.local")
+// so sandboxes without Kubernetes DNS search domains can resolve in-cluster Services.
+func QualifyClusterServiceHost(host, clusterDomain string) string {
+	host = strings.TrimSpace(host)
+	clusterDomain = strings.Trim(strings.TrimSpace(clusterDomain), ".")
+	if clusterDomain == "" || !strings.HasSuffix(host, ".svc") {
+		return host
+	}
+	return host + "." + clusterDomain
+}
+
+// QualifyClusterEndpoint appends ".<clusterDomain>" to the host portion of a URL
+// (e.g. "grpc://nativelink.nativelink.svc:50051") when its host ends in ".svc".
+func QualifyClusterEndpoint(rawURL, clusterDomain string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	clusterDomain = strings.Trim(strings.TrimSpace(clusterDomain), ".")
+	if rawURL == "" || clusterDomain == "" {
+		return rawURL
+	}
+	scheme, rest, ok := strings.Cut(rawURL, "://")
+	if !ok {
+		return rawURL
+	}
+	hostPort, suffix, hasPath := strings.Cut(rest, "/")
+	host, port, hasPort := strings.Cut(hostPort, ":")
+	qualified := QualifyClusterServiceHost(host, clusterDomain)
+	if qualified == host {
+		return rawURL
+	}
+	out := scheme + "://" + qualified
+	if hasPort {
+		out += ":" + port
+	}
+	if hasPath {
+		out += "/" + suffix
+	}
+	return out
+}
+
+// QualifyEgressConfig expands short ".svc" hostnames in HTTP and HTTPS egress rules
+// using clusterDomain so in-sandbox DNS lookups match the Substrate EgressPolicy.
+func QualifyEgressConfig(cfg EgressConfig, clusterDomain string) EgressConfig {
+	clusterDomain = strings.Trim(strings.TrimSpace(clusterDomain), ".")
+	if clusterDomain == "" {
+		return cfg
+	}
+	out := cfg
+	if len(cfg.HTTPRules) > 0 {
+		out.HTTPRules = make([]HTTPEgressRule, len(cfg.HTTPRules))
+		for i, r := range cfg.HTTPRules {
+			r.Hostnames = qualifyHosts(r.Hostnames, clusterDomain)
+			out.HTTPRules[i] = r
+		}
+	}
+	if len(cfg.HTTPSRules) > 0 {
+		out.HTTPSRules = make([]HTTPSEgressRule, len(cfg.HTTPSRules))
+		for i, r := range cfg.HTTPSRules {
+			r.Hostnames = qualifyHosts(r.Hostnames, clusterDomain)
+			out.HTTPSRules[i] = r
+		}
+	}
+	if len(cfg.AllowedHosts) > 0 {
+		out.AllowedHosts = qualifyHosts(cfg.AllowedHosts, clusterDomain)
+	}
+	return out
+}
+
+func qualifyHosts(hosts []string, clusterDomain string) []string {
+	out := make([]string, len(hosts))
+	for i, h := range hosts {
+		out[i] = QualifyClusterServiceHost(h, clusterDomain)
+	}
+	return out
+}
+
 // BuildEgressPolicy constructs the per-actor Substrate EgressPolicy from resolved HTTP,
 // intercepted HTTPS, and TLS-passthrough rules.
 func BuildEgressPolicy(atespace string, httpRules []HTTPEgressRule, httpsRules []HTTPSEgressRule, tlsHosts []string) *ateapi.EgressPolicy {

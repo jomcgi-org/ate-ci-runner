@@ -83,6 +83,9 @@ substrate:
   actorPrefix: ""
   # "dispatch" uses POST /dispatch (ate-ci-runner agent); "run-jit" uses POST /run-jit (legacy compat).
   dispatchMode: dispatch
+  # Optional Kubernetes cluster DNS domain (e.g. "cluster.local") appended to short ".svc"
+  # hostnames in egress.httpRules / httpsRules and rbe.endpoint for sandboxes without search domains.
+  clusterDomain: ""
 
 # Per-actor default-deny EgressPolicy attached to every spawned sandbox runner.
 # Provider defaults (e.g. github-actions minimal hosts) are added automatically.

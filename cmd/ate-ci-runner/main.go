@@ -106,6 +106,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		templatePrefix   = fs.String("template-prefix", "ci-runner-", "ActorTemplate name prefix for active warm seeds")
 		actorPrefix      = fs.String("actor-prefix", "ci-runner-", "Prefix for single-use ephemeral runner actors")
 		dispatchMode     = fs.String("dispatch-mode", string(substrate.DispatchModeGeneric), "Actor dispatch contract: dispatch or run-jit")
+		clusterDomain    = fs.String("cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules and --rbe-endpoint")
 		egressConfigFile = fs.String("egress-config", "", "Optional YAML file defining presets, allowedHosts, and httpRules")
 		egressPresetsCSV = fs.String("egress-presets", "", "Comma-separated egress preset names (e.g. github-actions,bazel-bcr,oci-registries)")
 		egressHostsCSV   = fs.String("egress-hosts", "", "Comma-separated extra TLS allowed hostnames")
@@ -188,6 +189,8 @@ func runServe(args []string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	egressCfg = substrate.QualifyEgressConfig(egressCfg, *clusterDomain)
+	qualifiedRBE := substrate.QualifyClusterEndpoint(*rbeEndpoint, *clusterDomain)
 	tlsHosts, err := substrate.ResolveTLSHosts(egressCfg, prov.DefaultEgressHosts())
 	if err != nil {
 		return err
@@ -214,7 +217,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		HTTPSEgress:  egressCfg.HTTPSRules,
 		TLSHosts:     tlsHosts,
 		ExtraEnv:     extraEnv,
-		RBEEndpoint:  *rbeEndpoint,
+		RBEEndpoint:  qualifiedRBE,
 		RBEInstance:  *rbeInstance,
 	}, logger.With("component", "substrate"))
 	if err != nil {
