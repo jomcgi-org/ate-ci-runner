@@ -119,7 +119,15 @@ jobs:
           sed -i "s|^  digest: .*|  digest: \"${IMAGE_DIGEST}\"|" /tmp/chart/values.yaml
           helm package /tmp/chart --version "${CHART_VERSION}" --app-version "${CHART_VERSION}" -d /tmp/pkg
           pkg="$(ls /tmp/pkg/*.tgz)"
-          helm push "${pkg}" "${CHART_REPO}" 2>&1 | tee /tmp/helm-push.log
+          for attempt in 1 2 3; do
+            if helm push "${pkg}" "${CHART_REPO}" 2>&1 | tee /tmp/helm-push.log; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
           chart_digest="$(awk '/Digest:/ {print $2}' /tmp/helm-push.log)"
           test -n "${chart_digest}"
           echo "digest=${chart_digest}" >> "${GITHUB_OUTPUT}"
