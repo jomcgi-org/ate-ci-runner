@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Go test & vet
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build static binary
+        run: CGO_ENABLED=0 go build -trimpath -o /tmp/ate-ci-runner ./cmd/ate-ci-runner
+
+  ko:
+    name: ko local build smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - uses: ko-build/setup-ko@61b4d1d396f5b2e7d6bb6fefdce3dc38d1a13445 # v0.10
+
+      - name: Build local OCI image
+        env:
+          VERSION: ci-smoke
+          KO_DOCKER_REPO: ko.local
+        run: ko build --local --bare --sbom=none ./cmd/ate-ci-runner
+
+  helm:
+    name: Helm lint & template
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - name: Lint chart
+        run: |
+          helm lint charts/ate-ci-runner \
+            --set provider.existingSecret=github-app \
+            --set provider.github.registrationUrl=https://github.com/example/repo
+
+      - name: Render default and Bazel example manifests
+        run: |
+          helm template ate-ci-runner charts/ate-ci-runner \
+            --namespace ate-system \
+            --set provider.existingSecret=github-app \
+            --set provider.github.registrationUrl=https://github.com/example/repo \
+            > /tmp/rendered-default.yaml
+          helm template ate-ci-runner charts/ate-ci-runner \
+            --namespace ate-system \
+            -f examples/bazel-values.yaml \
+            > /tmp/rendered-bazel.yaml

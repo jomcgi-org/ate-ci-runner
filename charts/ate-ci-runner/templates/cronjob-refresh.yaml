@@ -1,0 +1,115 @@
+{{- if .Values.seedRefresh.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "ate-ci-runner.fullname" . }}-refresh
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.seedRefresh.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: seed-refresh
+        spec:
+          serviceAccountName: {{ .Values.seedRefresh.serviceAccountName }}
+          restartPolicy: Never
+          terminationGracePeriodSeconds: 30
+          automountServiceAccountToken: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: refresh
+              image: {{ include "ate-ci-runner.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args:
+                - refresh
+                - --ate-bin=/cli/ko-app/kubectl-ate
+                - {{ printf "--ate-endpoint=%s" .Values.substrate.ateApiEndpoint | quote }}
+                - --ate-token-file=/var/run/ate/token
+                {{- if .Values.seedRefresh.registryPullSecret }}
+                - --docker-config-file=/var/run/registry/.dockerconfigjson
+                {{- end }}
+                - {{ printf "--registry=%s" .Values.seedRefresh.registryHost | quote }}
+                - {{ printf "--image-repo=%s" (required "seedRefresh.imageRepo is required when seedRefresh.enabled=true" .Values.seedRefresh.imageRepo) | quote }}
+                - {{ printf "--image-tag=%s" .Values.seedRefresh.imageTag | quote }}
+                - {{ printf "--atespace=%s" .Values.substrate.atespace | quote }}
+                - {{ printf "--workload=%s" .Values.workerPool.workloadLabel | quote }}
+                - {{ printf "--template-prefix=%s" .Values.substrate.templatePrefix | quote }}
+                - {{ printf "--golden-template-prefix=%s" .Values.seedRefresh.goldenTemplatePrefix | quote }}
+                - {{ printf "--bridge-editor=user:system:serviceaccount:%s:%s" .Release.Namespace (include "ate-ci-runner.serviceAccountName" .) | quote }}
+                {{- if .Values.seedRefresh.containerCommand }}
+                - {{ printf "--command=%s" (join "," .Values.seedRefresh.containerCommand) | quote }}
+                {{- end }}
+                - {{ printf "--cpu-millicores=%d" (int .Values.seedRefresh.cpuMillicores) | quote }}
+                - {{ printf "--memory-bytes=%d" (int64 .Values.seedRefresh.memoryBytes) | quote }}
+                - {{ printf "--wakeup-timeout-seconds=%d" (int .Values.seedRefresh.wakeupTimeoutSeconds) | quote }}
+                {{- if .Values.seedRefresh.requireImage }}
+                - --require-image=true
+                {{- end }}
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 32Mi
+                limits:
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+                - name: cli
+                  mountPath: /cli
+                  readOnly: true
+                - name: ate-token
+                  mountPath: /var/run/ate
+                  readOnly: true
+                {{- if .Values.seedRefresh.registryPullSecret }}
+                - name: registry-pull
+                  mountPath: /var/run/registry
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: tmp
+              emptyDir:
+                sizeLimit: 32Mi
+            - name: cli
+              image:
+                reference: {{ .Values.seedRefresh.kubectlAteImage | quote }}
+                pullPolicy: IfNotPresent
+            - name: ate-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: {{ .Values.substrate.ateApiTokenAudience | quote }}
+                      expirationSeconds: 1800
+                      path: token
+            {{- if .Values.seedRefresh.registryPullSecret }}
+            - name: registry-pull
+              secret:
+                secretName: {{ .Values.seedRefresh.registryPullSecret | quote }}
+            {{- end }}
+{{- end }}

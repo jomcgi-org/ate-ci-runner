@@ -1,0 +1,59 @@
+# Example Helm values for Bazel + NativeLink RBE on GitHub Actions with
+# Agent Substrate v1.0.1 Systrap golden snapshots.
+
+provider:
+  type: github
+  existingSecret: github-app-runner-secret
+  github:
+    registrationUrl: https://github.com/my-org/my-repo
+    scaleSetName: bazel-substrate-runner
+    labels:
+      - bazel-substrate-runner
+
+scaling:
+  minRunners: 0
+  maxRunners: 4
+  runnersPerWorker: 2
+
+substrate:
+  atespace: bazel-rbe
+  templatePrefix: bazel-rbe-
+  actorPrefix: gh-bazel-
+
+egress:
+  # Minimal GitHub Actions hosts are added automatically by the github provider.
+  # Enable explicit presets for Bazel BCR and public OCI registries:
+  presets:
+    - bazel-bcr
+    - oci-registries
+    - go-proxy
+    - pypi
+  httpRules:
+    - hostnames:
+        - nativelink.nativelink.svc.cluster.local
+      ports:
+        - 50051
+
+rbe:
+  endpoint: grpc://nativelink.nativelink.svc.cluster.local:50051
+
+workerPool:
+  enabled: true
+  namespace: substrate-bazel-rbe
+  name: bazel-rbe
+  workloadLabel: bazel-rbe
+  replicas: 1
+
+hpa:
+  enabled: true
+  minReplicas: 1
+  maxReplicas: 4
+
+seedRefresh:
+  enabled: true
+  imageRepo: my-org/my-repo/bazel-seed
+  imageTag: main
+  goldenTemplatePrefix: bazel-rbe-gs-
+
+networkPolicy:
+  mode: cilium

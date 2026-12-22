@@ -1,0 +1,224 @@
+// A minimal subset of the Agent Substrate control API, for factory-run and
+// Factory v2 runners.
+//
+// Source: github.com/jomcgi-org/substrate, commit
+// 92de8c14ecc2e47159cc8943a36573553b95a6cf (branch fork/seed-slice1, HOME-925),
+// file api/ateapi/v1/ateapi.proto (Apache License 2.0, The Agent Substrate
+// Authors). This file keeps only the messages that factory callers read or
+// write, and drops every other field. The package, service and method names and
+// the field numbers match the source, so the wire format is identical.
+//
+// Regenerate the Go code with ./generate.sh. Never edit the *.pb.go files.
+
+syntax = "proto3";
+
+package substrate.ateapi.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/jomcgi-org/ate-ci-runner/pkg/ateapi;ateapi";
+
+service Control {
+  rpc GetActor(GetActorRequest) returns (Actor) {}
+  rpc CreateActor(CreateActorRequest) returns (Actor) {}
+  rpc ResumeActor(ResumeActorRequest) returns (ResumeActorResponse) {}
+  rpc DeleteActor(DeleteActorRequest) returns (Actor) {}
+  rpc ListActors(ListActorsRequest) returns (ListActorsResponse) {}
+  rpc ListActorTemplates(ListActorTemplatesRequest) returns (ListActorTemplatesResponse) {}
+  rpc GetActorEgressPolicy(GetActorEgressPolicyRequest) returns (EgressPolicy) {}
+  rpc CreateActorEgressPolicy(CreateActorEgressPolicyRequest) returns (EgressPolicy) {}
+  rpc UpdateActorEgressPolicy(UpdateActorEgressPolicyRequest) returns (EgressPolicy) {}
+  rpc DeleteActorEgressPolicy(DeleteActorEgressPolicyRequest) returns (EgressPolicy) {}
+}
+
+message ObjectRef {
+  string atespace = 1;
+  string name = 2;
+}
+
+message ResourceMetadata {
+  string atespace = 1;
+  string name = 2;
+  string uid = 3;
+  int64 version = 4;
+  google.protobuf.Timestamp create_time = 5;
+  google.protobuf.Timestamp update_time = 6;
+}
+
+enum ActorState {
+  ACTOR_STATE_UNSPECIFIED = 0;
+  ACTOR_STATE_RESUMING = 1;
+  ACTOR_STATE_RUNNING = 2;
+  ACTOR_STATE_SUSPENDING = 3;
+  ACTOR_STATE_SUSPENDED = 4;
+  ACTOR_STATE_CRASHED = 5;
+  ACTOR_STATE_DELETING = 6;
+  ACTOR_STATE_REVERTING = 7;
+}
+
+enum ForkRole {
+  FORK_ROLE_UNSPECIFIED = 0;
+  FORK_ROLE_SEED = 1;
+  FORK_ROLE_FORK = 2;
+}
+
+message ActorFork {
+  ForkRole role = 1;
+  google.protobuf.Timestamp start_time = 2;
+  int32 exit_code = 3;
+  google.protobuf.Timestamp exit_time = 4;
+  ObjectRef parent_actor = 6;
+  string parent_actor_uid = 7;
+}
+
+message ActorStatus {
+  ActorState state = 1;
+  ActorFork fork = 8;
+}
+
+message Actor {
+  ResourceMetadata metadata = 1;
+  ObjectRef actor_template = 2;
+  ActorStatus status = 5;
+}
+
+message GetActorRequest {
+  ObjectRef actor = 1;
+}
+
+message CreateActorRequest {
+  Actor actor = 1;
+  ObjectRef parent_actor = 2;
+  string parent_actor_jwt = 3 [debug_redact = true];
+}
+
+message ResumeActorRequest {
+  ObjectRef actor = 1;
+}
+
+message ResumeActorResponse {
+  Actor actor = 1;
+  bool resumed = 2;
+}
+
+message DeleteOptions {
+  int64 version = 1;
+  string uid = 2;
+}
+
+message DeleteActorRequest {
+  ObjectRef actor = 1;
+  DeleteOptions options = 2;
+}
+
+message ListOptions {
+  int32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListActorsRequest {
+  string atespace = 1;
+  ListOptions options = 2;
+}
+
+message ListActorsResponse {
+  repeated Actor actors = 1;
+  string next_page_token = 2;
+}
+
+message GoldenSnapshotStatus {
+  ObjectRef golden_tag = 1;
+  google.protobuf.Timestamp snapshot_time = 2;
+  string error_message = 3;
+}
+
+message ActorTemplateStatus {
+  GoldenSnapshotStatus golden_snapshot_status = 1;
+}
+
+message ActorTemplate {
+  ResourceMetadata metadata = 1;
+  ActorTemplateStatus status = 7;
+}
+
+message ListActorTemplatesRequest {
+  string atespace = 1;
+  ListOptions options = 2;
+}
+
+message ListActorTemplatesResponse {
+  repeated ActorTemplate actor_templates = 1;
+  string next_page_token = 2;
+}
+
+message EgressPolicy {
+  ResourceMetadata metadata = 1;
+  repeated EgressRule rules = 2;
+}
+
+message EgressRule {
+  HttpRule http = 1;
+  HttpsRule https = 2;
+  TlsPassthroughRule tls_passthrough = 3;
+}
+
+message HttpRule {
+  repeated string hostnames = 1;
+  Ports ports = 2;
+  HttpRuleEffects effects = 3;
+}
+
+message HttpsRule {
+  repeated string hostnames = 1;
+  Ports ports = 2;
+  HttpRuleEffects effects = 3;
+}
+
+message TlsPassthroughRule {
+  repeated string hostnames = 1;
+  Ports ports = 2;
+}
+
+message Ports {
+  AllPorts all = 1;
+  repeated int32 numbers = 2;
+}
+
+message AllPorts {}
+
+message HttpRuleEffects {
+  repeated CredentialHeader replace_headers = 1;
+}
+
+message CredentialHeader {
+  string header = 1;
+  string prefix = 2;
+  string credential_uri = 3;
+  ActorJwtSource actor_jwt = 4;
+}
+
+message ActorJwtSource {
+  repeated string audiences = 1;
+  int64 expiration_seconds = 2;
+}
+
+message GetActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  string name = 2;
+}
+
+message CreateActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  EgressPolicy egress_policy = 2;
+}
+
+message UpdateActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  EgressPolicy egress_policy = 2;
+}
+
+message DeleteActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  string name = 2;
+  DeleteOptions options = 3;
+}

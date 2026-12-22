@@ -1,0 +1,14 @@
+# ko configuration for reproducible, distroless, multi-arch OCI builds with SPDX SBOMs.
+# See: https://ko.build/configuration/
+defaultBaseImage: cgr.dev/chainguard/static:latest
+
+builds:
+  - id: ate-ci-runner
+    main: ./cmd/ate-ci-runner
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X main.version={{ .Env.VERSION }}

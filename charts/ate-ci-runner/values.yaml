@@ -1,0 +1,141 @@
+# Default values for ate-ci-runner.
+# Every security-relevant setting (image digest, egress hosts, RBE endpoints, RBAC)
+# is explicit here so reviewers can audit what runs in their cluster before installing.
+
+image:
+  repository: ghcr.io/jomcgi-org/ate-ci-runner
+  # Set digest for immutable installs (populated automatically by release workflow).
+  digest: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# CI provider configuration.
+provider:
+  # Supported providers: "github" (more via pkg/provider.Provider).
+  type: github
+  # Name of an existing Kubernetes Secret holding provider credentials.
+  # For GitHub App: keys client-id (or app-id), installation-id, private-key.
+  # For GitHub PAT: key token (or pat / github-token).
+  existingSecret: ""
+  github:
+    # Repository or organization URL, e.g. https://github.com/my-org/my-repo
+    registrationUrl: ""
+    scaleSetName: ate-ci-runner
+    runnerGroup: default
+    labels: []
+    runnerBinary: /opt/actions-runner/bin/Runner.Listener
+
+scaling:
+  minRunners: 0
+  maxRunners: 4
+  # Concurrent runner actors that fit on one Substrate WorkerPool pod (for HPA demand metric).
+  runnersPerWorker: 2
+  reapInterval: 30s
+  spawnTimeout: 60s
+  runnerWorkDir: /tmp/runner-work
+
+# Agent Substrate control plane & router coordinates (vanilla ate-system defaults).
+substrate:
+  ateApiEndpoint: api.ate-system.svc:443
+  ateApiServerName: api.ate-system.svc
+  ateApiTokenAudience: api.ate-system.svc
+  routerUrl: https://atenet-router.ate-system.svc:443
+  routerServerName: atenet-router.ate-system.svc
+  atespace: ci-runners
+  templatePrefix: ci-runner-
+  actorPrefix: ci-runner-
+  # "dispatch" uses POST /dispatch (ate-ci-runner agent); "run-jit" uses POST /run-jit (legacy compat).
+  dispatchMode: dispatch
+
+# Per-actor default-deny EgressPolicy attached to every spawned sandbox runner.
+# Provider defaults (e.g. github-actions minimal hosts) are added automatically.
+# Add workload presets or explicit hosts here so every outbound domain is reviewable.
+egress:
+  # Named presets: github-actions, bazel-bcr, oci-registries, go-proxy, pypi, npm, alpine
+  presets: []
+  # Additional TLS (port 443) SNI hostnames allowed from inside runner sandboxes.
+  allowedHosts: []
+  # Optional plaintext HTTP/h2c rules (e.g. in-cluster NativeLink / BuildBuddy / Buildbarn RBE).
+  httpRules: []
+  # Example:
+  #   - hostnames:
+  #       - nativelink.nativelink.svc.cluster.local
+  #     ports:
+  #       - 50051
+
+# Optional Remote Build Execution endpoint passed to runners via RBE_ENDPOINT / NATIVELINK_ENDPOINT.
+rbe:
+  endpoint: ""
+
+# Optional: manage a vanilla Agent Substrate Systrap gVisor WorkerPool.
+workerPool:
+  enabled: false
+  namespace: substrate-ci-runners
+  createNamespace: true
+  name: ci-runners
+  workloadLabel: ci-runners
+  replicas: 1
+  # Upstream Agent Substrate Systrap gVisor worker image (pin by digest in production).
+  workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.1@sha256:97ca74cd2cabc3fd28ac67790ed3b1f25b7b4247709a316ff374a428822c420e
+  sandboxClassConfigRef: gvisor-default
+  serviceAccountName: systrap-worker
+  nodeAffinity: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 200m
+      memory: 1Gi
+    limits:
+      cpu: "6"
+      memory: 10Gi
+
+# Optional: HorizontalPodAutoscaler for the WorkerPool using Prometheus Adapter external metrics.
+hpa:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 4
+  metricName: ate_ci_runner_worker_pool_workers_wanted
+
+# Optional: CronJob that tracks a mutable seed OCI tag and performs blue/green
+# golden-snapshot ActorTemplate rollovers.
+seedRefresh:
+  enabled: false
+  schedule: "*/15 * * * *"
+  serviceAccountName: ate-client
+  registryHost: ghcr.io
+  imageRepo: ""
+  imageTag: main
+  goldenTemplatePrefix: ci-runner-gs-
+  kubectlAteImage: ghcr.io/kagent-dev/substrate/kubectl-ate:v1.0.1
+  registryPullSecret: ""
+  cpuMillicores: 2000
+  memoryBytes: 4294967296
+  wakeupTimeoutSeconds: 300
+  requireImage: false
+  containerCommand: []
+
+# Optional network policies. Choose "none", "kubernetes", or "cilium".
+networkPolicy:
+  mode: none
+  ciliumDnsHostnames:
+    - api.github.com
+  ciliumDnsPatterns:
+    - "*.actions.githubusercontent.com"
+
+metrics:
+  port: 9090
+  prometheusScrapeAnnotations: true
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 48Mi
+  limits:
+    memory: 256Mi

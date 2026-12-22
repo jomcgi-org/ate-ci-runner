@@ -1,0 +1,41 @@
+# Reproducible Wolfi (glibc) Layer 1 seed base image for apko.
+# Lock with: apko lock seed/apko.yaml
+# Build with: apko publish seed/apko.yaml ghcr.io/<org>/ate-ci-runner-base:latest --sbom=true
+#
+# Wolfi uses glibc, so GitHub Actions Runner.Listener (.NET) and standard Linux
+# toolchains work without musl compatibility shims, while every OS package is pinned
+# by SHA-256 in apko.lock.json and covered by an automatic SPDX SBOM.
+contents:
+  repositories:
+    - https://packages.wolfi.dev/os
+  keyring:
+    - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  packages:
+    - bash
+    - ca-certificates-bundle
+    - curl
+    - git
+    - glibc
+    - icu
+    - jq
+    - krb5-libs
+    - libgcc
+    - libstdc++
+    - openssl
+    - posix-libc-utils
+    - tar
+    - unzip
+    - zlib
+
+archs:
+  - x86_64
+  - aarch64
+
+environment:
+  HOME: /tmp
+  PATH: /usr/local/bin:/usr/bin:/bin
+
+work-dir: /ws
+
+entrypoint:
+  command: /usr/local/bin/ate-ci-runner agent

@@ -1,0 +1,412 @@
+// Package agent implements the in-sandbox HTTP entrypoint for Agent Substrate golden-snapshot
+// CI runner actors.
+//
+// Lifecycle:
+//  1. Optional warmup phase before golden snapshot capture (e.g. warming a Bazel Skyframe JVM
+//     or language toolchain cache offline).
+//  2. HTTP server on :80 (or --port) serving:
+//     - GET  /healthz   200 JSON (Substrate wakeupProbe)
+//     - POST /dispatch  Starts one provider-agnostic ephemeral runner command, returns 202 Accepted,
+//     and exits the actor when the runner process finishes.
+//     - POST /run-jit   Backwards-compatible GitHub Actions JIT runner endpoint.
+package agent
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jomcgi-org/ate-ci-runner/pkg/provider"
+)
+
+const (
+	maxBodyBytes      = 128 * 1024
+	maxJITConfigBytes = 65536
+)
+
+var (
+	safeRunnerNameRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`)
+	safeEndpointRe   = regexp.MustCompile(`^grpcs?://[0-9A-Za-z._:-]{1,253}$`)
+)
+
+// Config configures the in-sandbox agent server.
+type Config struct {
+	ListenAddr       string
+	WorkspaceDir     string
+	WarmupCmd        string
+	RunnerBinary     string
+	RunnerDir        string
+	SystemCABundle   string
+	EgressMITMCA     string
+	CombinedCABundle string
+	MetaFile         string
+	DefaultWorkDir   string
+}
+
+// DefaultConfig returns production defaults for an Agent Substrate sandbox container.
+func DefaultConfig() Config {
+	return Config{
+		ListenAddr:       ":80",
+		WorkspaceDir:     "/ws",
+		RunnerBinary:     "/opt/actions-runner/bin/Runner.Listener",
+		RunnerDir:        "/opt/actions-runner",
+		SystemCABundle:   "/etc/ssl/certs/ca-certificates.crt",
+		EgressMITMCA:     "/etc/substrate/ca/egress-mitm.crt",
+		CombinedCABundle: "/tmp/substrate-ca-bundle.crt",
+		MetaFile:         "/etc/ate-ci-seed-meta.json",
+		DefaultWorkDir:   "/tmp/runner-work",
+	}
+}
+
+// Server serves /healthz, /dispatch, and /run-jit inside a single-use sandbox actor.
+type Server struct {
+	cfg      Config
+	warmupMS float64
+	meta     map[string]any
+	logger   *slog.Logger
+	exitFn   func(int)
+
+	mu            sync.Mutex
+	runnerStarted bool
+	runnerPID     int
+	runnerName    string
+}
+
+// New constructs a Server with the given config.
+func New(cfg Config, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	return &Server{
+		cfg:    cfg,
+		meta:   readMeta(cfg.MetaFile),
+		logger: logger,
+		exitFn: os.Exit,
+	}
+}
+
+func readMeta(path string) map[string]any {
+	if path == "" {
+		return map[string]any{}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if err := json.Unmarshal(data, &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+// RunWarmup executes Config.WarmupCmd (if configured) before golden snapshot capture.
+func (s *Server) RunWarmup(ctx context.Context) error {
+	if strings.TrimSpace(s.cfg.WarmupCmd) == "" {
+		return nil
+	}
+	start := time.Now()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", s.cfg.WarmupCmd)
+	if s.cfg.WorkspaceDir != "" {
+		cmd.Dir = s.cfg.WorkspaceDir
+	}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("warmup command failed: %w", err)
+	}
+	s.warmupMS = float64(time.Since(start).Milliseconds())
+	s.logger.Info("seed warmup complete", slog.Float64("warmup_ms", s.warmupMS))
+	return nil
+}
+
+// Handler returns the HTTP handler for the sandbox agent.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("POST /dispatch", s.handleDispatch)
+	mux.HandleFunc("POST /run-jit", s.handleRunJIT)
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	body, _ := json.Marshal(payload)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	started := s.runnerStarted
+	pid := s.runnerPID
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"warmup_ms":      s.warmupMS,
+		"runner_started": started,
+		"runner_pid":     pid,
+		"meta":           s.meta,
+	})
+}
+
+func validateWorkDir(raw, fallback string) (string, error) {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		val = fallback
+	}
+	clean := filepath.Clean(val)
+	if !filepath.IsAbs(clean) || (clean != "/tmp" && !strings.HasPrefix(clean, "/tmp/")) {
+		return "", fmt.Errorf("work_dir must stay under /tmp/: %q", raw)
+	}
+	return clean, nil
+}
+
+func (s *Server) buildCombinedCA() (string, error) {
+	egressPEM, err := os.ReadFile(s.cfg.EgressMITMCA)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, statErr := os.Stat(s.cfg.SystemCABundle); statErr == nil {
+				return s.cfg.SystemCABundle, nil
+			}
+			return "", nil
+		}
+		return "", err
+	}
+	var parts []string
+	if sysPEM, err := os.ReadFile(s.cfg.SystemCABundle); err == nil {
+		if trimmed := strings.TrimSpace(string(sysPEM)); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if trimmed := strings.TrimSpace(string(egressPEM)); trimmed != "" {
+		parts = append(parts, trimmed)
+	}
+	if len(parts) == 0 {
+		return "", nil
+	}
+	if err := os.MkdirAll(filepath.Dir(s.cfg.CombinedCABundle), 0o755); err != nil {
+		return "", err
+	}
+	content := strings.Join(parts, "\n\n") + "\n"
+	if err := os.WriteFile(s.cfg.CombinedCABundle, []byte(content), 0o644); err != nil {
+		return "", err
+	}
+	return s.cfg.CombinedCABundle, nil
+}
+
+func (s *Server) buildEnv(extra map[string]string, workDir string) []string {
+	merged := make(map[string]string)
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			merged[k] = v
+		}
+	}
+	if bundle, err := s.buildCombinedCA(); err == nil && bundle != "" {
+		merged["SSL_CERT_FILE"] = bundle
+		merged["GIT_SSL_CAINFO"] = bundle
+		merged["CURL_CA_BUNDLE"] = bundle
+		merged["REQUESTS_CA_BUNDLE"] = bundle
+	}
+	if _, err := os.Stat(s.cfg.EgressMITMCA); err == nil {
+		merged["NODE_EXTRA_CA_CERTS"] = s.cfg.EgressMITMCA
+	}
+	if _, ok := merged["HOME"]; !ok {
+		merged["HOME"] = "/tmp"
+	}
+	merged["RUNNER_WORKDIR"] = workDir
+	for k, v := range extra {
+		if k != "" {
+			merged[k] = v
+		}
+	}
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []string, workDir string, procDir string, extraEnv map[string]string) {
+	if len(argv) == 0 || !filepath.IsAbs(argv[0]) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "command[0] must be an absolute executable path"})
+		return
+	}
+	if _, err := os.Stat(argv[0]); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": fmt.Sprintf("runner binary missing: %s", argv[0])})
+		return
+	}
+
+	s.mu.Lock()
+	if s.runnerStarted {
+		pid := s.runnerPID
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":         false,
+			"error":      "runner already started in this single-use actor",
+			"runner_pid": pid,
+		})
+		return
+	}
+	s.runnerStarted = true
+	s.mu.Unlock()
+
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		s.resetStarted()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	cmd := exec.Command(argv[0], argv[1:]...)
+	if procDir != "" {
+		if _, err := os.Stat(procDir); err == nil {
+			cmd.Dir = procDir
+		}
+	}
+	cmd.Env = s.buildEnv(extraEnv, workDir)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Start(); err != nil {
+		s.resetStarted()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	pid := cmd.Process.Pid
+	s.mu.Lock()
+	s.runnerPID = pid
+	s.runnerName = runnerName
+	s.mu.Unlock()
+
+	s.logger.Info("runner started", slog.String("runner", runnerName), slog.Int("pid", pid))
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":          true,
+		"runner_pid":  pid,
+		"runner_name": runnerName,
+	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+
+	go func() {
+		err := cmd.Wait()
+		code := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				code = exitErr.ExitCode()
+			} else {
+				code = 1
+			}
+		}
+		s.logger.Info("runner exited", slog.String("runner", runnerName), slog.Int("pid", pid), slog.Int("exit_code", code))
+		time.Sleep(250 * time.Millisecond)
+		s.exitFn(code)
+	}()
+}
+
+func (s *Server) resetStarted() {
+	s.mu.Lock()
+	s.runnerStarted = false
+	s.mu.Unlock()
+}
+
+func (s *Server) handleDispatch(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	var req provider.Bootstrap
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
+		return
+	}
+	if req.RunnerName != "" && !safeRunnerNameRe.MatchString(req.RunnerName) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid runner_name"})
+		return
+	}
+	workDir, err := validateWorkDir(req.WorkDir, s.cfg.DefaultWorkDir)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	procDir := s.cfg.RunnerDir
+	if len(req.Command) > 0 && req.Command[0] != s.cfg.RunnerBinary {
+		procDir = workDir
+	}
+	s.startProcess(w, req.RunnerName, req.Command, workDir, procDir, req.Env)
+}
+
+type legacyRunJITRequest struct {
+	JITConfig          string `json:"jit_config"`
+	RunnerName         string `json:"runner_name"`
+	NativeLinkEndpoint string `json:"nativelink_endpoint"`
+	WorkDir            string `json:"work_dir"`
+}
+
+func (s *Server) handleRunJIT(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	var req legacyRunJITRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
+		return
+	}
+	jit := strings.TrimSpace(req.JITConfig)
+	if jit == "" || len(jit) > maxJITConfigBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "jit_config must be a non-empty string within size limit"})
+		return
+	}
+	decoded, err := base64.StdEncoding.DecodeString(jit)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "jit_config must be valid base64"})
+		return
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(decoded, &parsed); err != nil || parsed == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "jit_config must decode to a JSON object"})
+		return
+	}
+	if req.RunnerName != "" && !safeRunnerNameRe.MatchString(req.RunnerName) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid runner_name"})
+		return
+	}
+	if req.NativeLinkEndpoint != "" && !safeEndpointRe.MatchString(req.NativeLinkEndpoint) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid nativelink_endpoint"})
+		return
+	}
+	workDir, err := validateWorkDir(req.WorkDir, s.cfg.DefaultWorkDir)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	env := map[string]string{
+		"RUNNER_ALLOW_RUNASROOT":       "1",
+		"DOTNET_EnableDiagnostics":     "0",
+		"DOTNET_EnableWriteXorExecute": "0",
+	}
+	if req.NativeLinkEndpoint != "" {
+		env["NATIVELINK_ENDPOINT"] = req.NativeLinkEndpoint
+		env["RBE_ENDPOINT"] = req.NativeLinkEndpoint
+	}
+	argv := []string{s.cfg.RunnerBinary, "run", "--jitconfig", jit}
+	s.startProcess(w, req.RunnerName, argv, workDir, s.cfg.RunnerDir, env)
+}

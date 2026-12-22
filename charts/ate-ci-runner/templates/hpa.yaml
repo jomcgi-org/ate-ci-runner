@@ -1,0 +1,43 @@
+{{- if and .Values.workerPool.enabled .Values.hpa.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ .Values.workerPool.name }}
+  namespace: {{ .Values.workerPool.namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: ate.dev/v1
+    kind: WorkerPool
+    name: {{ .Values.workerPool.name }}
+  minReplicas: {{ int .Values.hpa.minReplicas }}
+  maxReplicas: {{ int .Values.hpa.maxReplicas }}
+  metrics:
+    - type: External
+      external:
+        metric:
+          name: {{ .Values.hpa.metricName }}
+          selector:
+            matchLabels:
+              pool_namespace: {{ .Values.workerPool.namespace | quote }}
+              pool: {{ .Values.workerPool.name | quote }}
+        target:
+          type: AverageValue
+          averageValue: "1"
+  behavior:
+    scaleUp:
+      tolerance: "0"
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 15
+    scaleDown:
+      tolerance: "0"
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+{{- end }}

@@ -1,0 +1,22 @@
+apiVersion: v2
+name: ate-ci-runner
+description: Ephemeral sandboxed CI runners powered by Agent Substrate golden snapshots
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/jomcgi-org/ate-ci-runner
+sources:
+  - https://github.com/jomcgi-org/ate-ci-runner
+keywords:
+  - agent-substrate
+  - ate
+  - gvisor
+  - ci
+  - github-actions
+  - bazel
+  - sandbox
+maintainers:
+  - name: jomcgi-org
+    url: https://github.com/jomcgi-org/ate-ci-runner
+annotations:
+  artifacthub.io/license: Apache-2.0

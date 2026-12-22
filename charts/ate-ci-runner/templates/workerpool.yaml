@@ -1,0 +1,49 @@
+{{- if .Values.workerPool.enabled }}
+{{- if .Values.workerPool.createNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.workerPool.namespace }}
+  labels:
+    # gVisor workers require SYS_ADMIN and no seccomp profile.
+    pod-security.kubernetes.io/enforce: privileged
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+---
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.workerPool.serviceAccountName }}
+  namespace: {{ .Values.workerPool.namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: {{ .Values.workerPool.name }}
+  namespace: {{ .Values.workerPool.namespace }}
+  labels:
+    workload: {{ .Values.workerPool.workloadLabel }}
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  replicas: {{ int .Values.workerPool.replicas }}
+  workerImage: {{ .Values.workerPool.workerImage | quote }}
+  sandboxClasses:
+    - name: gvisor
+      configRef:
+        name: {{ .Values.workerPool.sandboxClassConfigRef }}
+  template:
+    serviceAccountName: {{ .Values.workerPool.serviceAccountName }}
+    {{- with .Values.workerPool.nodeAffinity }}
+    nodeAffinity:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.workerPool.tolerations }}
+    tolerations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    resources:
+      {{- toYaml .Values.workerPool.resources | nindent 6 }}
+{{- end }}
