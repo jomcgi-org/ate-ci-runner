@@ -1,0 +1,113 @@
+# Example Helm values for incremental same-template Substrate Tag snapshots
+# (ate-ci-runner v0.5.0+).
+#
+# Instead of rebuilding OCI workspace images on every commit, keep the base
+# runtime image immutable (only rebuilt on toolchain/runner upgrades) and let
+# `tagRefresh` maintain a rolling chain of warm memory+rootfs Substrate Tags
+# tracking `main`. Ephemeral PR runners fork from the newest verified tag in
+# ~500ms with a hot build-tool JVM and a strictly read-only RBE Action Cache.
+
+provider:
+  type: github
+  existingSecret: ci-runners-github-app
+  github:
+    registrationUrl: https://github.com/example-org/example-repo
+    scaleSetName: ci-incremental-tags
+    labels:
+      - ci-incremental-tags
+
+runners:
+  cpu: "4"
+  memory: 8Gi
+  max: 4
+  min: 0
+  perWorker: 1
+  warmWorkers: 1
+
+substrate:
+  atespace: ci-incremental
+  templatePrefix: ci-base-gs-
+  tagPrefix: ci-warm-t-
+  actorPrefix: gh-ci-
+  dispatchMode: dispatch
+  clusterDomain: cluster.local
+
+# PR runners get read-only RBE Action Cache access.
+egress:
+  presets:
+    - github-actions
+    - bazel-bcr
+    - oci-registries
+    - go-proxy
+    - pypi
+    - npm
+    - rust
+  httpRules:
+    - hostnames:
+        - nativelink.nativelink.svc
+      ports:
+        - 50051
+
+rbe:
+  endpoint: grpc://nativelink.nativelink.svc:50051
+
+workerPool:
+  enabled: true
+  namespace: substrate-ci-incremental
+  name: ci-incremental
+  workloadLabel: ci-incremental
+
+hpa:
+  enabled: true
+
+# Reconciles the immutable base runtime image (rare toolchain bumps only).
+seedRefresh:
+  enabled: true
+  schedule: "0 * * * *"
+  serviceAccountName: ate-client
+  registryHost: ghcr.io
+  imageRepo: example-org/example-repo/ci-base
+  imageTag: main
+  goldenTemplatePrefix: ci-base-gs-
+  containerCommand:
+    - /usr/local/bin/ate-ci-runner
+    - agent
+    - --workspace=/ws
+    - --warm-cmd=/usr/local/bin/warm.sh
+
+# Maintains the rolling incremental Substrate Tag chain on `main` using a
+# dedicated trusted maintenance EgressPolicy + writable RBE Action Cache (:50052).
+tagRefresh:
+  enabled: true
+  schedule: "*/5 * * * *"
+  serviceAccountName: ate-client
+  tagPrefix: ci-warm-t-
+  git:
+    url: https://github.com/example-org/example-repo.git
+    ref: main
+  egress:
+    presets:
+      - github-actions
+      - bazel-bcr
+      - oci-registries
+      - go-proxy
+      - pypi
+      - npm
+      - rust
+    httpRules:
+      - hostnames:
+          - nativelink-trusted.nativelink.svc
+        ports:
+          - 50052
+  rbe:
+    endpoint: grpc://nativelink-trusted.nativelink.svc:50052
+  keepTags: 2
+  maxChainDepth: 24
+  maxBaseAge: "24h"
+  warmTimeout: "20m"
+  suspendTimeout: "10m"
+
+networkPolicy:
+  mode: cilium
+  substrateNamespace: ate-system
+  allowSubstrateApiIngress: true
