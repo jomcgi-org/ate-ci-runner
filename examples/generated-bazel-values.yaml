@@ -1,0 +1,198 @@
+# Example: Generated-manifest Bazel monorepo on managed Kubernetes (EKS / GKE / AKS)
+# using KEDA (scale-to-zero overnight + business-hours cron warmup), Prometheus Operator
+# ServiceMonitor, RBE instance + extra runner env, Substrate actor_jwt egress injection,
+# a read-only GitHub App for seed checkout, and a cloud-agnostic registry auth initContainer.
+#
+# Install:
+#   helm upgrade --install ci-runners oci://ghcr.io/jomcgi-org/charts/ate-ci-runner \
+#     --namespace ate-system -f examples/generated-bazel-values.yaml
+
+provider:
+  type: github
+  # Scale-set GitHub App Secret (requires Administration: write on the target repo/org).
+  existingSecret: github-scaleset-app
+  github:
+    registrationUrl: https://github.com/my-org/my-bazel-monorepo
+    scaleSetName: bazel-warm-pr
+    labels:
+      - bazel-warm-pr
+
+runners:
+  cpu: "2"
+  memory: 4Gi
+  max: 8
+  perWorker: 2
+  # Scale to zero when idle; the KEDA cron trigger below keeps 1 warm worker during
+  # business hours and ahead of scheduled seed refreshes so dedicated nodes scale down overnight.
+  warmWorkers: 0
+  # Non-secret runner configuration injected into /dispatch.
+  # Note: CUSTOM_ACTIONS_RESULTS_URL only redirects Actions cache v2 when the seed image
+  # ships a cache-aware runner binary.
+  extraEnv:
+    ACTIONS_CACHE_URL: http://gha-cache-proxy.ci.svc.cluster.local:8080/
+    CUSTOM_ACTIONS_RESULTS_URL: http://gha-cache-proxy.ci.svc.cluster.local:8080/
+    NATIVELINK_OIDC_AUDIENCE: rbe-pr
+
+rbe:
+  endpoint: grpc://nativelink.rbe.svc.cluster.local:50051
+  instance: pr
+
+egress:
+  presets:
+    - github-actions
+    - bazel-bcr
+    - oci-registries
+    - go-proxy
+    - pypi
+  httpRules:
+    - hostnames:
+        - nativelink.rbe.svc.cluster.local
+      ports:
+        - 50051
+      # Optional: inject a Substrate-minted actor JWT at the egress gateway so RBE/Envoy
+      # verifies the caller's trust-tiered atespace without granting workflows id-token: write.
+      effects:
+        replaceHeaders:
+          - header: Authorization
+            prefix: "Bearer "
+            actorJwt:
+              audiences:
+                - rbe-pr
+              expirationSeconds: 300
+    - hostnames:
+        - gha-cache-proxy.ci.svc.cluster.local
+      ports:
+        - 8080
+
+workerPool:
+  enabled: true
+  namespace: substrate-bazel-pr
+  name: bazel-pr
+  workloadLabel: bazel-pr
+  nodeSelector:
+    karpenter.sh/nodepool: ci-workers
+  podLabels:
+    team: developer-platform
+  podAnnotations:
+    karpenter.sh/do-not-disrupt: "true"
+  tolerations:
+    - key: workload
+      operator: Equal
+      value: ci-workers
+      effect: NoSchedule
+
+keda:
+  enabled: true
+  pollingInterval: 15
+  cooldownPeriod: 300
+  prometheus:
+    serverAddress: http://prometheus-operated.monitoring.svc.cluster.local:9090
+    threshold: "1"
+  extraTriggers:
+    # Keep 1 warm worker during weekday business hours (UTC); scale to 0 overnight/weekends.
+    - type: cron
+      metadata:
+        timezone: Etc/UTC
+        start: "0 7 * * 1-5"
+        end: "0 22 * * 1-5"
+        desiredReplicas: "1"
+
+metrics:
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    labels:
+      release: kube-prometheus-stack
+
+seedBuilder:
+  enabled: true
+  schedule: "*/30 * * * *"
+  createServiceAccount: true
+  serviceAccountAnnotations:
+    # Cloud workload identity binding (e.g. AWS IRSA, GKE Workload Identity, AKS WI).
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/ate-seed-builder
+  baseImage: 123456789012.dkr.ecr.us-west-2.amazonaws.com/ci/bazel-seed-base:9.4.0
+  gitUrl: https://github.com/my-org/my-bazel-monorepo.git
+  gitRef: main
+  # Separate read-only GitHub App Secret (Contents: read only) for short-lived checkout tokens.
+  gitAppSecret: github-readonly-checkout-app
+  targetRepo: 123456789012.dkr.ecr.us-west-2.amazonaws.com/ci/bazel-seed
+  targetTag: main
+  # Cloud-agnostic registry auth hook: runs AFTER `warm` and BEFORE `publish`, writing
+  # /var/run/registry/.dockerconfigjson so `warm` never sees registry credentials.
+  registryAuthInitContainer:
+    name: ecr-auth
+    image: public.ecr.aws/aws-cli/aws-cli:2.24.0
+    command:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        REG="123456789012.dkr.ecr.us-west-2.amazonaws.com"
+        PASS="$(aws ecr get-login-password --region us-west-2)"
+        AUTH="$(printf 'AWS:%s' "${PASS}" | base64 | tr -d '\n')"
+        printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${REG}" "${AUTH}" > /var/run/registry/.dockerconfigjson
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop:
+          - ALL
+  # Generated-manifest Bazel repo: hash the manifest generator config + native language lockfiles
+  # instead of a checked-in MODULE.bazel, then run the manifest sync tool in preLayer2Cmd/preLayer3Cmd.
+  lockFiles:
+    - .bazelversion
+    - bazel.toml
+    - Cargo.lock
+    - go.sum
+    - uv.lock
+  preLayer2Cmd: "./scripts/sync-bazel-manifests.sh"
+  warmTargets: "//..."
+  warmCmd: |
+    bazel --install_base=/bazel-install --output_user_root="$SEED_CACHE_DIR" \
+      fetch --repository_cache="$SEED_CACHE_DIR/repo-cache" \
+      --repo_contents_cache="$SEED_CACHE_DIR/repo-contents-cache" //...
+    bazel --install_base=/bazel-install --output_user_root="$SEED_CACHE_DIR" shutdown
+  preLayer3Cmd: "./scripts/sync-bazel-manifests.sh"
+  minAge: 30m
+
+seedRefresh:
+  enabled: true
+  schedule: "*/30 * * * *"
+  createServiceAccount: true
+  serviceAccountName: ate-seed-refresh
+  serviceAccountAnnotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/ate-seed-refresh
+  registryHost: 123456789012.dkr.ecr.us-west-2.amazonaws.com
+  imageRepo: ci/bazel-seed
+  imageTag: main
+  registryAuthInitContainer:
+    name: ecr-auth
+    image: public.ecr.aws/aws-cli/aws-cli:2.24.0
+    command:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        REG="123456789012.dkr.ecr.us-west-2.amazonaws.com"
+        PASS="$(aws ecr get-login-password --region us-west-2)"
+        AUTH="$(printf 'AWS:%s' "${PASS}" | base64 | tr -d '\n')"
+        printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${REG}" "${AUTH}" > /var/run/registry/.dockerconfigjson
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop:
+          - ALL
+  containerEnv:
+    WARMUP_CMD: "bazel build --nobuild //..."
+
+networkPolicy:
+  mode: kubernetes
+  metricsIngress:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: prometheus

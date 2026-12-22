@@ -1,11 +1,15 @@
 {{- if .Values.workerPool.enabled }}
+{{- $sandboxClass := default "gvisor" .Values.workerPool.sandboxClass -}}
+{{- if not (or (eq $sandboxClass "gvisor") (eq $sandboxClass "microvm")) -}}
+{{- fail (printf "workerPool.sandboxClass must be \"gvisor\" or \"microvm\", got %q" $sandboxClass) -}}
+{{- end -}}
 {{- if .Values.workerPool.createNamespace }}
 apiVersion: v1
 kind: Namespace
 metadata:
   name: {{ .Values.workerPool.namespace }}
   labels:
-    # gVisor workers require SYS_ADMIN and no seccomp profile.
+    # gVisor and microVM workers require privileged capabilities (SYS_ADMIN / KVM).
     pod-security.kubernetes.io/enforce: privileged
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 ---
@@ -30,7 +34,7 @@ metadata:
     workload: {{ .Values.workerPool.workloadLabel }}
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
-  {{- if not .Values.hpa.enabled }}
+  {{- if and (not .Values.hpa.enabled) (not .Values.keda.enabled) }}
   {{- if not (kindIs "invalid" .Values.workerPool.replicas) }}
   replicas: {{ int .Values.workerPool.replicas }}
   {{- else }}
@@ -39,11 +43,31 @@ spec:
   {{- end }}
   workerImage: {{ .Values.workerPool.workerImage | quote }}
   sandboxClasses:
-    - name: gvisor
+    - name: {{ $sandboxClass }}
+      {{- if and (eq $sandboxClass "gvisor") .Values.workerPool.sandboxClassPlatform }}
+      platform: {{ .Values.workerPool.sandboxClassPlatform }}
+      {{- end }}
+      {{- if .Values.workerPool.sandboxClassConfigRef }}
       configRef:
         name: {{ .Values.workerPool.sandboxClassConfigRef }}
+      {{- end }}
   template:
     serviceAccountName: {{ include "ate-ci-runner.workerServiceAccountName" . }}
+    {{- with .Values.workerPool.podLabels }}
+    labels:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.workerPool.podAnnotations }}
+    annotations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.workerPool.priorityClassName }}
+    priorityClassName: {{ . | quote }}
+    {{- end }}
+    {{- with .Values.workerPool.nodeSelector }}
+    nodeSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     {{- with .Values.workerPool.nodeAffinity }}
     nodeAffinity:
       {{- toYaml . | nindent 6 }}
@@ -58,4 +82,11 @@ spec:
       limits:
         cpu: {{ include "ate-ci-runner.workerCPULimit" . | quote }}
         memory: {{ include "ate-ci-runner.workerMemoryLimit" . | quote }}
+        {{- if and .Values.workerPool.resources .Values.workerPool.resources.limits }}
+        {{- range $k := keys .Values.workerPool.resources.limits | sortAlpha }}
+        {{- if and (ne $k "cpu") (ne $k "memory") }}
+        {{ $k | quote }}: {{ index $.Values.workerPool.resources.limits $k | toYaml }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
 {{- end }}

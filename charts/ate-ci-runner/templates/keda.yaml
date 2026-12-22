@@ -1,0 +1,35 @@
+{{- if and .Values.workerPool.enabled .Values.keda.enabled }}
+{{- $defaultQuery := printf `sum(max by (source) (ate_ci_runner_worker_pool_demand{pool_namespace=%q,pool=%q,source=~"actors|pending"}))` .Values.workerPool.namespace .Values.workerPool.name -}}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ .Values.workerPool.name }}
+  namespace: {{ .Values.workerPool.namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: ate.dev/v1
+    kind: WorkerPool
+    name: {{ .Values.workerPool.name }}
+  pollingInterval: {{ int .Values.keda.pollingInterval }}
+  cooldownPeriod: {{ int .Values.keda.cooldownPeriod }}
+  minReplicaCount: {{ include "ate-ci-runner.kedaMinReplicas" . }}
+  maxReplicaCount: {{ include "ate-ci-runner.kedaMaxReplicas" . }}
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: {{ required "keda.prometheus.serverAddress is required when keda.enabled=true" .Values.keda.prometheus.serverAddress | quote }}
+        query: {{ default $defaultQuery .Values.keda.prometheus.query | quote }}
+        threshold: {{ .Values.keda.prometheus.threshold | quote }}
+        {{- if .Values.keda.prometheus.authModes }}
+        authModes: {{ .Values.keda.prometheus.authModes | quote }}
+        {{- end }}
+      {{- with .Values.keda.prometheus.authenticationRef }}
+      authenticationRef:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- with .Values.keda.extraTriggers }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

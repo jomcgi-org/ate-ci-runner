@@ -16,6 +16,13 @@ serviceAccount:
   name: ""
   annotations: {}
 
+# Optional controller pod metadata and scheduling hooks.
+podLabels: {}
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+priorityClassName: ""
+
 # CI provider configuration.
 provider:
   # Supported providers: "github" (GitHub Actions scaleset) or "webhook" (neutral HTTP API).
@@ -38,8 +45,8 @@ provider:
       type: ClusterIP
       annotations: {}
 
-# Runner sizing & scaling — WorkerPool pod limits and HPA bounds are auto-derived from
-# these values (you only need to override workerPool.resources or hpa.* for shared pools).
+# Runner sizing & scaling — WorkerPool pod limits and HPA/KEDA bounds are auto-derived from
+# these values (you only need to override workerPool.resources or hpa.*/keda.* for shared pools).
 runners:
   # Per-job sandbox CPU and memory (standard Kubernetes quantities).
   cpu: "2"
@@ -58,6 +65,10 @@ runners:
   reapInterval: 30s
   # Keep active CI jobs running across controller upgrades (set true only to abort on exit).
   deleteOnShutdown: false
+  # Additional non-secret environment variables injected into runner /dispatch payloads
+  # (e.g. ACTIONS_CACHE_URL, CUSTOM_ACTIONS_RESULTS_URL, NATIVELINK_OIDC_AUDIENCE).
+  # Never put static secrets here; use Substrate egress header injection (actorJwt / credentialUri) instead.
+  extraEnv: {}
 
 # Agent Substrate control plane & router coordinates (vanilla ate-system defaults).
 # Leave atespace / templatePrefix / actorPrefix empty to use unique release-scoped names.
@@ -80,33 +91,48 @@ egress:
   presets: []
   # Additional TLS (port 443) SNI hostnames allowed from inside runner sandboxes.
   allowedHosts: []
-  # Optional plaintext HTTP/h2c rules (e.g. in-cluster NativeLink / BuildBuddy / Buildbarn RBE).
+  # Optional plaintext HTTP/h2c rules (e.g. in-cluster NativeLink / BuildBuddy / Buildbarn RBE)
+  # with optional gateway header injection (`effects.replaceHeaders[].actorJwt` or `credentialUri`).
   httpRules: []
+  # Optional MITM-intercepted HTTPS rules with optional gateway header injection.
+  httpsRules: []
 
-# Optional Remote Build Execution endpoint passed to runners via RBE_ENDPOINT / NATIVELINK_ENDPOINT.
+# Optional Remote Build Execution endpoint & instance passed to runners via
+# RBE_ENDPOINT / NATIVELINK_ENDPOINT and RBE_INSTANCE / NATIVELINK_INSTANCE.
 rbe:
   endpoint: ""
+  instance: ""
 
-# Optional: manage a vanilla Agent Substrate Systrap gVisor WorkerPool.
-# Leave resources.limits empty to auto-size:
+# Optional: manage a vanilla Agent Substrate WorkerPool ("gvisor" or "microvm").
+# Leave resources.limits.cpu/memory empty to auto-size:
 #   cpu    = runners.perWorker * runners.cpu + 1 core headroom
 #   memory = runners.perWorker * runners.memory + 2Gi headroom
+# Any extra keys in resources.limits (such as `ate.dev/kvm: 1` for microvm pools)
+# are merged automatically alongside the auto-derived cpu and memory limits.
 workerPool:
   enabled: false
   namespace: substrate-ci-runners
   createNamespace: true
   name: ci-runners
   workloadLabel: ci-runners
-  # Fixed replicas when hpa.enabled=false (defaults to runners.warmWorkers; omitted when hpa.enabled=true).
+  # Fixed replicas when hpa.enabled=false and keda.enabled=false (defaults to max(1, warmWorkers)).
   replicas: null
-  # Upstream Agent Substrate Systrap gVisor worker image (pin by digest in production).
+  # Sandbox runtime family: "gvisor" (Systrap/KVM) or "microvm".
+  sandboxClass: gvisor
+  # Optional gVisor platform ("systrap" or "kvm"); ignored/omitted for microvm.
+  sandboxClassPlatform: ""
+  # Upstream Agent Substrate worker image (pin by digest in production).
   workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.1@sha256:97ca74cd2cabc3fd28ac67790ed3b1f25b7b4247709a316ff374a428822c420e
   sandboxClassConfigRef: gvisor-default
   createServiceAccount: true
   # Defaults to "<workerPool.name>-worker" when empty.
   serviceAccountName: ""
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
   nodeAffinity: {}
   tolerations: []
+  priorityClassName: ""
   resources:
     requests:
       cpu: 200m
@@ -116,50 +142,102 @@ workerPool:
 # Optional: HorizontalPodAutoscaler for the WorkerPool using Prometheus Adapter external metrics.
 # Leave minReplicas / maxReplicas null to auto-derive from runners.warmWorkers and
 # ceil(runners.max / runners.perWorker). Set explicitly when multiple releases share one pool.
+# Mutually exclusive with keda.enabled=true.
 hpa:
   enabled: false
   minReplicas: null
   maxReplicas: null
   metricName: ate_ci_runner_worker_pool_workers_wanted
 
+# Optional: KEDA ScaledObject for the WorkerPool querying Prometheus directly
+# (no prometheus-adapter required, native scale-to-zero support, and optional extra triggers
+# such as business-hours or pre-seedRefresh cron schedules).
+# Mutually exclusive with hpa.enabled=true.
+keda:
+  enabled: false
+  pollingInterval: 15
+  cooldownPeriod: 300
+  minReplicaCount: null
+  maxReplicaCount: null
+  prometheus:
+    serverAddress: http://prometheus-operated.monitoring.svc:9090
+    # Leave empty to use the built-in query over ate_ci_runner_worker_pool_demand.
+    query: ""
+    threshold: "1"
+    authModes: ""
+    authenticationRef: {}
+  # Optional additional KEDA triggers (for example a cron trigger to keep 1 warm worker
+  # during business hours and scale to 0 overnight on dedicated Karpenter pools).
+  extraTriggers: []
+
 # Optional: CronJob that tracks a mutable seed OCI tag and performs blue/green
-# golden-snapshot ActorTemplate rollovers directly via Agent Substrate gRPC
+# ActorTemplate rollovers directly via Agent Substrate gRPC
 # (no kubectl-ate binary and no Kubernetes API RBAC required).
 seedRefresh:
   enabled: false
   schedule: "*/15 * * * *"
+  createServiceAccount: false
   serviceAccountName: ate-client
+  serviceAccountAnnotations: {}
+  automountServiceAccountToken: false
   registryHost: ghcr.io
   imageRepo: ""
   imageTag: main
   # Defaults to substrate.templatePrefix when empty.
   goldenTemplatePrefix: ""
+  # Static dockerconfigjson Secret (mutually exclusive with registryAuthInitContainer).
   registryPullSecret: ""
+  # Optional cloud-agnostic initContainer (e.g. AWS ECR Pod Identity / IRSA, GAR, ACR)
+  # that writes `.dockerconfigjson` into `/var/run/registry` (emptyDir) before refresh runs.
+  registryAuthInitContainer: null
   insecureRegistry: false
   requireImage: false
+  # Snapshot fidelity ("memory", "rootfs", or "volumes") and golden mode ("enabled" or "disabled").
+  # Use snapshotFidelity: volumes + goldenSnapshotMode: disabled for microvm pools until upstream
+  # Agent Substrate supports microVM memory golden snapshots.
+  snapshotFidelity: memory
+  goldenSnapshotMode: enabled
   containerCommand: []
-  # Extra environment variables passed into the golden-snapshot ActorTemplate
-  # (e.g. WARMUP_CMD or BAZEL_WARM_TARGETS).
+  # Extra environment variables passed into the ActorTemplate (e.g. WARMUP_CMD or BAZEL_WARM_TARGETS).
   containerEnv: {}
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  priorityClassName: ""
 
 # Optional: Kubernetes-native, Docker-free 3-layer warm seed builder CronJob.
-# Runs in 3 strictly isolated containers to protect credentials:
-#   1. initContainer "checkout" — mounts gitTokenSecret ONLY (no registry Secret, no repo code)
-#   2. initContainer "warm"     — mounts ZERO Secrets (runs Bazel/toolchain warmup safely)
-#   3. container "publish"      — mounts registryPushSecret ONLY (executes ZERO repo code)
+# Runs in strictly isolated containers to protect credentials:
+#   1. initContainer "checkout"      — mounts gitTokenSecret or gitAppSecret ONLY (no registry auth, no repo code)
+#   2. initContainer "warm"          — mounts ZERO Secrets and ZERO registry auth (runs Bazel/toolchain warmup safely)
+#   3. initContainer "registry-auth" — optional cloud registry auth hook writing `/var/run/registry/.dockerconfigjson`
+#   4. container     "publish"       — mounts registry auth ONLY (executes ZERO repo code)
 seedBuilder:
   enabled: false
   schedule: "*/15 * * * *"
+  createServiceAccount: false
+  serviceAccountName: ""
+  serviceAccountAnnotations: {}
+  automountServiceAccountToken: false
   baseImage: ""
   gitUrl: ""
   gitRef: main
+  # Static git token Secret (mutually exclusive with gitAppSecret).
   gitTokenSecret: ""
   gitTokenKey: token
   gitUsername: x-access-token
+  # Separate read-only GitHub App Secret (Contents: read) for short-lived checkout tokens
+  # (kept distinct from provider.existingSecret which needs Administration: write).
+  gitAppSecret: ""
+  gitAppApiUrl: ""
   targetRepo: ""
   targetTag: main
   cacheRepo: ""
+  # Static dockerconfigjson Secret (mutually exclusive with registryAuthInitContainer).
   registryPushSecret: ""
+  # Optional cloud-agnostic initContainer (e.g. AWS ECR Pod Identity / IRSA, GAR, ACR)
+  # running AFTER `warm` to write `.dockerconfigjson` into `/var/run/registry` for `publish`.
+  registryAuthInitContainer: null
   insecureRegistry: false
   lockFiles:
     - .bazelversion
@@ -175,6 +253,11 @@ seedBuilder:
   maxLayerMB: 950
   minAge: "0s"
   cacheSchema: v1
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  priorityClassName: ""
   resources:
     requests:
       cpu: 500m
@@ -218,6 +301,17 @@ networkPolicy:
 metrics:
   port: 9090
   prometheusScrapeAnnotations: true
+  service:
+    enabled: false
+    type: ClusterIP
+    annotations: {}
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+    relabelings: []
+    metricRelabelings: []
 
 resources:
   requests:

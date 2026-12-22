@@ -5,7 +5,7 @@ kind: Namespace
 metadata:
   name: substrate-bazel-rbe
   labels:
-    # gVisor workers require SYS_ADMIN and no seccomp profile.
+    # gVisor and microVM workers require privileged capabilities (SYS_ADMIN / KVM).
     pod-security.kubernetes.io/enforce: privileged
     helm.sh/chart: ate-ci-runner-0.1.0
     app.kubernetes.io/name: ate-ci-runner
@@ -267,6 +267,7 @@ data:
       - nativelink.nativelink.svc.cluster.local
       ports:
       - 50051
+    httpsRules: []
     presets:
     - bazel-bcr
     - oci-registries
@@ -304,7 +305,7 @@ spec:
         app.kubernetes.io/instance: ate-ci-runner
         app.kubernetes.io/component: controller
       annotations:
-        checksum/egress: a3dc6fcfcf8a5f1a50937a0b569e15f4a7a9924f11284e6ba8433011ab60f4a7
+        checksum/egress: 067868f521768ede8750c7552f2237fb5efd6b26c69f6d4e877ae4a671439f67
         prometheus.io/scrape: "true"
         prometheus.io/port: "9090"
     spec:
@@ -477,7 +478,7 @@ spec:
           periodSeconds: 120
 ---
 # Source: ate-ci-runner/templates/cronjob-refresh.yaml
-# Native gRPC golden-snapshot reconciler: zero kubectl-ate binary, zero OCI image
+# Native gRPC ActorTemplate reconciler: zero kubectl-ate binary, zero OCI image
 # volume dependency, and zero Kubernetes API RBAC required (H1 + M9).
 apiVersion: batch/v1
 kind: CronJob

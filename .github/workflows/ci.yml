@@ -95,6 +95,31 @@ jobs:
               --set "networkPolicy.mode=${mode}" \
               > "/tmp/webhook-${mode}.yaml"
           done
+          # Verify generated-manifest KEDA/ECR and microvm examples render cleanly.
+          helm template ate-ci-runner charts/ate-ci-runner \
+            --namespace ate-system \
+            -f examples/generated-bazel-values.yaml \
+            > /tmp/generated-bazel.yaml
+          grep -q 'kind: ScaledObject' /tmp/generated-bazel.yaml
+          grep -q 'kind: ServiceMonitor' /tmp/generated-bazel.yaml
+          grep -q 'type: cron' /tmp/generated-bazel.yaml
+          grep -q 'git-github-app-dir=/var/run/git-app' /tmp/generated-bazel.yaml
+          grep -q 'name: ecr-auth' /tmp/generated-bazel.yaml
+
+          helm template ate-ci-runner charts/ate-ci-runner \
+            --namespace ate-system \
+            -f examples/microvm-values.yaml \
+            > /tmp/microvm.yaml
+          grep -q 'name: microvm' /tmp/microvm.yaml
+          grep -q '"ate.dev/kvm": 1' /tmp/microvm.yaml
+          grep -q 'golden-snapshot-mode=disabled' /tmp/microvm.yaml
+
+          # Verify mutual-exclusion guards fail loudly.
+          if helm template ate-ci-runner charts/ate-ci-runner -f examples/bazel-values.yaml --set hpa.enabled=true --set keda.enabled=true >/dev/null 2>&1; then
+            echo "Expected failure when both hpa.enabled and keda.enabled are true" >&2
+            exit 1
+          fi
+
           # Verify CronJob names stay <= 52 chars even with a 50-char release name.
           helm template very-long-org-and-repo-release-name-for-ci-testing charts/ate-ci-runner \
             --namespace ate-system \

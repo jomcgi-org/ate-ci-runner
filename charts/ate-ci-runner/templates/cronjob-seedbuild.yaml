@@ -1,9 +1,34 @@
 {{- if .Values.seedBuilder.enabled }}
-# 3-container credential-isolated, Docker-free OCI seed builder (C1 + M9):
-#   initContainer 1 (copy-bin): copies static ate-ci-runner binary into emptyDir (works on any K8s version)
-#   initContainer 2 (checkout): mounts gitTokenSecret ONLY; clones clean tree with credential-free .git/config
-#   initContainer 3 (warm):     mounts ZERO secrets; runs repo warmup/Bazel hooks safely
-#   container       (publish):  mounts registryPushSecret ONLY; executes ZERO repo code; appends OCI layers
+{{- if and .Values.seedBuilder.gitTokenSecret .Values.seedBuilder.gitAppSecret }}
+{{- fail "set only one of seedBuilder.gitTokenSecret or seedBuilder.gitAppSecret" }}
+{{- end }}
+{{- if and .Values.seedBuilder.registryPushSecret .Values.seedBuilder.registryAuthInitContainer }}
+{{- fail "set only one of seedBuilder.registryPushSecret or seedBuilder.registryAuthInitContainer" }}
+{{- end }}
+{{- $hasRegistryAuth := or (not (empty .Values.seedBuilder.registryPushSecret)) (not (empty .Values.seedBuilder.registryAuthInitContainer)) -}}
+{{- $sbSA := include "ate-ci-runner.seedBuilderServiceAccountName" . -}}
+{{- if .Values.seedBuilder.createServiceAccount }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sbSA }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: seed-builder
+  {{- with .Values.seedBuilder.serviceAccountAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: {{ .Values.seedBuilder.automountServiceAccountToken | default false }}
+---
+{{- end }}
+# Credential-isolated, Docker-free OCI seed builder (C1 + M9):
+#   initContainer 1 (copy-bin):      copies static ate-ci-runner binary into emptyDir (works on any K8s version)
+#   initContainer 2 (checkout):      mounts gitTokenSecret or gitAppSecret ONLY; clones clean tree with credential-free .git/config
+#   initContainer 3 (warm):          mounts ZERO secrets and ZERO registry auth; runs repo warmup/Bazel hooks safely
+#   initContainer 4 (registry-auth): optional cloud registry auth hook writing /var/run/registry/.dockerconfigjson AFTER warm
+#   container       (publish):       mounts registry auth ONLY; executes ZERO repo code; appends OCI layers
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -27,10 +52,31 @@ spec:
           labels:
             {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
             app.kubernetes.io/component: seed-builder
+            {{- with .Values.seedBuilder.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.seedBuilder.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
         spec:
+          {{- if $sbSA }}
+          serviceAccountName: {{ $sbSA }}
+          {{- end }}
           restartPolicy: Never
-          automountServiceAccountToken: false
+          automountServiceAccountToken: {{ .Values.seedBuilder.automountServiceAccountToken | default false }}
           enableServiceLinks: false
+          {{- with .Values.seedBuilder.priorityClassName }}
+          priorityClassName: {{ . | quote }}
+          {{- end }}
+          {{- with .Values.seedBuilder.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.seedBuilder.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- with .Values.imagePullSecrets }}
           imagePullSecrets:
             {{- toYaml . | nindent 12 }}
@@ -72,6 +118,11 @@ spec:
                 - {{ printf "--git-username=%s" .Values.seedBuilder.gitUsername | quote }}
                 {{- if .Values.seedBuilder.gitTokenSecret }}
                 - {{ printf "--git-token-file=/var/run/git-token/%s" .Values.seedBuilder.gitTokenKey | quote }}
+                {{- else if .Values.seedBuilder.gitAppSecret }}
+                - --git-github-app-dir=/var/run/git-app
+                {{- if .Values.seedBuilder.gitAppApiUrl }}
+                - {{ printf "--git-github-api-url=%s" .Values.seedBuilder.gitAppApiUrl | quote }}
+                {{- end }}
                 {{- end }}
                 {{- if .Values.seedBuilder.lockFiles }}
                 - {{ printf "--lock-files=%s" (join "," .Values.seedBuilder.lockFiles) | quote }}
@@ -98,6 +149,10 @@ spec:
                 {{- if .Values.seedBuilder.gitTokenSecret }}
                 - name: git-token
                   mountPath: /var/run/git-token
+                  readOnly: true
+                {{- else if .Values.seedBuilder.gitAppSecret }}
+                - name: git-app
+                  mountPath: /var/run/git-app
                   readOnly: true
                 {{- end }}
 
@@ -147,6 +202,13 @@ spec:
                   mountPath: /work
                 - name: tmp
                   mountPath: /tmp
+            {{- with .Values.seedBuilder.registryAuthInitContainer }}
+            {{- $authInit := deepCopy . }}
+            {{- $mounts := default (list) $authInit.volumeMounts }}
+            {{- $mounts = append $mounts (dict "name" "registry-auth" "mountPath" "/var/run/registry") }}
+            {{- $_ := set $authInit "volumeMounts" $mounts }}
+            - {{- toYaml $authInit | nindent 14 }}
+            {{- end }}
           containers:
             - name: publish
               image: {{ include "ate-ci-runner.image" . | quote }}
@@ -161,7 +223,7 @@ spec:
                 {{- if .Values.seedBuilder.cacheRepo }}
                 - {{ printf "--cache-repo=%s" .Values.seedBuilder.cacheRepo | quote }}
                 {{- end }}
-                {{- if .Values.seedBuilder.registryPushSecret }}
+                {{- if $hasRegistryAuth }}
                 - --docker-config-file=/var/run/registry/.dockerconfigjson
                 {{- end }}
                 {{- if .Values.seedBuilder.insecureRegistry }}
@@ -210,6 +272,10 @@ spec:
                 - name: registry-push
                   mountPath: /var/run/registry
                   readOnly: true
+                {{- else if .Values.seedBuilder.registryAuthInitContainer }}
+                - name: registry-auth
+                  mountPath: /var/run/registry
+                  readOnly: true
                 {{- end }}
           volumes:
             - name: tools
@@ -222,10 +288,18 @@ spec:
             - name: registry-push
               secret:
                 secretName: {{ .Values.seedBuilder.registryPushSecret | quote }}
+            {{- else if .Values.seedBuilder.registryAuthInitContainer }}
+            - name: registry-auth
+              emptyDir: {}
             {{- end }}
             {{- if .Values.seedBuilder.gitTokenSecret }}
             - name: git-token
               secret:
                 secretName: {{ .Values.seedBuilder.gitTokenSecret | quote }}
+            {{- else if .Values.seedBuilder.gitAppSecret }}
+            - name: git-app
+              secret:
+                secretName: {{ .Values.seedBuilder.gitAppSecret | quote }}
+                defaultMode: 0440
             {{- end }}
 {{- end }}

@@ -55,6 +55,8 @@ type Config struct {
 	CPUMillicores        int64
 	MemoryBytes          int64
 	WakeupProbeTimeoutS  int32
+	SnapshotFidelity     string // "memory" (default), "rootfs", or "volumes"
+	GoldenSnapshotMode   string // "enabled" (default) or "disabled"
 	WorkerWait           time.Duration
 	SeedWait             time.Duration
 	PollInterval         time.Duration
@@ -76,6 +78,8 @@ func DefaultConfig() Config {
 		CPUMillicores:        2000,
 		MemoryBytes:          4294967296,
 		WakeupProbeTimeoutS:  300,
+		SnapshotFidelity:     "memory",
+		GoldenSnapshotMode:   "enabled",
 		WorkerWait:           5 * time.Minute,
 		SeedWait:             7 * time.Minute,
 		PollInterval:         3 * time.Second,
@@ -163,23 +167,27 @@ func TemplateFingerprint(cfg Config, digest string) string {
 		envPairs = append(envPairs, k+"="+cfg.ContainerEnv[k])
 	}
 	canonical, _ := json.Marshal(struct {
-		Image        string   `json:"image"`
-		Workload     string   `json:"workload"`
-		Container    string   `json:"container"`
-		Command      []string `json:"command"`
-		Env          []string `json:"env"`
-		CPU          int64    `json:"cpu"`
-		Memory       int64    `json:"memory"`
-		WakeupSecond int32    `json:"wakeup_s"`
+		Image            string   `json:"image"`
+		Workload         string   `json:"workload"`
+		Container        string   `json:"container"`
+		Command          []string `json:"command"`
+		Env              []string `json:"env"`
+		CPU              int64    `json:"cpu"`
+		Memory           int64    `json:"memory"`
+		WakeupSecond     int32    `json:"wakeup_s"`
+		SnapshotFidelity string   `json:"snapshot_fidelity,omitempty"`
+		GoldenMode       string   `json:"golden_mode,omitempty"`
 	}{
-		Image:        fmt.Sprintf("%s/%s@%s", cfg.RegistryHost, cfg.ImageRepo, digest),
-		Workload:     cfg.WorkloadLabel,
-		Container:    cfg.ContainerName,
-		Command:      cfg.ContainerCommand,
-		Env:          envPairs,
-		CPU:          cfg.CPUMillicores,
-		Memory:       cfg.MemoryBytes,
-		WakeupSecond: cfg.WakeupProbeTimeoutS,
+		Image:            fmt.Sprintf("%s/%s@%s", cfg.RegistryHost, cfg.ImageRepo, digest),
+		Workload:         cfg.WorkloadLabel,
+		Container:        cfg.ContainerName,
+		Command:          cfg.ContainerCommand,
+		Env:              envPairs,
+		CPU:              cfg.CPUMillicores,
+		Memory:           cfg.MemoryBytes,
+		WakeupSecond:     cfg.WakeupProbeTimeoutS,
+		SnapshotFidelity: nonDefaultFidelity(cfg.SnapshotFidelity),
+		GoldenMode:       nonDefaultGoldenMode(cfg.GoldenSnapshotMode),
 	})
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])[:12]
@@ -208,6 +216,15 @@ func BuildTemplate(cfg Config, digest string) (*ateapi.ActorTemplate, string, er
 	}
 	for _, k := range envKeys {
 		envVars = append(envVars, &ateapi.EnvVar{Name: k, Value: cfg.ContainerEnv[k]})
+	}
+
+	fidelity, err := parseSnapshotFidelity(cfg.SnapshotFidelity)
+	if err != nil {
+		return nil, "", err
+	}
+	goldenMode, err := parseGoldenSnapshotMode(cfg.GoldenSnapshotMode)
+	if err != nil {
+		return nil, "", err
 	}
 
 	tpl := &ateapi.ActorTemplate{
@@ -263,13 +280,53 @@ func BuildTemplate(cfg Config, digest string) (*ateapi.ActorTemplate, string, er
 			},
 		},
 		SnapshotConfig: &ateapi.SnapshotConfig{
-			PreferredFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+			PreferredFidelity: fidelity,
 			GoldenSnapshotConfig: &ateapi.GoldenSnapshotConfig{
-				Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_ENABLED,
+				Mode: goldenMode,
 			},
 		},
 	}
 	return tpl, name, nil
+}
+
+func nonDefaultFidelity(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" || v == "memory" {
+		return ""
+	}
+	return v
+}
+
+func nonDefaultGoldenMode(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" || v == "enabled" {
+		return ""
+	}
+	return v
+}
+
+func parseSnapshotFidelity(raw string) (ateapi.SnapshotFidelity, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "memory":
+		return ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, nil
+	case "rootfs":
+		return ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, nil
+	case "volumes":
+		return ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES, nil
+	default:
+		return ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED, fmt.Errorf("invalid snapshot fidelity %q (want memory, rootfs, or volumes)", raw)
+	}
+}
+
+func parseGoldenSnapshotMode(raw string) (ateapi.GoldenSnapshotMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "enabled":
+		return ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_ENABLED, nil
+	case "disabled":
+		return ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED, nil
+	default:
+		return ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_UNSPECIFIED, fmt.Errorf("invalid golden snapshot mode %q (want enabled or disabled)", raw)
+	}
 }
 
 // GoldenStatus extracts (goldenTagName, errorMessage) from an ActorTemplate.
@@ -377,10 +434,13 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 	sort.Strings(stale)
 
+	goldenEnabled := strings.ToLower(strings.TrimSpace(r.cfg.GoldenSnapshotMode)) != "disabled"
+
 	if existing, ok := byName[desiredName]; ok && existing.GetMetadata().GetDeleteTime() == nil {
 		tag, errMsg := GoldenStatus(existing)
-		if tag != "" && errMsg == "" && len(stale) == 0 {
-			r.logger.Info("golden snapshot up to date",
+		ready := (!goldenEnabled && errMsg == "") || (tag != "" && errMsg == "")
+		if ready && len(stale) == 0 {
+			r.logger.Info("actor template up to date",
 				slog.String("template", desiredName),
 				slog.String("golden_tag", tag),
 				slog.Duration("elapsed", time.Since(start)),
@@ -396,10 +456,12 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		}
 	}
 
-	if err := r.waitFor(ctx, "active worker", r.cfg.WorkerWait, func() (bool, error) {
-		return r.hasActiveWorker(ctx)
-	}); err != nil {
-		return err
+	if goldenEnabled {
+		if err := r.waitFor(ctx, "active worker", r.cfg.WorkerWait, func() (bool, error) {
+			return r.hasActiveWorker(ctx)
+		}); err != nil {
+			return err
+		}
 	}
 
 	pruneNow, retireAfter := SelectStaleForRollover(byName, stale)
@@ -416,37 +478,39 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		}); err != nil && status.Code(err) != codes.AlreadyExists {
 			return fmt.Errorf("create actor template %s: %w", desiredName, err)
 		}
-		r.logger.Info("created golden-snapshot template", slog.String("template", desiredName))
+		r.logger.Info("created actor template", slog.String("template", desiredName), slog.Bool("golden", goldenEnabled))
 	}
 
-	if err := r.waitFor(ctx, "golden snapshot "+desiredName, r.cfg.SeedWait, func() (bool, error) {
+	if goldenEnabled {
+		if err := r.waitFor(ctx, "golden snapshot "+desiredName, r.cfg.SeedWait, func() (bool, error) {
+			got, err := r.control.GetActorTemplate(ctx, &ateapi.GetActorTemplateRequest{
+				ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: desiredName},
+			})
+			if err != nil {
+				return false, err
+			}
+			if got.GetMetadata().GetDeleteTime() != nil {
+				return false, fmt.Errorf("template %s is being deleted", desiredName)
+			}
+			tag, errMsg := GoldenStatus(got)
+			if errMsg != "" {
+				return false, fmt.Errorf("golden snapshot build failed for %s: %s", desiredName, errMsg)
+			}
+			return tag != "", nil
+		}); err != nil {
+			return err
+		}
+
+		// Recheck replacement readiness immediately before retiring previous template (M3).
 		got, err := r.control.GetActorTemplate(ctx, &ateapi.GetActorTemplateRequest{
 			ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: desiredName},
 		})
 		if err != nil {
-			return false, err
+			return fmt.Errorf("recheck ready template %s: %w", desiredName, err)
 		}
-		if got.GetMetadata().GetDeleteTime() != nil {
-			return false, fmt.Errorf("template %s is being deleted", desiredName)
+		if tag, errMsg := GoldenStatus(got); tag == "" || errMsg != "" || got.GetMetadata().GetDeleteTime() != nil {
+			return fmt.Errorf("replacement template %s not ready before retirement", desiredName)
 		}
-		tag, errMsg := GoldenStatus(got)
-		if errMsg != "" {
-			return false, fmt.Errorf("golden snapshot build failed for %s: %s", desiredName, errMsg)
-		}
-		return tag != "", nil
-	}); err != nil {
-		return err
-	}
-
-	// Recheck replacement readiness immediately before retiring previous template (M3).
-	got, err := r.control.GetActorTemplate(ctx, &ateapi.GetActorTemplateRequest{
-		ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: desiredName},
-	})
-	if err != nil {
-		return fmt.Errorf("recheck ready template %s: %w", desiredName, err)
-	}
-	if tag, errMsg := GoldenStatus(got); tag == "" || errMsg != "" || got.GetMetadata().GetDeleteTime() != nil {
-		return fmt.Errorf("replacement template %s not ready before retirement", desiredName)
 	}
 
 	for _, old := range retireAfter {

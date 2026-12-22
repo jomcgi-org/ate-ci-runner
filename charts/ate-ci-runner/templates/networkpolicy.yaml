@@ -478,12 +478,18 @@ spec:
               {{- range .Values.networkPolicy.cilium.seedBuilderDnsHostnames }}
               - matchName: {{ . | quote }}
               {{- end }}
+              {{- if and .Values.seedBuilder.gitAppSecret (not (has "api.github.com" .Values.networkPolicy.cilium.seedBuilderDnsHostnames)) }}
+              - matchName: "api.github.com"
+              {{- end }}
               {{- range .Values.networkPolicy.cilium.seedBuilderDnsPatterns }}
               - matchPattern: {{ . | quote }}
               {{- end }}
     - toFQDNs:
         {{- range .Values.networkPolicy.cilium.seedBuilderDnsHostnames }}
         - matchName: {{ . | quote }}
+        {{- end }}
+        {{- if and .Values.seedBuilder.gitAppSecret (not (has "api.github.com" .Values.networkPolicy.cilium.seedBuilderDnsHostnames)) }}
+        - matchName: "api.github.com"
         {{- end }}
         {{- range .Values.networkPolicy.cilium.seedBuilderDnsPatterns }}
         - matchPattern: {{ . | quote }}

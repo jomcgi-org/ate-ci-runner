@@ -284,3 +284,86 @@ type notFoundDeleteControl struct {
 func (notFoundDeleteControl) DeleteActor(context.Context, *ateapi.DeleteActorRequest) (*ateapi.Actor, error) {
 	return nil, status.Error(codes.NotFound, "not found")
 }
+
+func TestEgressPolicyActorJWTAndExtraEnv(t *testing.T) {
+	pol := BuildEgressPolicy(
+		"trusted-ci",
+		[]HTTPEgressRule{
+			{
+				Hostnames: []string{"rbe.internal.svc"},
+				Ports:     []int32{50051},
+				Effects: &HTTPEgressEffects{
+					ReplaceHeaders: []CredentialHeaderConfig{
+						{
+							Header: "Authorization",
+							Prefix: "Bearer ",
+							ActorJWT: &ActorJWTConfig{
+								Audiences:         []string{"rbe-trusted"},
+								ExpirationSeconds: 300,
+							},
+						},
+					},
+				},
+			},
+		},
+		[]HTTPSEgressRule{
+			{
+				Hostnames: []string{"cache.internal.svc"},
+				Effects: &HTTPEgressEffects{
+					ReplaceHeaders: []CredentialHeaderConfig{
+						{
+							Header:        "X-Cache-Auth",
+							CredentialURI: "k8s://ate-system/cache-token/token",
+						},
+					},
+				},
+			},
+		},
+		[]string{"github.com"},
+	)
+	if len(pol.Rules) != 3 {
+		t.Fatalf("expected 3 rules (http, https, tls), got %d", len(pol.Rules))
+	}
+	jwt := pol.Rules[0].GetHttp().GetEffects().GetReplaceHeaders()[0].GetActorJwt()
+	if jwt == nil || len(jwt.Audiences) != 1 || jwt.Audiences[0] != "rbe-trusted" || jwt.ExpirationSeconds != 300 {
+		t.Fatalf("unexpected actor_jwt: %+v", jwt)
+	}
+	httpsPorts := pol.Rules[1].GetHttps().GetPorts().GetNumbers()
+	if len(httpsPorts) != 1 || httpsPorts[0] != 443 {
+		t.Fatalf("expected default port 443 on https rule, got %v", httpsPorts)
+	}
+}
+
+func TestActiveSeedTemplateFallsBackToNonGoldenTemplate(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fake := &fakeControl{
+		templates: []*ateapi.ActorTemplate{
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "microvm-gs-abc", CreateTime: timestamppb.New(t1)},
+				SnapshotConfig: &ateapi.SnapshotConfig{
+					PreferredFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES,
+					GoldenSnapshotConfig: &ateapi.GoldenSnapshotConfig{
+						Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED,
+					},
+				},
+			},
+		},
+	}
+	conn := startFakeControl(t, fake)
+	client, err := NewClient(conn, "http://unused", nil, ClientConfig{
+		Atespace:            "ci-runners",
+		TemplatePref:        "microvm-",
+		ActorPrefix:         "ci-runner-",
+		AllowInsecureRouter: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.ActiveSeedTemplate(context.Background())
+	if err != nil {
+		t.Fatalf("ActiveSeedTemplate: %v", err)
+	}
+	if got != "microvm-gs-abc" {
+		t.Fatalf("want microvm-gs-abc, got %q", got)
+	}
+}

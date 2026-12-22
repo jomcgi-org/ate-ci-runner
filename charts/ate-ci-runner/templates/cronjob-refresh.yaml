@@ -1,5 +1,25 @@
 {{- if .Values.seedRefresh.enabled }}
-# Native gRPC golden-snapshot reconciler: zero kubectl-ate binary, zero OCI image
+{{- if and .Values.seedRefresh.registryPullSecret .Values.seedRefresh.registryAuthInitContainer }}
+{{- fail "set only one of seedRefresh.registryPullSecret or seedRefresh.registryAuthInitContainer" }}
+{{- end }}
+{{- $hasRegistryAuth := or (not (empty .Values.seedRefresh.registryPullSecret)) (not (empty .Values.seedRefresh.registryAuthInitContainer)) -}}
+{{- if .Values.seedRefresh.createServiceAccount }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "ate-ci-runner.seedRefreshServiceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: seed-refresh
+  {{- with .Values.seedRefresh.serviceAccountAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: {{ .Values.seedRefresh.automountServiceAccountToken | default false }}
+---
+{{- end }}
+# Native gRPC ActorTemplate reconciler: zero kubectl-ate binary, zero OCI image
 # volume dependency, and zero Kubernetes API RBAC required (H1 + M9).
 apiVersion: batch/v1
 kind: CronJob
@@ -24,12 +44,30 @@ spec:
           labels:
             {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
             app.kubernetes.io/component: seed-refresh
+            {{- with .Values.seedRefresh.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.seedRefresh.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
         spec:
-          serviceAccountName: {{ .Values.seedRefresh.serviceAccountName }}
+          serviceAccountName: {{ include "ate-ci-runner.seedRefreshServiceAccountName" . }}
           restartPolicy: Never
           terminationGracePeriodSeconds: 30
-          automountServiceAccountToken: false
+          automountServiceAccountToken: {{ .Values.seedRefresh.automountServiceAccountToken | default false }}
           enableServiceLinks: false
+          {{- with .Values.seedRefresh.priorityClassName }}
+          priorityClassName: {{ . | quote }}
+          {{- end }}
+          {{- with .Values.seedRefresh.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.seedRefresh.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- with .Values.imagePullSecrets }}
           imagePullSecrets:
             {{- toYaml . | nindent 12 }}
@@ -41,6 +79,14 @@ spec:
             fsGroup: 65532
             seccompProfile:
               type: RuntimeDefault
+          {{- with .Values.seedRefresh.registryAuthInitContainer }}
+          initContainers:
+            {{- $authInit := deepCopy . }}
+            {{- $mounts := default (list) $authInit.volumeMounts }}
+            {{- $mounts = append $mounts (dict "name" "registry-auth" "mountPath" "/var/run/registry") }}
+            {{- $_ := set $authInit "volumeMounts" $mounts }}
+            - {{- toYaml $authInit | nindent 14 }}
+          {{- end }}
           containers:
             - name: refresh
               image: {{ include "ate-ci-runner.image" . | quote }}
@@ -51,7 +97,7 @@ spec:
                 - {{ printf "--ate-api-server-name=%s" .Values.substrate.ateApiServerName | quote }}
                 - --ate-api-token-file=/var/run/ate/token
                 - --ca-file=/var/run/router-ca/trust-bundle.pem
-                {{- if .Values.seedRefresh.registryPullSecret }}
+                {{- if $hasRegistryAuth }}
                 - --docker-config-file=/var/run/registry/.dockerconfigjson
                 {{- end }}
                 {{- if .Values.seedRefresh.insecureRegistry }}
@@ -75,6 +121,12 @@ spec:
                 - {{ printf "--cpu=%s" (toString .Values.runners.cpu) | quote }}
                 - {{ printf "--memory=%s" (toString .Values.runners.memory) | quote }}
                 - {{ printf "--wakeup-timeout-seconds=%d" (int .Values.runners.wakeupTimeoutSeconds) | quote }}
+                {{- if and .Values.seedRefresh.snapshotFidelity (ne .Values.seedRefresh.snapshotFidelity "memory") }}
+                - {{ printf "--snapshot-fidelity=%s" .Values.seedRefresh.snapshotFidelity | quote }}
+                {{- end }}
+                {{- if and .Values.seedRefresh.goldenSnapshotMode (ne .Values.seedRefresh.goldenSnapshotMode "enabled") }}
+                - {{ printf "--golden-snapshot-mode=%s" .Values.seedRefresh.goldenSnapshotMode | quote }}
+                {{- end }}
                 {{- if .Values.seedRefresh.requireImage }}
                 - --require-image=true
                 {{- end }}
@@ -101,6 +153,10 @@ spec:
                 - name: registry-pull
                   mountPath: /var/run/registry
                   readOnly: true
+                {{- else if .Values.seedRefresh.registryAuthInitContainer }}
+                - name: registry-auth
+                  mountPath: /var/run/registry
+                  readOnly: true
                 {{- end }}
           volumes:
             - name: ate-token
@@ -123,5 +179,8 @@ spec:
             - name: registry-pull
               secret:
                 secretName: {{ .Values.seedRefresh.registryPullSecret | quote }}
+            {{- else if .Values.seedRefresh.registryAuthInitContainer }}
+            - name: registry-auth
+              emptyDir: {}
             {{- end }}
 {{- end }}

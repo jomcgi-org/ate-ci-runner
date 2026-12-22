@@ -106,3 +106,33 @@ func TestPolicyWithEditorIdempotent(t *testing.T) {
 		t.Fatal("expected idempotent no-op when member already present")
 	}
 }
+
+func TestBuildTemplateSnapshotFidelityAndGoldenMode(t *testing.T) {
+	digest := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	def := DefaultConfig()
+	def.ImageRepo = "org/repo/seed"
+	tplDef, nameDef, err := BuildTemplate(def, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tplDef.GetSnapshotConfig().GetPreferredFidelity() != ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		t.Fatalf("unexpected default fidelity: %v", tplDef.GetSnapshotConfig().GetPreferredFidelity())
+	}
+
+	micro := def
+	micro.SnapshotFidelity = "volumes"
+	micro.GoldenSnapshotMode = "disabled"
+	tplMicro, nameMicro, err := BuildTemplate(micro, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tplMicro.GetSnapshotConfig().GetPreferredFidelity() != ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES {
+		t.Fatalf("unexpected microvm fidelity: %v", tplMicro.GetSnapshotConfig().GetPreferredFidelity())
+	}
+	if tplMicro.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() != ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
+		t.Fatalf("unexpected microvm golden mode: %v", tplMicro.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode())
+	}
+	if nameMicro == nameDef {
+		t.Fatalf("expected fingerprint to change when snapshot fidelity/mode changes, both %q", nameDef)
+	}
+}

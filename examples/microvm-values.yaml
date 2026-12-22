@@ -1,0 +1,45 @@
+# Example: Agent Substrate microVM WorkerPool (native KVM syscall speed).
+# Note: microVM memory golden snapshots depend on upstream Agent Substrate support;
+# this example uses volume snapshots with goldenSnapshotMode: disabled.
+
+provider:
+  type: github
+  existingSecret: github-scaleset-app
+  github:
+    registrationUrl: https://github.com/my-org/my-repo
+    scaleSetName: ci-microvm
+
+runners:
+  cpu: "4"
+  memory: 8Gi
+  max: 4
+  perWorker: 1
+  warmWorkers: 1
+
+workerPool:
+  enabled: true
+  namespace: substrate-ci-microvm
+  name: ci-microvm
+  workloadLabel: ci-microvm
+  sandboxClass: microvm
+  sandboxClassConfigRef: microvm
+  workerImage: ghcr.io/kagent-dev/substrate/ateworker-microvm:v1.0.1
+  nodeSelector:
+    ate.dev/kvm: "true"
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+      ate.dev/kvm: 1
+    # Extra resource keys (like ate.dev/kvm) are merged alongside the auto-derived cpu & memory limits.
+    limits:
+      ate.dev/kvm: 1
+
+seedRefresh:
+  enabled: true
+  imageRepo: my-org/my-repo/ci-seed
+  snapshotFidelity: volumes
+  goldenSnapshotMode: disabled
+
+networkPolicy:
+  mode: kubernetes

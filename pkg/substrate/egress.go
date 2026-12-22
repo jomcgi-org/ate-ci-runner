@@ -56,22 +56,52 @@ var EgressPresets = map[string][]string{
 	},
 }
 
-// HTTPEgressRule allows plaintext HTTP/h2c egress (for example in-cluster RBE endpoints
-// such as NativeLink, BuildBuddy, or Buildbarn).
+// ActorJWTConfig configures Substrate-minted actor JWT injection on an HTTP or HTTPS egress rule.
+type ActorJWTConfig struct {
+	Audiences         []string `yaml:"audiences,omitempty"`
+	ExpirationSeconds int64    `yaml:"expirationSeconds,omitempty"`
+}
+
+// CredentialHeaderConfig injects a credential or Substrate actor JWT into a request header
+// at the Substrate egress gateway without exposing static secrets inside the sandbox.
+type CredentialHeaderConfig struct {
+	Header        string          `yaml:"header"`
+	Prefix        string          `yaml:"prefix,omitempty"`
+	CredentialURI string          `yaml:"credentialUri,omitempty"`
+	ActorJWT      *ActorJWTConfig `yaml:"actorJwt,omitempty"`
+}
+
+// HTTPEgressEffects defines request mutations applied by the Substrate egress gateway.
+type HTTPEgressEffects struct {
+	ReplaceHeaders []CredentialHeaderConfig `yaml:"replaceHeaders,omitempty"`
+}
+
+// HTTPEgressRule allows cleartext HTTP/h2c egress (for example in-cluster RBE or cache
+// endpoints such as NativeLink, BuildBuddy, or Buildbarn) with optional gateway effects.
 type HTTPEgressRule struct {
-	Hostnames []string `yaml:"hostnames"`
-	Ports     []int32  `yaml:"ports"`
+	Hostnames []string           `yaml:"hostnames"`
+	Ports     []int32            `yaml:"ports"`
+	Effects   *HTTPEgressEffects `yaml:"effects,omitempty"`
+}
+
+// HTTPSEgressRule allows MITM-intercepted HTTPS egress with optional gateway header injection
+// (for example Substrate actor JWTs or credential-provider headers).
+type HTTPSEgressRule struct {
+	Hostnames []string           `yaml:"hostnames"`
+	Ports     []int32            `yaml:"ports,omitempty"`
+	Effects   *HTTPEgressEffects `yaml:"effects,omitempty"`
 }
 
 // EgressConfig configures the per-actor default-deny Substrate EgressPolicy.
 type EgressConfig struct {
-	Presets      []string         `yaml:"presets"`
-	AllowedHosts []string         `yaml:"allowedHosts"`
-	HTTPRules    []HTTPEgressRule `yaml:"httpRules"`
+	Presets      []string          `yaml:"presets"`
+	AllowedHosts []string          `yaml:"allowedHosts"`
+	HTTPRules    []HTTPEgressRule  `yaml:"httpRules"`
+	HTTPSRules   []HTTPSEgressRule `yaml:"httpsRules,omitempty"`
 }
 
-// ResolveTLSHosts expands preset names, provider defaults (if includeProviderDefaults is true),
-// and explicit allowed hosts into a sorted, deduplicated hostname slice.
+// ResolveTLSHosts expands preset names, provider defaults, and explicit allowed hosts
+// into a sorted, deduplicated hostname slice.
 func ResolveTLSHosts(cfg EgressConfig, providerDefaults []string) ([]string, error) {
 	seen := make(map[string]struct{})
 	add := func(h string) {
@@ -110,10 +140,38 @@ func ResolveTLSHosts(cfg EgressConfig, providerDefaults []string) ([]string, err
 	return out, nil
 }
 
-// BuildEgressPolicy constructs the per-actor Substrate EgressPolicy from resolved HTTP
-// and TLS-passthrough rules.
-func BuildEgressPolicy(atespace string, httpRules []HTTPEgressRule, tlsHosts []string) *ateapi.EgressPolicy {
-	rules := make([]*ateapi.EgressRule, 0, len(httpRules)+1)
+func buildRuleEffects(eff *HTTPEgressEffects) *ateapi.HttpRuleEffects {
+	if eff == nil || len(eff.ReplaceHeaders) == 0 {
+		return nil
+	}
+	headers := make([]*ateapi.CredentialHeader, 0, len(eff.ReplaceHeaders))
+	for _, rh := range eff.ReplaceHeaders {
+		if strings.TrimSpace(rh.Header) == "" {
+			continue
+		}
+		ch := &ateapi.CredentialHeader{
+			Header:        rh.Header,
+			Prefix:        rh.Prefix,
+			CredentialUri: rh.CredentialURI,
+		}
+		if rh.ActorJWT != nil {
+			ch.ActorJwt = &ateapi.ActorJwtSource{
+				Audiences:         append([]string(nil), rh.ActorJWT.Audiences...),
+				ExpirationSeconds: rh.ActorJWT.ExpirationSeconds,
+			}
+		}
+		headers = append(headers, ch)
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return &ateapi.HttpRuleEffects{ReplaceHeaders: headers}
+}
+
+// BuildEgressPolicy constructs the per-actor Substrate EgressPolicy from resolved HTTP,
+// intercepted HTTPS, and TLS-passthrough rules.
+func BuildEgressPolicy(atespace string, httpRules []HTTPEgressRule, httpsRules []HTTPSEgressRule, tlsHosts []string) *ateapi.EgressPolicy {
+	rules := make([]*ateapi.EgressRule, 0, len(httpRules)+len(httpsRules)+1)
 	for _, hr := range httpRules {
 		if len(hr.Hostnames) == 0 || len(hr.Ports) == 0 {
 			continue
@@ -122,6 +180,23 @@ func BuildEgressPolicy(atespace string, httpRules []HTTPEgressRule, tlsHosts []s
 			Http: &ateapi.HttpRule{
 				Hostnames: append([]string(nil), hr.Hostnames...),
 				Ports:     &ateapi.Ports{Numbers: append([]int32(nil), hr.Ports...)},
+				Effects:   buildRuleEffects(hr.Effects),
+			},
+		})
+	}
+	for _, sr := range httpsRules {
+		if len(sr.Hostnames) == 0 {
+			continue
+		}
+		ports := sr.Ports
+		if len(ports) == 0 {
+			ports = []int32{443}
+		}
+		rules = append(rules, &ateapi.EgressRule{
+			Https: &ateapi.HttpsRule{
+				Hostnames: append([]string(nil), sr.Hostnames...),
+				Ports:     &ateapi.Ports{Numbers: append([]int32(nil), ports...)},
+				Effects:   buildRuleEffects(sr.Effects),
 			},
 		})
 	}

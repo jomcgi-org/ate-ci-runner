@@ -29,6 +29,7 @@ data:
   egress.yaml: |
     allowedHosts: []
     httpRules: []
+    httpsRules: []
     presets: []
 ---
 # Source: ate-ci-runner/templates/deployment.yaml
@@ -62,7 +63,7 @@ spec:
         app.kubernetes.io/instance: ate-ci-runner
         app.kubernetes.io/component: controller
       annotations:
-        checksum/egress: b2386e28fab06bdae7ce22766489b6e7be16a374ae2da741b49b603039bd617a
+        checksum/egress: 4fb39573568e8e5421dc7a53ee19687b10fb30cff3cd1f1756e45239d9f0a989
         prometheus.io/scrape: "true"
         prometheus.io/port: "9090"
     spec:

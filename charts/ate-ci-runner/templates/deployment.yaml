@@ -19,16 +19,33 @@ spec:
     metadata:
       labels:
         {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       annotations:
         checksum/egress: {{ toYaml .Values.egress | sha256sum }}
         {{- if .Values.metrics.prometheusScrapeAnnotations }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.metrics.port | quote }}
         {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "ate-ci-runner.serviceAccountName" . }}
       automountServiceAccountToken: false
       enableServiceLinks: false
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -79,6 +96,12 @@ spec:
             - --egress-config=/etc/ate-ci-runner/egress.yaml
             {{- if .Values.rbe.endpoint }}
             - {{ printf "--rbe-endpoint=%s" .Values.rbe.endpoint | quote }}
+            {{- end }}
+            {{- if .Values.rbe.instance }}
+            - {{ printf "--rbe-instance=%s" .Values.rbe.instance | quote }}
+            {{- end }}
+            {{- range $k := keys .Values.runners.extraEnv | sortAlpha }}
+            - {{ printf "--extra-env=%s=%s" $k (index $.Values.runners.extraEnv $k) | quote }}
             {{- end }}
             - {{ printf "--runner-work-dir=%s" .Values.runners.workDir | quote }}
             - {{ printf "--metrics-addr=:%d" (int .Values.metrics.port) | quote }}

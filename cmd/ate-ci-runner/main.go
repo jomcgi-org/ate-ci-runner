@@ -110,14 +110,21 @@ func runServe(args []string, logger *slog.Logger) error {
 		egressPresetsCSV = fs.String("egress-presets", "", "Comma-separated egress preset names (e.g. github-actions,bazel-bcr,oci-registries)")
 		egressHostsCSV   = fs.String("egress-hosts", "", "Comma-separated extra TLS allowed hostnames")
 		rbeEndpoint      = fs.String("rbe-endpoint", "", "Optional RBE gRPC endpoint passed to runners (e.g. grpc://nativelink.nativelink.svc.cluster.local:50051)")
+		rbeInstance      = fs.String("rbe-instance", "", "Optional RBE / NativeLink instance name passed as RBE_INSTANCE and NATIVELINK_INSTANCE")
 		rbeService       = fs.String("rbe-http-host", "", "Optional in-cluster HTTP/h2c host:port added to actor EgressPolicy (e.g. nativelink.nativelink.svc.cluster.local:50051)")
 		runnerWorkDir    = fs.String("runner-work-dir", "/tmp/runner-work", "Runner work directory inside the sandbox")
 		metricsAddr      = fs.String("metrics-addr", ":9090", "Listen address for /healthz, /readyz, and /metrics")
 		reapInterval     = fs.Duration("reap-interval", 30*time.Second, "Interval between background exited-actor sweeps")
 		spawnTimeout     = fs.Duration("spawn-timeout", 60*time.Second, "Per-runner spawn timeout")
 		deleteOnShutdown = fs.Bool("delete-on-shutdown", false, "Delete running runner actors when the controller exits (default false to keep active CI jobs running across rollouts)")
+		extraEnvPairs    envSliceFlag
 	)
+	fs.Var(&extraEnvPairs, "extra-env", "Additional non-secret KEY=VALUE env var injected into runner /dispatch payloads (repeatable)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	extraEnv, err := parseEnvPairs(extraEnvPairs)
+	if err != nil {
 		return err
 	}
 
@@ -188,6 +195,7 @@ func runServe(args []string, logger *slog.Logger) error {
 	logger.Info("resolved actor egress policy",
 		slog.Int("tls_hosts", len(tlsHosts)),
 		slog.Int("http_rules", len(egressCfg.HTTPRules)),
+		slog.Int("https_rules", len(egressCfg.HTTPSRules)),
 	)
 
 	tlsSrc := substrate.NewTLSSource(*caFile, *routerCertFile)
@@ -203,8 +211,11 @@ func runServe(args []string, logger *slog.Logger) error {
 		ActorPrefix:  *actorPrefix,
 		DispatchMode: substrate.DispatchMode(*dispatchMode),
 		HTTPEgress:   egressCfg.HTTPRules,
+		HTTPSEgress:  egressCfg.HTTPSRules,
 		TLSHosts:     tlsHosts,
+		ExtraEnv:     extraEnv,
 		RBEEndpoint:  *rbeEndpoint,
+		RBEInstance:  *rbeInstance,
 	}, logger.With("component", "substrate"))
 	if err != nil {
 		return fmt.Errorf("create substrate client: %w", err)
@@ -323,6 +334,8 @@ func runSeedBuild(args []string, logger *slog.Logger) error {
 	fs.StringVar(&cfg.GitRef, "git-ref", cfg.GitRef, "Git branch or ref to track")
 	fs.StringVar(&cfg.GitUsername, "git-username", cfg.GitUsername, "Git HTTP username when --git-token-file is set")
 	fs.StringVar(&cfg.GitTokenFile, "git-token-file", "", "Optional path to a git access token (never written to .git/config)")
+	fs.StringVar(&cfg.GitAppDir, "git-github-app-dir", "", "Optional directory holding a read-only GitHub App secret (client-id/app-id, installation-id, private-key)")
+	fs.StringVar(&cfg.GitAppAPIURL, "git-github-api-url", "", "Optional GitHub API base URL for GitHub App checkout (default https://api.github.com)")
 	fs.StringVar(&cfg.BaseImage, "base-image", "", "Layer 1 OCI base image reference")
 	fs.StringVar(&cfg.TargetRepo, "target-repo", "", "Target OCI repository for Layer 3 (e.g. ghcr.io/org/repo/seed)")
 	fs.StringVar(&cfg.TargetTag, "target-tag", cfg.TargetTag, "Target mutable OCI tag")
@@ -414,6 +427,8 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	fs.Int64Var(&cpuMillis, "cpu-millicores", 0, "Deprecated: actor CPU limit in millicores (overrides --cpu if > 0)")
 	fs.Int64Var(&memBytes, "memory-bytes", 0, "Deprecated: actor memory limit in bytes (overrides --memory if > 0)")
 	fs.IntVar(&wakeupSec, "wakeup-timeout-seconds", int(cfg.WakeupProbeTimeoutS), "Golden snapshot wakeupProbe timeout")
+	fs.StringVar(&cfg.SnapshotFidelity, "snapshot-fidelity", cfg.SnapshotFidelity, "Snapshot fidelity: memory, rootfs, or volumes")
+	fs.StringVar(&cfg.GoldenSnapshotMode, "golden-snapshot-mode", cfg.GoldenSnapshotMode, "Golden snapshot mode: enabled or disabled")
 	fs.BoolVar(&cfg.RequireImage, "require-image", cfg.RequireImage, "Fail if the seed tag returns 404")
 	if err := fs.Parse(args); err != nil {
 		return err

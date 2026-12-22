@@ -184,3 +184,42 @@ app.kubernetes.io/component: controller
 {{- max $min (div (add $max (sub $per 1)) $per) -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Auto-derive KEDA minReplicaCount from runners.warmWorkers unless overridden (supports 0). */}}
+{{- define "ate-ci-runner.kedaMinReplicas" -}}
+{{- if not (kindIs "invalid" .Values.keda.minReplicaCount) -}}
+{{- int .Values.keda.minReplicaCount -}}
+{{- else -}}
+{{- int .Values.runners.warmWorkers -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Auto-derive KEDA maxReplicaCount = ceil(runners.max / runners.perWorker) unless overridden. */}}
+{{- define "ate-ci-runner.kedaMaxReplicas" -}}
+{{- if not (kindIs "invalid" .Values.keda.maxReplicaCount) -}}
+{{- int .Values.keda.maxReplicaCount -}}
+{{- else -}}
+{{- $max := max 1 (int .Values.runners.max) -}}
+{{- $per := max 1 (int .Values.runners.perWorker) -}}
+{{- $min := include "ate-ci-runner.kedaMinReplicas" . | int -}}
+{{- max 1 (max $min (div (add $max (sub $per 1)) $per)) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "ate-ci-runner.seedRefreshServiceAccountName" -}}
+{{- if .Values.seedRefresh.serviceAccountName -}}
+{{- .Values.seedRefresh.serviceAccountName -}}
+{{- else -}}
+{{- printf "%s-refresh" (include "ate-ci-runner.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "ate-ci-runner.seedBuilderServiceAccountName" -}}
+{{- if .Values.seedBuilder.serviceAccountName -}}
+{{- .Values.seedBuilder.serviceAccountName -}}
+{{- else if .Values.seedBuilder.createServiceAccount -}}
+{{- printf "%s-seed-builder" (include "ate-ci-runner.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- "" -}}
+{{- end -}}
+{{- end -}}

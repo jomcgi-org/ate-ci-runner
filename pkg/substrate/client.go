@@ -67,9 +67,11 @@ type ClientConfig struct {
 	ActorPrefix         string
 	DispatchMode        DispatchMode
 	HTTPEgress          []HTTPEgressRule
+	HTTPSEgress         []HTTPSEgressRule
 	TLSHosts            []string
 	ExtraEnv            map[string]string
 	RBEEndpoint         string
+	RBEInstance         string
 	AllowInsecureRouter bool // only for local httptest unit tests
 }
 
@@ -204,15 +206,19 @@ func (c *Client) listAllActorTemplates(ctx context.Context) ([]*ateapi.ActorTemp
 	}
 }
 
-// ActiveSeedTemplate returns the newest non-deleting ActorTemplate matching TemplatePref
-// whose golden snapshot is ready (goldenTag set and no errorMessage).
+// ActiveSeedTemplate returns the newest non-deleting ActorTemplate matching TemplatePref.
+// It prefers templates whose golden snapshot is ready (goldenTag set and no errorMessage),
+// and falls back to non-golden templates (GOLDEN_SNAPSHOT_MODE_DISABLED, e.g. microvm pools)
+// when no golden snapshot template is present.
 func (c *Client) ActiveSeedTemplate(ctx context.Context) (string, error) {
 	templates, err := c.listAllActorTemplates(ctx)
 	if err != nil {
 		return "", err
 	}
-	var bestName string
-	var bestTime time.Time
+	var bestGolden string
+	var bestGoldenTime time.Time
+	var bestPlain string
+	var bestPlainTime time.Time
 	for _, tpl := range templates {
 		meta := tpl.GetMetadata()
 		name := meta.GetName()
@@ -224,24 +230,36 @@ func (c *Client) ActiveSeedTemplate(ctx context.Context) (string, error) {
 			continue
 		}
 		gs := tpl.GetStatus().GetGoldenSnapshotStatus()
-		if gs.GetGoldenTag().GetName() == "" || gs.GetErrorMessage() != "" {
+		if gs.GetErrorMessage() != "" {
 			continue
 		}
 		created := meta.GetCreateTime().AsTime()
-		if bestName == "" || created.After(bestTime) {
-			bestName = name
-			bestTime = created
+		if gs.GetGoldenTag().GetName() != "" {
+			if bestGolden == "" || created.After(bestGoldenTime) {
+				bestGolden = name
+				bestGoldenTime = created
+			}
+			continue
+		}
+		if tpl.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() == ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
+			if bestPlain == "" || created.After(bestPlainTime) {
+				bestPlain = name
+				bestPlainTime = created
+			}
 		}
 	}
-	if bestName == "" {
-		return "", fmt.Errorf("no ready golden snapshot with prefix %q in atespace %q", c.cfg.TemplatePref, c.cfg.Atespace)
+	if bestGolden != "" {
+		return bestGolden, nil
 	}
-	return bestName, nil
+	if bestPlain != "" {
+		return bestPlain, nil
+	}
+	return "", fmt.Errorf("no ready actor template with prefix %q in atespace %q", c.cfg.TemplatePref, c.cfg.Atespace)
 }
 
 // BuildChildEgressPolicy builds the per-actor EgressPolicy attached to each spawned runner.
 func (c *Client) BuildChildEgressPolicy() *ateapi.EgressPolicy {
-	return BuildEgressPolicy(c.cfg.Atespace, c.cfg.HTTPEgress, c.cfg.TLSHosts)
+	return BuildEgressPolicy(c.cfg.Atespace, c.cfg.HTTPEgress, c.cfg.HTTPSEgress, c.cfg.TLSHosts)
 }
 
 type runJITPayload struct {
@@ -323,14 +341,18 @@ func (c *Client) dispatch(ctx context.Context, actorName string, bootstrap provi
 		path = "/dispatch"
 		merged := bootstrap
 		merged.RunnerName = actorName
-		if len(c.cfg.ExtraEnv) > 0 || c.cfg.RBEEndpoint != "" {
-			env := make(map[string]string, len(bootstrap.Env)+len(c.cfg.ExtraEnv)+2)
+		if len(c.cfg.ExtraEnv) > 0 || c.cfg.RBEEndpoint != "" || c.cfg.RBEInstance != "" {
+			env := make(map[string]string, len(bootstrap.Env)+len(c.cfg.ExtraEnv)+4)
 			for k, v := range c.cfg.ExtraEnv {
 				env[k] = v
 			}
 			if c.cfg.RBEEndpoint != "" {
 				env["RBE_ENDPOINT"] = c.cfg.RBEEndpoint
 				env["NATIVELINK_ENDPOINT"] = c.cfg.RBEEndpoint
+			}
+			if c.cfg.RBEInstance != "" {
+				env["RBE_INSTANCE"] = c.cfg.RBEInstance
+				env["NATIVELINK_INSTANCE"] = c.cfg.RBEInstance
 			}
 			for k, v := range bootstrap.Env {
 				env[k] = v

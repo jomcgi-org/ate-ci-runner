@@ -63,11 +63,13 @@ helm upgrade --install ate-ci-runner \
 For a 2-minute smoke test without a GitHub App, install with `-f examples/webhook-values.yaml` and trigger a job via `POST /v1/jobs` (see [SECURITY.md](SECURITY.md) for the v1 HMAC signing format).
 
 See:
-- [examples/bazel-values.yaml](examples/bazel-values.yaml) — Complete Bazel + NativeLink RBE + HPA + blue/green seed-refresh Helm values.
-- [examples/webhook-values.yaml](examples/webhook-values.yaml) — Neutral HTTP `webhook` provider + 3-container credential-isolated Kubernetes `seedBuilder` CronJob.
+- [examples/bazel-values.yaml](examples/bazel-values.yaml) — Bazel + NativeLink RBE + HPA + blue/green seed-refresh Helm values.
+- [examples/generated-bazel-values.yaml](examples/generated-bazel-values.yaml) — Generated-manifest Bazel monorepo with KEDA (scale-to-zero + business-hours cron warmup), `ServiceMonitor`, `runners.extraEnv`, Substrate `actorJwt` egress injection, read-only GitHub App checkout, and cloud-agnostic `registryAuthInitContainer` (ECR/GAR/ACR).
+- [examples/microvm-values.yaml](examples/microvm-values.yaml) — Agent Substrate `microvm` WorkerPool with `ate.dev/kvm` resource limits and volume-snapshot mode.
+- [examples/webhook-values.yaml](examples/webhook-values.yaml) — Neutral HTTP `webhook` provider + credential-isolated Kubernetes `seedBuilder` CronJob.
 - [examples/bazel-seed/](examples/bazel-seed/) — Optional external 3-layer warm Bazel seed builder (`docker` + `crane`).
-- [examples/prometheus-adapter-rules.yaml](examples/prometheus-adapter-rules.yaml) — Prometheus Adapter external metric rules for WorkerPool HPA.
-- [docs/multi-repo.md](docs/multi-repo.md) — 3-tier actor/pool/HPA sizing guide and multi-repo / GitHub Org topologies.
+- [examples/prometheus-adapter-rules.yaml](examples/prometheus-adapter-rules.yaml) — Prometheus Adapter external metric rules for WorkerPool HPA (when not using KEDA).
+- [docs/multi-repo.md](docs/multi-repo.md) — Runner sizing, autoscaling (HPA & KEDA), and multi-repo / GitHub Org topologies.
 - [docs/providers.md](docs/providers.md) — Built-in `github` & `webhook` providers and implementing additional CI/SCM providers.
 - [docs/rendered/](docs/rendered/) — Rendered Kubernetes manifests (CI-checked) for direct security review.
 - [seed/apko.yaml](seed/apko.yaml) — Reproducible Wolfi glibc Layer 1 seed base image definition.

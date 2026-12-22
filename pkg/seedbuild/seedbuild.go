@@ -68,8 +68,10 @@ type Config struct {
 	// Git source
 	GitURL       string
 	GitRef       string // branch or ref, default "main"
-	GitUsername  string // optional, default "x-access-token" when GitTokenFile is set
+	GitUsername  string // optional, default "x-access-token" when GitTokenFile or GitAppDir is set
 	GitTokenFile string // optional mounted Secret file for private repo fetch (never written to .git/config)
+	GitAppDir    string // optional mounted GitHub App secret dir (mints short-lived contents:read token)
+	GitAppAPIURL string // optional GitHub API base URL (default "https://api.github.com")
 
 	// OCI coordinates
 	BaseImage        string // Layer 1 base image ref
@@ -131,7 +133,11 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.GitURL) == "" {
 			return errors.New("git URL is required")
 		}
-		if err := validateGitURL(c.GitURL, c.GitTokenFile != ""); err != nil {
+		if strings.TrimSpace(c.GitTokenFile) != "" && strings.TrimSpace(c.GitAppDir) != "" {
+			return errors.New("set only one of --git-token-file or --git-github-app-dir")
+		}
+		hasAuth := strings.TrimSpace(c.GitTokenFile) != "" || strings.TrimSpace(c.GitAppDir) != ""
+		if err := validateGitURL(c.GitURL, hasAuth); err != nil {
 			return err
 		}
 	}
@@ -265,7 +271,7 @@ func (b *Builder) Run(ctx context.Context) (Result, error) {
 }
 
 func (b *Builder) runAll(ctx context.Context, workDir string) (Result, error) {
-	gitToken, err := b.readGitToken()
+	gitToken, err := b.readGitToken(ctx)
 	if err != nil {
 		return Result{}, err
 	}
@@ -401,7 +407,7 @@ func (b *Builder) runAll(ctx context.Context, workDir string) (Result, error) {
 }
 
 func (b *Builder) runCheckout(ctx context.Context, workDir string) (Result, error) {
-	gitToken, err := b.readGitToken()
+	gitToken, err := b.readGitToken(ctx)
 	if err != nil {
 		return Result{}, err
 	}
@@ -766,7 +772,10 @@ func (b *Builder) remoteOptions(ctx context.Context) ([]remote.Option, error) {
 	return opts, nil
 }
 
-func (b *Builder) readGitToken() (string, error) {
+func (b *Builder) readGitToken(ctx context.Context) (string, error) {
+	if strings.TrimSpace(b.cfg.GitAppDir) != "" {
+		return mintGitHubAppToken(ctx, b.cfg.GitAppDir, b.cfg.GitAppAPIURL, b.cfg.GitURL, nil)
+	}
 	if strings.TrimSpace(b.cfg.GitTokenFile) == "" {
 		return "", nil
 	}

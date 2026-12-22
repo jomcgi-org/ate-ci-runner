@@ -1,4 +1,6 @@
-{{- if and (eq .Values.provider.type "webhook") .Values.provider.webhook.service.enabled }}
+{{- $webhookSvc := and (eq .Values.provider.type "webhook") .Values.provider.webhook.service.enabled -}}
+{{- $metricsSvc := or .Values.metrics.service.enabled .Values.metrics.serviceMonitor.enabled -}}
+{{- if or $webhookSvc $metricsSvc }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -7,17 +9,26 @@ metadata:
   labels:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
-  {{- with .Values.provider.webhook.service.annotations }}
+  {{- $ann := merge (dict) (default (dict) .Values.metrics.service.annotations) (default (dict) .Values.provider.webhook.service.annotations) }}
+  {{- if $ann }}
   annotations:
-    {{- toYaml . | nindent 4 }}
+    {{- toYaml $ann | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.provider.webhook.service.type }}
+  type: {{ if $webhookSvc }}{{ .Values.provider.webhook.service.type }}{{ else }}{{ .Values.metrics.service.type }}{{ end }}
   selector:
     {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 4 }}
   ports:
+    {{- if $webhookSvc }}
     - name: webhook
       port: {{ int .Values.provider.webhook.port }}
       targetPort: webhook
       protocol: TCP
+    {{- end }}
+    {{- if $metricsSvc }}
+    - name: metrics
+      port: {{ int .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
 {{- end }}
