@@ -65,6 +65,7 @@ For a 2-minute smoke test without a GitHub App, install with `-f examples/webhoo
 
 See:
 - [examples/bazel-values.yaml](examples/bazel-values.yaml) — Bazel + NativeLink RBE + HPA + blue/green seed-refresh Helm values.
+- [examples/incremental-tags-values.yaml](examples/incremental-tags-values.yaml) — Immutable base runtime image + `tagRefresh` incremental Substrate Tag chain with read-only PR vs. trusted writable RBE Action Cache separation.
 - [examples/generated-bazel-values.yaml](examples/generated-bazel-values.yaml) — Generated-manifest Bazel monorepo with KEDA (scale-to-zero + business-hours cron warmup), `ServiceMonitor`, `runners.extraEnv`, Substrate `actorJwt` egress injection, read-only GitHub App checkout, and cloud-agnostic `registryAuthInitContainer` (ECR/GAR/ACR).
 - [examples/microvm-values.yaml](examples/microvm-values.yaml) — Agent Substrate `microvm` WorkerPool with `ate.dev/kvm` resource limits and volume-snapshot mode.
 - [examples/webhook-values.yaml](examples/webhook-values.yaml) — Neutral HTTP `webhook` provider + credential-isolated Kubernetes `seedBuilder` CronJob.

@@ -114,6 +114,15 @@ jobs:
           grep -q '"ate.dev/kvm": 1' /tmp/microvm.yaml
           grep -q 'golden-snapshot-mode=disabled' /tmp/microvm.yaml
 
+          # Verify incremental tagRefresh example and networkPolicy matrix.
+          helm template ate-ci-runner charts/ate-ci-runner \
+            --namespace ate-system \
+            -f examples/incremental-tags-values.yaml \
+            > /tmp/incremental-tags.yaml
+          grep -q -- '--tag-prefix=ci-warm-t-' /tmp/incremental-tags.yaml
+          grep -q -- '- refresh-tag' /tmp/incremental-tags.yaml
+          grep -q 'ate-ci-runner-tag-refresh-egress' /tmp/incremental-tags.yaml
+
           # Verify incremental tagRefresh CronJob, ConfigMap, --tag-prefix, and network policies.
           for mode in none kubernetes cilium; do
             helm template ate-ci-runner charts/ate-ci-runner \
