@@ -59,7 +59,15 @@ jobs:
           VERSION: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          ref="$(ko build --bare --platform=linux/amd64,linux/arm64 --sbom=spdx -t "${VERSION}" ./cmd/ate-ci-runner)"
+          ref="$(ko build \
+            --bare \
+            --platform=linux/amd64,linux/arm64 \
+            --sbom=none \
+            --image-label="org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --image-label="org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --image-label="org.opencontainers.image.licenses=Apache-2.0" \
+            -t "${VERSION}" \
+            ./cmd/ate-ci-runner)"
           digest="${ref##*@}"
           echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
           echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
@@ -97,8 +105,10 @@ jobs:
           IMAGE_DIGEST: ${{ steps.ko.outputs.digest }}
           CHART_VERSION: ${{ steps.meta.outputs.chart_version }}
           CHART_REPO: ${{ steps.meta.outputs.chart_repo }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          echo "${GITHUB_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           cp -r charts/ate-ci-runner /tmp/chart
           sed -i "s|^  repository: .*|  repository: ${IMAGE_REPO}|" /tmp/chart/values.yaml
           sed -i "s|^  digest: .*|  digest: \"${IMAGE_DIGEST}\"|" /tmp/chart/values.yaml
