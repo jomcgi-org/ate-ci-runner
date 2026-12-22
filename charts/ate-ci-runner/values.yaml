@@ -253,6 +253,7 @@ tagRefresh:
   warmTimeout: "20m"
   suspendTimeout: "10m"
   tagWait: "5m"
+  scheduleTimeout: "5m"
   skipVerify: false
   activeDeadlineSeconds: 2100
   podLabels: {}

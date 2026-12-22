@@ -126,6 +126,9 @@ spec:
                 - {{ printf "--warm-timeout=%s" .Values.tagRefresh.warmTimeout | quote }}
                 - {{ printf "--suspend-timeout=%s" .Values.tagRefresh.suspendTimeout | quote }}
                 - {{ printf "--tag-wait=%s" .Values.tagRefresh.tagWait | quote }}
+                {{- if .Values.tagRefresh.scheduleTimeout }}
+                - {{ printf "--schedule-timeout=%s" .Values.tagRefresh.scheduleTimeout | quote }}
+                {{- end }}
                 {{- if .Values.tagRefresh.skipVerify }}
                 - --skip-verify=true
                 {{- end }}

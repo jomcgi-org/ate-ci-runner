@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -34,6 +36,8 @@ type fakeControl struct {
 	egressPolicies   map[string]*ateapi.EgressPolicy
 	tagCompleteAfter int
 	getTagCalls      map[string]int
+	resumeFailCount  int
+	resumeCalls      int
 }
 
 func newFakeControl() *fakeControl {
@@ -152,6 +156,13 @@ func (f *fakeControl) CreateActorEgressPolicy(_ context.Context, req *ateapi.Cre
 }
 
 func (f *fakeControl) ResumeActor(_ context.Context, _ *ateapi.ResumeActorRequest) (*ateapi.ResumeActorResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumeCalls++
+	if f.resumeFailCount > 0 {
+		f.resumeFailCount--
+		return nil, status.Error(codes.ResourceExhausted, "no worker has room for the actor")
+	}
 	return &ateapi.ResumeActorResponse{Resumed: true}, nil
 }
 
@@ -449,5 +460,47 @@ func TestResolveRemoteGitHeadSmartHTTP(t *testing.T) {
 	}
 	if gotUser != "x-access-token" || gotPass != "tok123" {
 		t.Fatalf("unexpected basic auth %q:%q", gotUser, gotPass)
+	}
+}
+
+func TestResumeActorRetriesResourceExhausted(t *testing.T) {
+	baseTime := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	fake := newFakeControl()
+	fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", baseTime)}
+	fake.resumeFailCount = 2
+
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/warm":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"status":"succeeded"}`))
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"runner_started":false}`))
+		}
+	}))
+	defer router.Close()
+
+	conn := startFakeControl(t, fake)
+	cfg := DefaultConfig()
+	cfg.Atespace = "ci-runners"
+	cfg.TemplatePrefix = "ci-runner-gs-"
+	cfg.TagPrefix = "ci-runner-t-"
+	cfg.Revision = "abcdef0123456789"
+	cfg.PollInterval = time.Millisecond
+	cfg.ScheduleTimeout = 2 * time.Second
+	cfg.AllowInsecure = true
+
+	rec, err := New(cfg, conn, router.URL, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := rec.Run(context.Background())
+	if err != nil {
+		t.Fatalf("expected retry to succeed after transient ResourceExhausted: %v", err)
+	}
+	if res.Generation != 1 || fake.resumeCalls != 4 {
+		// 2 failed + 1 succeeded maint resume + 1 verify resume = 4
+		t.Fatalf("unexpected result=%+v resumeCalls=%d", res, fake.resumeCalls)
 	}
 }

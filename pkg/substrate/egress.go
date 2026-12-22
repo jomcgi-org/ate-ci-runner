@@ -43,6 +43,7 @@ var EgressPresets = map[string][]string{
 	"go-proxy": {
 		"proxy.golang.org",
 		"sum.golang.org",
+		"go.dev",
 	},
 	"pypi": {
 		"pypi.org",

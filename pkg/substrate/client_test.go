@@ -127,7 +127,7 @@ func TestResolveTLSHostsAndPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveTLSHosts: %v", err)
 	}
-	for _, want := range []string{"github.com", "bcr.bazel.build", "proxy.golang.org", "custom.internal"} {
+	for _, want := range []string{"github.com", "bcr.bazel.build", "proxy.golang.org", "go.dev", "custom.internal"} {
 		if !slices.Contains(hosts, want) {
 			t.Fatalf("expected host %q in %v", want, hosts)
 		}

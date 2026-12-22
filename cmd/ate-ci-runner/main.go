@@ -541,6 +541,7 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	fs.DurationVar(&cfg.WarmTimeout, "warm-timeout", cfg.WarmTimeout, "Timeout for POST /warm execution inside maintenance actor")
 	fs.DurationVar(&cfg.SuspendTimeout, "suspend-timeout", cfg.SuspendTimeout, "Timeout for synchronous SuspendActor durable upload")
 	fs.DurationVar(&cfg.TagWait, "tag-wait", cfg.TagWait, "Timeout waiting for Tag durable snapshot to reach COMPLETED")
+	fs.DurationVar(&cfg.ScheduleTimeout, "schedule-timeout", cfg.ScheduleTimeout, "Timeout retrying ResumeActor while waiting for worker pool capacity")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

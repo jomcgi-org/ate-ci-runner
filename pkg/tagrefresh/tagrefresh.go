@@ -88,6 +88,7 @@ type Config struct {
 	WarmTimeout      time.Duration
 	SuspendTimeout   time.Duration
 	TagWait          time.Duration
+	ScheduleTimeout  time.Duration
 	PollInterval     time.Duration
 	StalePendingAge  time.Duration
 	AllowInsecure    bool // only for local httptest unit tests
@@ -108,6 +109,7 @@ func DefaultConfig() Config {
 		WarmTimeout:      20 * time.Minute,
 		SuspendTimeout:   10 * time.Minute,
 		TagWait:          5 * time.Minute,
+		ScheduleTimeout:  5 * time.Minute,
 		PollInterval:     3 * time.Second,
 		StalePendingAge:  30 * time.Minute,
 	}
@@ -193,6 +195,9 @@ func New(
 	}
 	if cfg.TagWait <= 0 {
 		cfg.TagWait = 5 * time.Minute
+	}
+	if cfg.ScheduleTimeout <= 0 {
+		cfg.ScheduleTimeout = 5 * time.Minute
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 3 * time.Second
@@ -553,7 +558,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		return Result{}, fmt.Errorf("create maintenance egress policy for %s: %w", maintActor, err)
 	}
 
-	if _, err := r.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: maintRef}); err != nil {
+	if err := r.resumeActorWithRetry(ctx, maintRef); err != nil {
 		return Result{}, fmt.Errorf("resume maintenance actor %s: %w", maintActor, err)
 	}
 
@@ -922,7 +927,7 @@ func (r *Reconciler) verifyTagRestore(ctx context.Context, tplName, tagName stri
 		_ = r.deleteActor(delCtx, verifyActor, verifyUID)
 	}()
 
-	if _, err := r.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: verifyRef}); err != nil {
+	if err := r.resumeActorWithRetry(ctx, verifyRef); err != nil {
 		return fmt.Errorf("resume verify actor %s: %w", verifyActor, err)
 	}
 
@@ -1050,6 +1055,41 @@ func (r *Reconciler) cleanupBrokenTag(ctx context.Context, name, uid string) {
 	}
 	if _, err := r.control.DeleteTag(delCtx, req); err != nil && status.Code(err) != codes.NotFound {
 		r.logger.Warn("cleanup broken tag failed", slog.String("tag", name), slog.String("error", err.Error()))
+	}
+}
+
+func (r *Reconciler) resumeActorWithRetry(ctx context.Context, actorRef *ateapi.ObjectRef) error {
+	deadline := time.Now().Add(r.cfg.ScheduleTimeout)
+	retryInterval := r.cfg.PollInterval
+	if retryInterval < 10*time.Second && retryInterval >= time.Second {
+		retryInterval = 10 * time.Second
+	}
+	loggedWait := false
+	for {
+		_, err := r.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: actorRef})
+		if err == nil {
+			return nil
+		}
+		code := status.Code(err)
+		if code != codes.ResourceExhausted && code != codes.Unavailable {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		if !loggedWait {
+			r.logger.Info("worker pool momentarily full; waiting for capacity before resuming actor",
+				slog.String("actor", actorRef.GetName()),
+				slog.String("code", code.String()),
+				slog.Duration("schedule_timeout", r.cfg.ScheduleTimeout),
+			)
+			loggedWait = true
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(retryInterval):
+		}
 	}
 }
 
