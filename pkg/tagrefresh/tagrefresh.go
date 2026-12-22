@@ -804,17 +804,79 @@ func (r *Reconciler) invokeWarm(ctx context.Context, actorName, rev string) erro
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "ate-ci-runner")
 
-	resp, err := r.warmHTTPClient.Do(req)
+	resp, err := r.checkHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("POST /warm: %w", err)
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	if resp.StatusCode != http.StatusAccepted {
 		return fmt.Errorf("POST /warm returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return nil
+
+	// Async warm accepted: poll GET /warm/status so every router request stays well
+	// below Agent Substrate's 60s atenet-router request timeout.
+	statusEndpoint := r.routerBaseURL + "/warm/status"
+	consecutiveErrors := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for /warm/status: %w", ctx.Err())
+		case <-time.After(r.cfg.PollInterval):
+		}
+
+		sreq, err := http.NewRequestWithContext(ctx, http.MethodGet, statusEndpoint, nil)
+		if err != nil {
+			return err
+		}
+		sreq.Header.Set(targetActorHeader, target)
+		sreq.Header.Set("User-Agent", "ate-ci-runner")
+
+		sresp, err := r.checkHTTPClient.Do(sreq)
+		if err != nil {
+			consecutiveErrors++
+			if consecutiveErrors >= 5 {
+				return fmt.Errorf("GET /warm/status failed %d times: %w", consecutiveErrors, err)
+			}
+			continue
+		}
+		sbody, _ := io.ReadAll(io.LimitReader(sresp.Body, 8192))
+		sresp.Body.Close()
+		if sresp.StatusCode != http.StatusOK {
+			consecutiveErrors++
+			if consecutiveErrors >= 5 {
+				return fmt.Errorf("GET /warm/status returned HTTP %d: %s", sresp.StatusCode, strings.TrimSpace(string(sbody)))
+			}
+			continue
+		}
+		consecutiveErrors = 0
+
+		var st struct {
+			Status     string `json:"status"`
+			Error      string `json:"error"`
+			StderrTail string `json:"stderr_tail"`
+		}
+		if err := json.Unmarshal(sbody, &st); err != nil {
+			return fmt.Errorf("parse /warm/status JSON: %w", err)
+		}
+		switch st.Status {
+		case "succeeded":
+			return nil
+		case "failed":
+			if st.StderrTail != "" {
+				return fmt.Errorf("warm failed: %s (stderr: %s)", st.Error, st.StderrTail)
+			}
+			return fmt.Errorf("warm failed: %s", st.Error)
+		case "running":
+			continue
+		default:
+			return fmt.Errorf("unexpected /warm/status %q: %s", st.Status, strings.TrimSpace(string(sbody)))
+		}
+	}
 }
 
 func (r *Reconciler) waitForTagReady(ctx context.Context, tagName string) error {

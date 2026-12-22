@@ -226,12 +226,14 @@ func TestReconcilerColdIncrementalNoopRebaseAndSafePrune(t *testing.T) {
 	fake.tagCompleteAfter = 2
 
 	var warmCalls int
+	var statusPolls int
 	var lastWarmRev string
 	var lastWarmEnv map[string]string
 	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/warm":
 			warmCalls++
+			statusPolls = 0
 			var body struct {
 				Revision string            `json:"revision"`
 				Env      map[string]string `json:"env"`
@@ -239,8 +241,16 @@ func TestReconcilerColdIncrementalNoopRebaseAndSafePrune(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			lastWarmRev = body.Revision
 			lastWarmEnv = body.Env
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"ok":true,"status":"running"}`))
+		case "/warm/status":
+			statusPolls++
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			if statusPolls == 1 {
+				_, _ = w.Write([]byte(`{"ok":true,"status":"running"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"ok":true,"status":"succeeded"}`))
+			}
 		case "/healthz":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"ok":true,"runner_started":false}`))

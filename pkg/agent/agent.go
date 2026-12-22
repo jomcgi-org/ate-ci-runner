@@ -91,7 +91,7 @@ func DefaultConfig() Config {
 	}
 }
 
-// Server serves /healthz, /warm, /dispatch, and /run-jit inside a sandbox actor.
+// Server serves /healthz, /warm, /warm/status, /dispatch, and /run-jit inside a sandbox actor.
 type Server struct {
 	cfg    Config
 	logger *slog.Logger
@@ -101,6 +101,10 @@ type Server struct {
 	warmupMS      float64
 	meta          map[string]any
 	warming       bool
+	warmStatus    string // "idle", "running", "succeeded", "failed"
+	warmRevision  string
+	warmErr       string
+	warmStderr    string
 	runnerStarted bool
 	runnerPID     int
 	runnerName    string
@@ -112,10 +116,11 @@ func New(cfg Config, logger *slog.Logger) *Server {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	return &Server{
-		cfg:    cfg,
-		meta:   readMeta(cfg.MetaFile),
-		logger: logger,
-		exitFn: os.Exit,
+		cfg:        cfg,
+		meta:       readMeta(cfg.MetaFile),
+		warmStatus: "idle",
+		logger:     logger,
+		exitFn:     os.Exit,
 	}
 }
 
@@ -162,6 +167,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("POST /warm", s.handleWarm)
+	mux.HandleFunc("GET /warm/status", s.handleWarmStatus)
 	mux.HandleFunc("POST /dispatch", s.handleDispatch)
 	mux.HandleFunc("POST /run-jit", s.handleRunJIT)
 	return mux
@@ -295,16 +301,24 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.warming = true
+	s.warmStatus = "running"
+	s.warmRevision = rev
+	s.warmErr = ""
+	s.warmStderr = ""
 	s.mu.Unlock()
 
-	defer func() {
-		s.mu.Lock()
-		s.warming = false
-		s.mu.Unlock()
-	}()
+	go s.runWarmAsync(warmCmd, rev, env)
 
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":       true,
+		"status":   "running",
+		"revision": rev,
+	})
+}
+
+func (s *Server) runWarmAsync(warmCmd, rev string, env []string) {
 	start := time.Now()
-	cmd := exec.CommandContext(r.Context(), "/bin/sh", "-eu", "-c", warmCmd)
+	cmd := exec.Command("/bin/sh", "-eu", "-c", warmCmd)
 	if s.cfg.WorkspaceDir != "" {
 		if _, statErr := os.Stat(s.cfg.WorkspaceDir); statErr == nil {
 			cmd.Dir = s.cfg.WorkspaceDir
@@ -315,26 +329,26 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = io.MultiWriter(os.Stderr, errTail)
 
-	if err := cmd.Run(); err != nil {
-		dur := time.Since(start)
+	err := cmd.Run()
+	dur := time.Since(start)
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.warming = false
+	s.warmupMS = float64(dur.Milliseconds())
+	if err != nil {
+		s.warmStatus = "failed"
+		s.warmErr = err.Error()
+		s.warmStderr = strings.TrimSpace(errTail.buf.String())
 		s.logger.Error("incremental warm failed",
 			slog.String("revision", rev),
 			slog.Duration("duration", dur),
 			slog.String("error", err.Error()),
 		)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{
-			"ok":          false,
-			"error":       err.Error(),
-			"stderr_tail": strings.TrimSpace(errTail.buf.String()),
-			"duration_ms": float64(dur.Milliseconds()),
-		})
 		return
 	}
-
-	dur := time.Since(start)
-	nowStr := time.Now().UTC().Format(time.RFC3339)
-	s.mu.Lock()
-	s.warmupMS = float64(dur.Milliseconds())
+	s.warmStatus = "succeeded"
 	if s.meta == nil {
 		s.meta = map[string]any{}
 	}
@@ -342,17 +356,30 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
 		s.meta["revision"] = rev
 	}
 	s.meta["warmed_at"] = nowStr
-	s.mu.Unlock()
-
 	s.logger.Info("incremental warm complete",
 		slog.String("revision", rev),
 		slog.Duration("duration", dur),
 	)
+}
+
+func (s *Server) handleWarmStatus(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	st := s.warmStatus
+	rev := s.warmRevision
+	errMsg := s.warmErr
+	stderrTail := s.warmStderr
+	durMS := s.warmupMS
+	started := s.runnerStarted
+	s.mu.Unlock()
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"revision":    rev,
-		"warmed_at":   nowStr,
-		"duration_ms": float64(dur.Milliseconds()),
+		"ok":             st != "failed",
+		"status":         st,
+		"revision":       rev,
+		"duration_ms":    durMS,
+		"error":          errMsg,
+		"stderr_tail":    stderrTail,
+		"runner_started": started,
 	})
 }
 

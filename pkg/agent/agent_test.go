@@ -117,12 +117,36 @@ func TestAgentWarmEndpointAndTaintGuard(t *testing.T) {
 	srv := New(cfg, nil)
 	srv.exitFn = func(code int) { exited <- code }
 
-	// 1. POST /warm runs warm command without exiting and updates /healthz metadata.
+	// 1. POST /warm starts async warm (202 Accepted) and GET /warm/status reports succeeded.
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/warm", bytes.NewBufferString(`{"revision":"abcdef123456","env":{"CUSTOM_FLAG":"ok"}}`)))
-	if rr.Code != http.StatusOK {
+	if rr.Code != http.StatusAccepted {
 		t.Fatalf("warm status = %d, body = %s", rr.Code, rr.Body.String())
 	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(sr, httptest.NewRequest(http.MethodGet, "/warm/status", nil))
+		if sr.Code != http.StatusOK {
+			t.Fatalf("warm/status = %d, body = %s", sr.Code, sr.Body.String())
+		}
+		var st map[string]any
+		if err := json.Unmarshal(sr.Body.Bytes(), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st["status"] == "succeeded" {
+			break
+		}
+		if st["status"] == "failed" {
+			t.Fatalf("warm failed unexpectedly: %+v", st)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for warm completion, last status: %+v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	got, err := os.ReadFile(marker)
 	if err != nil {
 		t.Fatalf("read marker: %v", err)
