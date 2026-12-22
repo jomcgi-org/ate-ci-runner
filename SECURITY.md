@@ -46,7 +46,7 @@ Every tagged release builds and signs both the multi-arch distroless OCI image (
 gh attestation verify oci://ghcr.io/jomcgi-org/ate-ci-runner@sha256:<digest> \
   --owner jomcgi-org
 
-gh attestation verify oci://ghcr.io/jomcgi-org/ate-ci-runner/charts/ate-ci-runner@sha256:<digest> \
+gh attestation verify oci://ghcr.io/jomcgi-org/charts/ate-ci-runner@sha256:<digest> \
   --owner jomcgi-org
 
 # Verify Sigstore keyless signature via cosign

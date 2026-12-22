@@ -43,7 +43,7 @@ One static distroless Go binary covers the full lifecycle:
 
 ```bash
 helm upgrade --install ate-ci-runner \
-  oci://ghcr.io/jomcgi-org/ate-ci-runner/charts/ate-ci-runner \
+  oci://ghcr.io/jomcgi-org/charts/ate-ci-runner \
   --namespace ate-system \
   --set provider.existingSecret=github-app-runner-secret \
   --set provider.github.registrationUrl=https://github.com/my-org/my-repo \

@@ -47,10 +47,12 @@ jobs:
             chart_ver="0.0.0-${GITHUB_SHA:0:12}"
           fi
           repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          org="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "chart_version=${chart_ver}" >> "${GITHUB_OUTPUT}"
           echo "image_repo=${repo}" >> "${GITHUB_OUTPUT}"
-          echo "chart_repo=oci://${repo}/charts" >> "${GITHUB_OUTPUT}"
+          echo "chart_repo=oci://${org}/charts" >> "${GITHUB_OUTPUT}"
+          echo "chart_name=${org}/charts/ate-ci-runner" >> "${GITHUB_OUTPUT}"
 
       - name: Build and push multi-arch OCI image with ko
         id: ko
@@ -105,20 +107,22 @@ jobs:
           IMAGE_DIGEST: ${{ steps.ko.outputs.digest }}
           CHART_VERSION: ${{ steps.meta.outputs.chart_version }}
           CHART_REPO: ${{ steps.meta.outputs.chart_repo }}
+          CHART_NAME: ${{ steps.meta.outputs.chart_name }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          helm version
           echo "${GITHUB_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           cp -r charts/ate-ci-runner /tmp/chart
           sed -i "s|^  repository: .*|  repository: ${IMAGE_REPO}|" /tmp/chart/values.yaml
           sed -i "s|^  digest: .*|  digest: \"${IMAGE_DIGEST}\"|" /tmp/chart/values.yaml
           helm package /tmp/chart --version "${CHART_VERSION}" --app-version "${CHART_VERSION}" -d /tmp/pkg
           pkg="$(ls /tmp/pkg/*.tgz)"
-          out="$(helm push "${pkg}" "${CHART_REPO}" 2>&1)"
-          echo "${out}"
-          chart_digest="$(echo "${out}" | awk '/Digest:/ {print $2}')"
+          helm push "${pkg}" "${CHART_REPO}" 2>&1 | tee /tmp/helm-push.log
+          chart_digest="$(awk '/Digest:/ {print $2}' /tmp/helm-push.log)"
+          test -n "${chart_digest}"
           echo "digest=${chart_digest}" >> "${GITHUB_OUTPUT}"
-          echo "name=${IMAGE_REPO}/charts/ate-ci-runner" >> "${GITHUB_OUTPUT}"
+          echo "name=${CHART_NAME}" >> "${GITHUB_OUTPUT}"
 
       - name: Attest SLSA build provenance for OCI Helm chart
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
