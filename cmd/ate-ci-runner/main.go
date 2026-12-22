@@ -25,6 +25,7 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/refresh"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/seedbuild"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/tagrefresh"
 )
 
 var version = "dev"
@@ -46,6 +47,8 @@ func main() {
 		err = runSeedBuild(os.Args[2:], logger)
 	case "refresh":
 		err = runRefresh(os.Args[2:], logger)
+	case "refresh-tag":
+		err = runRefreshTag(os.Args[2:], logger)
 	case "copy-self":
 		err = runCopySelf(os.Args[2:])
 	case "version", "--version", "-v":
@@ -74,6 +77,7 @@ Usage:
   ate-ci-runner agent       [flags]   Run the in-sandbox golden-snapshot actor entrypoint
   ate-ci-runner seed-build  [flags]   Build and push a 3-layer warm seed OCI image (no Docker needed)
   ate-ci-runner refresh     [flags]   Reconcile a seed OCI tag to a blue/green golden ActorTemplate
+  ate-ci-runner refresh-tag [flags]   Incrementally refresh a Substrate Tag chain on an immutable ActorTemplate
   ate-ci-runner version               Print version
 `, version)
 }
@@ -104,6 +108,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		routerCertFile   = fs.String("router-cert-file", "/var/run/router/credential-bundle.pem", "Rotating podidentity client certificate bundle PEM path")
 		atespace         = fs.String("atespace", "ci-runners", "Substrate atespace holding golden-snapshot templates")
 		templatePrefix   = fs.String("template-prefix", "ci-runner-", "ActorTemplate name prefix for active warm seeds")
+		tagPrefix        = fs.String("tag-prefix", "", "Optional Substrate Tag name prefix for same-template incremental snapshots")
 		actorPrefix      = fs.String("actor-prefix", "ci-runner-", "Prefix for single-use ephemeral runner actors")
 		dispatchMode     = fs.String("dispatch-mode", string(substrate.DispatchModeGeneric), "Actor dispatch contract: dispatch or run-jit")
 		clusterDomain    = fs.String("cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules and --rbe-endpoint")
@@ -211,6 +216,7 @@ func runServe(args []string, logger *slog.Logger) error {
 	rt, err := substrate.NewClient(conn, *routerURL, tlsSrc.Config(*routerServerName, true), substrate.ClientConfig{
 		Atespace:     *atespace,
 		TemplatePref: *templatePrefix,
+		TagPrefix:    *tagPrefix,
 		ActorPrefix:  *actorPrefix,
 		DispatchMode: substrate.DispatchMode(*dispatchMode),
 		HTTPEgress:   egressCfg.HTTPRules,
@@ -264,6 +270,7 @@ func runAgent(args []string, logger *slog.Logger) error {
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Listen address for /healthz and /dispatch")
 	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for warmup command")
 	fs.StringVar(&cfg.WarmupCmd, "warmup-cmd", os.Getenv("WARMUP_CMD"), "Optional shell command executed once before serving /healthz")
+	fs.StringVar(&cfg.WarmCmd, "warm-cmd", os.Getenv("AGENT_WARM_CMD"), "Optional shell command executed on POST /warm for incremental tag refreshes")
 	fs.StringVar(&cfg.RunnerBinary, "runner-binary", cfg.RunnerBinary, "Default runner binary for /run-jit compatibility")
 	fs.StringVar(&cfg.RunnerDir, "runner-dir", cfg.RunnerDir, "Default runner directory for /run-jit compatibility")
 	fs.StringVar(&cfg.EgressMITMCA, "egress-ca", cfg.EgressMITMCA, "Substrate egress-mitm CA path")
@@ -479,6 +486,113 @@ func runRefresh(args []string, logger *slog.Logger) error {
 		return err
 	}
 	return rec.Run(ctx)
+}
+
+func runRefreshTag(args []string, logger *slog.Logger) error {
+	cfg := tagrefresh.DefaultConfig()
+	var (
+		ateEndpoint      string
+		ateServerName    string
+		ateTokenFile     string
+		routerURL        string
+		routerServerName string
+		caFile           string
+		routerCertFile   string
+		clusterDomain    string
+		egressConfigFile string
+		egressPresetsCSV string
+		egressHostsCSV   string
+		rbeService       string
+		extraEnvPairs    envSliceFlag
+	)
+	fs := flag.NewFlagSet("refresh-tag", flag.ContinueOnError)
+	fs.StringVar(&ateEndpoint, "ate-api-endpoint", "api.ate-system.svc:443", "Substrate ate-api-server host:port")
+	fs.StringVar(&ateServerName, "ate-api-server-name", "api.ate-system.svc", "TLS server name for ate-api-server")
+	fs.StringVar(&ateTokenFile, "ate-api-token-file", "/var/run/ate/token", "Projected ServiceAccount token path")
+	fs.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc:443", "Substrate atenet-router HTTPS URL")
+	fs.StringVar(&routerServerName, "router-server-name", "atenet-router.ate-system.svc", "TLS server name for atenet-router")
+	fs.StringVar(&caFile, "ca-file", "/var/run/router-ca/trust-bundle.pem", "Rotating servicedns CA trust bundle PEM path")
+	fs.StringVar(&routerCertFile, "router-cert-file", "/var/run/router/credential-bundle.pem", "Rotating podidentity client certificate bundle PEM path")
+	fs.StringVar(&cfg.Atespace, "atespace", cfg.Atespace, "Substrate atespace")
+	fs.StringVar(&cfg.TemplatePrefix, "template-prefix", cfg.TemplatePrefix, "ActorTemplate name prefix for the base runtime template")
+	fs.StringVar(&cfg.TagPrefix, "tag-prefix", cfg.TagPrefix, "Substrate Tag name prefix for incremental snapshots")
+	fs.StringVar(&cfg.MaintActorPrefix, "maint-actor-prefix", cfg.MaintActorPrefix, "Actor name prefix for isolated maintenance/verify actors")
+	fs.StringVar(&cfg.GitURL, "git-url", "", "Git repository URL polled for target revision (unless --revision is set)")
+	fs.StringVar(&cfg.GitRef, "git-ref", cfg.GitRef, "Git branch or ref to track")
+	fs.StringVar(&cfg.GitUsername, "git-username", cfg.GitUsername, "Git HTTP username when --git-token-file is set")
+	fs.StringVar(&cfg.GitTokenFile, "git-token-file", "", "Optional path to a read-only git access token")
+	fs.StringVar(&cfg.GitAppDir, "git-github-app-dir", "", "Optional directory holding a read-only GitHub App secret (client-id/app-id, installation-id, private-key)")
+	fs.StringVar(&cfg.GitAppAPIURL, "git-github-api-url", "", "Optional GitHub API base URL for GitHub App revision polling")
+	fs.StringVar(&cfg.Revision, "revision", "", "Optional explicit Git SHA override (skips git ls-remote)")
+	fs.StringVar(&clusterDomain, "cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames")
+	fs.StringVar(&egressConfigFile, "egress-config", "", "Optional YAML file defining maintenance actor egress presets, allowedHosts, and httpRules/httpsRules")
+	fs.StringVar(&egressPresetsCSV, "egress-presets", "", "Comma-separated maintenance egress preset names")
+	fs.StringVar(&egressHostsCSV, "egress-hosts", "", "Comma-separated extra maintenance TLS allowed hostnames")
+	fs.StringVar(&cfg.RBEEndpoint, "rbe-endpoint", "", "Optional RBE gRPC endpoint passed to /warm (may be a dedicated writable endpoint)")
+	fs.StringVar(&cfg.RBEInstance, "rbe-instance", "", "Optional RBE / NativeLink instance name passed to /warm")
+	fs.StringVar(&rbeService, "rbe-http-host", "", "Optional in-cluster HTTP/h2c host:port added to maintenance EgressPolicy")
+	fs.Var(&extraEnvPairs, "extra-env", "Additional non-secret KEY=VALUE env var injected into POST /warm (repeatable)")
+	fs.IntVar(&cfg.KeepTags, "keep-tags", cfg.KeepTags, "Number of verified ready tags to retain for rollback")
+	fs.IntVar(&cfg.MaxChainDepth, "max-chain-depth", cfg.MaxChainDepth, "Maximum incremental generations before forcing a clean rebase from base template")
+	fs.DurationVar(&cfg.MaxBaseAge, "max-base-age", cfg.MaxBaseAge, "Maximum age of an incremental lineage before clean rebase (0 disables)")
+	fs.BoolVar(&cfg.Force, "force", false, "Run warm even if newest ready tag already matches target revision")
+	fs.BoolVar(&cfg.ForceRebase, "force-rebase", false, "Force a clean rebase from the base template golden snapshot")
+	fs.BoolVar(&cfg.SkipVerify, "skip-verify", false, "Skip restore verification actor check after tag creation")
+	fs.DurationVar(&cfg.WarmTimeout, "warm-timeout", cfg.WarmTimeout, "Timeout for POST /warm execution inside maintenance actor")
+	fs.DurationVar(&cfg.SuspendTimeout, "suspend-timeout", cfg.SuspendTimeout, "Timeout for synchronous SuspendActor durable upload")
+	fs.DurationVar(&cfg.TagWait, "tag-wait", cfg.TagWait, "Timeout waiting for Tag durable snapshot to reach COMPLETED")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	extraEnv, err := parseEnvPairs(extraEnvPairs)
+	if err != nil {
+		return err
+	}
+	cfg.ExtraEnv = extraEnv
+
+	egressCfg, err := loadEgressConfig(egressConfigFile, splitCSV(egressPresetsCSV), splitCSV(egressHostsCSV), rbeService)
+	if err != nil {
+		return err
+	}
+	egressCfg = substrate.QualifyEgressConfig(egressCfg, clusterDomain)
+	cfg.RBEEndpoint = substrate.QualifyClusterEndpoint(cfg.RBEEndpoint, clusterDomain)
+	tlsHosts, err := substrate.ResolveTLSHosts(egressCfg, nil)
+	if err != nil {
+		return err
+	}
+	cfg.HTTPEgress = egressCfg.HTTPRules
+	cfg.HTTPSEgress = egressCfg.HTTPSRules
+	cfg.TLSHosts = tlsHosts
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	tlsSrc := substrate.NewTLSSource(caFile, routerCertFile)
+	conn, err := substrate.DialATEAPI(ateEndpoint, ateServerName, ateTokenFile, tlsSrc)
+	if err != nil {
+		return fmt.Errorf("dial ate-api-server: %w", err)
+	}
+	defer conn.Close()
+
+	rec, err := tagrefresh.New(cfg, conn, routerURL, tlsSrc.Config(routerServerName, true), logger.With("component", "tag-refresh"))
+	if err != nil {
+		return err
+	}
+	res, err := rec.Run(ctx)
+	if err != nil {
+		return err
+	}
+	logger.Info("refresh-tag finished",
+		slog.Bool("skipped", res.Skipped),
+		slog.String("reason", res.SkipReason),
+		slog.String("tag", res.TagName),
+		slog.Int("generation", res.Generation),
+		slog.Bool("rebased", res.Rebased),
+		slog.String("revision", res.Revision),
+		slog.Duration("elapsed", res.TotalElapsed),
+	)
+	return nil
 }
 
 func runCopySelf(args []string) error {

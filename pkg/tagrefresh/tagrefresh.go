@@ -1,0 +1,1006 @@
+// Package tagrefresh reconciles an immutable Agent Substrate ActorTemplate's
+// incremental snapshot tag chain against a Git repository revision.
+//
+// Lifecycle per reconcile:
+//  1. Resolve target Git revision (explicit --revision or git ls-remote with
+//     optional read-only token / GitHub App secret).
+//  2. Locate the active ready ActorTemplate matching --template-prefix.
+//  3. List COMPLETED tags matching --tag-prefix under that ActorTemplate UID.
+//     Short-circuit (<1s) if the newest ready tag already matches the target
+//     revision and does not require a periodic clean rebase.
+//  4. Spawn a dedicated, isolated maintenance actor from either the newest ready
+//     tag (incremental delta) or the base template golden snapshot (day-0 /
+//     periodic rebase), attach the maintenance EgressPolicy, and resume it.
+//  5. Invoke POST /warm over the mTLS atenet-router. On failure, delete the
+//     maintenance actor and abort without suspending or tagging.
+//  6. Call SuspendActor(DURABILITY_MODE_SYNCHRONOUS) -> CreateTag(ATESPACE)
+//     and wait for SNAPSHOT_STORAGE_STATE_COMPLETED.
+//  7. Verify restore by spawning a temporary verify actor from the new tag and
+//     checking GET /healthz (ok=true, runner_started=false); delete the tag on
+//     verification failure.
+//  8. Prune old tags beyond --keep-tags, strictly skipping any tag still
+//     referenced by any existing actor in the atespace.
+package tagrefresh
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/jomcgi-org/ate-ci-runner/pkg/ateapi"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/seedbuild"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
+)
+
+const (
+	targetActorHeader = "ate-target-actor"
+	maxTagNameLen     = 63
+)
+
+var (
+	hexSHARe   = regexp.MustCompile(`^[0-9a-fA-F]{12,64}$`)
+	dnsLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+)
+
+// Config configures the incremental snapshot tag reconciler.
+type Config struct {
+	Atespace         string
+	TemplatePrefix   string
+	TagPrefix        string
+	MaintActorPrefix string
+	GitURL           string
+	GitRef           string
+	GitUsername      string
+	GitTokenFile     string
+	GitAppDir        string
+	GitAppAPIURL     string
+	Revision         string // optional explicit revision override (skips git ls-remote)
+	HTTPEgress       []substrate.HTTPEgressRule
+	HTTPSEgress      []substrate.HTTPSEgressRule
+	TLSHosts         []string
+	ExtraEnv         map[string]string
+	RBEEndpoint      string
+	RBEInstance      string
+	KeepTags         int
+	MaxChainDepth    int
+	MaxBaseAge       time.Duration
+	Force            bool
+	ForceRebase      bool
+	SkipVerify       bool
+	WarmTimeout      time.Duration
+	SuspendTimeout   time.Duration
+	TagWait          time.Duration
+	PollInterval     time.Duration
+	StalePendingAge  time.Duration
+	AllowInsecure    bool // only for local httptest unit tests
+}
+
+// DefaultConfig returns sensible defaults for incremental snapshot tag refreshes.
+func DefaultConfig() Config {
+	return Config{
+		Atespace:         "ci-runners",
+		TemplatePrefix:   "ci-runner-gs-",
+		TagPrefix:        "ci-runner-t-",
+		MaintActorPrefix: "tag-refresh-",
+		GitRef:           "main",
+		GitUsername:      "x-access-token",
+		KeepTags:         2,
+		MaxChainDepth:    24,
+		MaxBaseAge:       24 * time.Hour,
+		WarmTimeout:      20 * time.Minute,
+		SuspendTimeout:   10 * time.Minute,
+		TagWait:          5 * time.Minute,
+		PollInterval:     3 * time.Second,
+		StalePendingAge:  30 * time.Minute,
+	}
+}
+
+// Result describes the outcome of a single tag refresh reconciliation.
+type Result struct {
+	Skipped      bool
+	SkipReason   string
+	Rebased      bool
+	TemplateName string
+	TemplateUID  string
+	ParentTag    string
+	TagName      string
+	Generation   int
+	Revision     string
+	WarmDuration time.Duration
+	TotalElapsed time.Duration
+	PrunedTags   []string
+}
+
+// RevisionResolver resolves the target Git revision (injectable for tests).
+type RevisionResolver func(ctx context.Context) (string, error)
+
+// Reconciler drives incremental Substrate Tag snapshots on an immutable ActorTemplate.
+type Reconciler struct {
+	cfg             Config
+	control         ateapi.ControlClient
+	routerBaseURL   string
+	warmHTTPClient  *http.Client
+	checkHTTPClient *http.Client
+	resolveRevision RevisionResolver
+	nowFn           func() time.Time
+	logger          *slog.Logger
+}
+
+// New constructs a Reconciler from a gRPC ControlClient connection and mTLS router config.
+func New(
+	cfg Config,
+	conn grpc.ClientConnInterface,
+	routerURL string,
+	routerTLS *tls.Config,
+	logger *slog.Logger,
+) (*Reconciler, error) {
+	if strings.TrimSpace(cfg.Atespace) == "" {
+		return nil, errors.New("atespace is required")
+	}
+	if strings.TrimSpace(cfg.TemplatePrefix) == "" {
+		return nil, errors.New("template prefix is required")
+	}
+	if strings.TrimSpace(cfg.TagPrefix) == "" {
+		return nil, errors.New("tag prefix is required")
+	}
+	if strings.TrimSpace(cfg.MaintActorPrefix) == "" {
+		cfg.MaintActorPrefix = "tag-refresh-"
+	}
+	if strings.TrimSpace(cfg.Revision) == "" && strings.TrimSpace(cfg.GitURL) == "" {
+		return nil, errors.New("either --git-url or --revision is required")
+	}
+	if strings.TrimSpace(cfg.GitTokenFile) != "" && strings.TrimSpace(cfg.GitAppDir) != "" {
+		return nil, errors.New("set only one of --git-token-file or --git-github-app-dir")
+	}
+	if !cfg.AllowInsecure {
+		serverName := ""
+		if routerTLS != nil {
+			serverName = routerTLS.ServerName
+		}
+		if err := substrate.ValidateRouterEndpoint(routerURL, serverName); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.KeepTags < 1 {
+		cfg.KeepTags = 1
+	}
+	if cfg.MaxChainDepth < 1 {
+		cfg.MaxChainDepth = 24
+	}
+	if cfg.WarmTimeout <= 0 {
+		cfg.WarmTimeout = 20 * time.Minute
+	}
+	if cfg.SuspendTimeout <= 0 {
+		cfg.SuspendTimeout = 10 * time.Minute
+	}
+	if cfg.TagWait <= 0 {
+		cfg.TagWait = 5 * time.Minute
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 3 * time.Second
+	}
+	if cfg.StalePendingAge <= 0 {
+		cfg.StalePendingAge = 30 * time.Minute
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
+	transport := &http.Transport{
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSClientConfig:     routerTLS,
+		TLSHandshakeTimeout: 10 * time.Second,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     30 * time.Second,
+	}
+
+	r := &Reconciler{
+		cfg:           cfg,
+		control:       ateapi.NewControlClient(conn),
+		routerBaseURL: strings.TrimRight(routerURL, "/"),
+		warmHTTPClient: &http.Client{
+			Transport: transport,
+			Timeout:   cfg.WarmTimeout + 30*time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		checkHTTPClient: &http.Client{
+			Transport: transport,
+			Timeout:   30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		nowFn:  time.Now,
+		logger: logger,
+	}
+	r.resolveRevision = r.defaultResolveRevision
+	return r, nil
+}
+
+// FormatTagName formats a DNS-1123 compliant Substrate Tag name encoding the
+// incremental generation, 12-char revision prefix, and Unix timestamp.
+func FormatTagName(prefix string, gen int, rev string, now time.Time) (string, error) {
+	cleanPrefix := strings.ToLower(strings.TrimSpace(prefix))
+	cleanRev := strings.ToLower(strings.TrimSpace(rev))
+	if !hexSHARe.MatchString(cleanRev) {
+		return "", fmt.Errorf("revision %q must be a 12-64 char hex SHA", rev)
+	}
+	if gen < 1 {
+		return "", fmt.Errorf("generation must be >= 1, got %d", gen)
+	}
+	name := fmt.Sprintf("%s%d-%s-%d", cleanPrefix, gen, cleanRev[:12], now.UTC().Unix())
+	if len(name) > maxTagNameLen {
+		return "", fmt.Errorf("tag name %q exceeds %d characters (shorten tag prefix %q)", name, maxTagNameLen, prefix)
+	}
+	if !dnsLabelRe.MatchString(name) {
+		return "", fmt.Errorf("tag name %q is not a valid DNS-1123 label", name)
+	}
+	return name, nil
+}
+
+// ParseTagName parses a tag name produced by FormatTagName.
+func ParseTagName(prefix, name string) (gen int, rev12 string, unixTS int64, ok bool) {
+	cleanPrefix := strings.ToLower(strings.TrimSpace(prefix))
+	if !strings.HasPrefix(name, cleanPrefix) {
+		return 0, "", 0, false
+	}
+	rest := strings.TrimPrefix(name, cleanPrefix)
+	parts := strings.Split(rest, "-")
+	if len(parts) != 3 {
+		return 0, "", 0, false
+	}
+	g, err := strconv.Atoi(parts[0])
+	if err != nil || g < 1 {
+		return 0, "", 0, false
+	}
+	if len(parts[1]) != 12 || !hexSHARe.MatchString(parts[1]) {
+		return 0, "", 0, false
+	}
+	ts, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || ts <= 0 {
+		return 0, "", 0, false
+	}
+	return g, strings.ToLower(parts[1]), ts, true
+}
+
+func (r *Reconciler) defaultResolveRevision(ctx context.Context) (string, error) {
+	if rev := strings.TrimSpace(r.cfg.Revision); rev != "" {
+		rev = strings.ToLower(rev)
+		if !hexSHARe.MatchString(rev) {
+			return "", fmt.Errorf("invalid --revision %q (want 12-64 char hex SHA)", rev)
+		}
+		return rev, nil
+	}
+	token, err := r.readGitToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	return resolveRemoteGitHead(ctx, r.cfg.GitURL, r.cfg.GitRef, r.cfg.GitUsername, token)
+}
+
+func (r *Reconciler) readGitToken(ctx context.Context) (string, error) {
+	if strings.TrimSpace(r.cfg.GitAppDir) != "" {
+		return seedbuild.MintGitHubAppToken(ctx, r.cfg.GitAppDir, r.cfg.GitAppAPIURL, r.cfg.GitURL, nil)
+	}
+	if strings.TrimSpace(r.cfg.GitTokenFile) == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(r.cfg.GitTokenFile)
+	if err != nil {
+		return "", fmt.Errorf("read git token %s: %w", r.cfg.GitTokenFile, err)
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// resolveRemoteGitHead resolves a Git branch or ref to its commit SHA using the
+// standard Git Smart HTTP protocol (GET <url>/info/refs?service=git-upload-pack)
+// with pure Go stdlib net/http so it runs inside minimal distroless containers
+// without requiring a git binary.
+func resolveRemoteGitHead(ctx context.Context, gitURL, gitRef, username, token string) (string, error) {
+	ref := strings.TrimSpace(gitRef)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	base := strings.TrimRight(strings.TrimSpace(gitURL), "/")
+	endpoint := base + "/info/refs?service=git-upload-pack"
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("build git info/refs request: %w", err)
+	}
+	req.Header.Set("User-Agent", "git/2.45.0 ate-ci-runner")
+	req.Header.Set("Accept", "application/x-git-upload-pack-advertisement")
+	if token != "" {
+		user := strings.TrimSpace(username)
+		if user == "" {
+			user = "x-access-token"
+		}
+		req.SetBasicAuth(user, token)
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("git smart-http %s: %w", sanitizeURL(gitURL), err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return "", fmt.Errorf("read git info/refs response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("git smart-http %s returned HTTP %d: %s", sanitizeURL(gitURL), resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	targetRef := ref
+	if !strings.HasPrefix(ref, "refs/") && ref != "HEAD" {
+		targetRef = "refs/heads/" + ref
+	}
+	sha, err := parseGitUploadPackRefs(body, targetRef)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s from %s: %w", targetRef, sanitizeURL(gitURL), err)
+	}
+	return sha, nil
+}
+
+// parseGitUploadPackRefs parses a Git Smart HTTP pkt-line ref advertisement
+// (as well as plain dumb-HTTP lines) and returns the lowercase hex SHA for targetRef.
+func parseGitUploadPackRefs(body []byte, targetRef string) (string, error) {
+	refs := make(map[string]string)
+
+	// Try pkt-line framing first (4-hex-digit big-endian length prefix).
+	data := body
+	parsedPkt := false
+	for len(data) >= 4 {
+		lenHex := string(data[:4])
+		n, err := strconv.ParseInt(lenHex, 16, 32)
+		if err != nil {
+			break
+		}
+		parsedPkt = true
+		if n == 0 {
+			// Flush packet "0000"
+			data = data[4:]
+			continue
+		}
+		if n < 4 || int(n) > len(data) {
+			break
+		}
+		line := string(data[4:n])
+		data = data[n:]
+		line = strings.TrimRight(line, "\r\n")
+		if strings.HasPrefix(line, "#") || line == "" {
+			continue
+		}
+		// Strip NUL-delimited server capabilities on the first ref line.
+		if nul := strings.IndexByte(line, 0); nul >= 0 {
+			line = line[:nul]
+		}
+		if sha, name, ok := strings.Cut(line, " "); ok && hexSHARe.MatchString(sha) {
+			refs[strings.TrimSpace(name)] = strings.ToLower(sha)
+		}
+	}
+
+	if !parsedPkt {
+		// Fallback for plain tab/space-separated dumb HTTP info/refs.
+		for _, line := range strings.Split(string(body), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && hexSHARe.MatchString(fields[0]) {
+				refs[fields[1]] = strings.ToLower(fields[0])
+			}
+		}
+	}
+
+	if sha, ok := refs[targetRef]; ok {
+		return sha, nil
+	}
+	return "", fmt.Errorf("ref %q not advertised", targetRef)
+}
+
+func sanitizeURL(raw string) string {
+	if idx := strings.Index(raw, "@"); idx >= 0 {
+		if scheme := strings.Index(raw, "://"); scheme >= 0 && scheme < idx {
+			return raw[:scheme+3] + "***@" + raw[idx+1:]
+		}
+	}
+	return raw
+}
+
+// Run executes one incremental tag refresh reconciliation cycle.
+func (r *Reconciler) Run(ctx context.Context) (Result, error) {
+	totalStart := time.Now()
+
+	rev, err := r.resolveRevision(ctx)
+	if err != nil {
+		return Result{}, fmt.Errorf("resolve target revision: %w", err)
+	}
+	rev12 := strings.ToLower(rev)[:12]
+
+	tpl, err := r.activeTemplate(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	tplName := tpl.GetMetadata().GetName()
+	tplUID := tpl.GetMetadata().GetUid()
+	if tplUID == "" {
+		return Result{}, fmt.Errorf("active template %q has empty UID", tplName)
+	}
+
+	readyTags, stalePending, err := r.listTemplateTags(ctx, tplUID)
+	if err != nil {
+		return Result{}, err
+	}
+
+	now := r.nowFn()
+	var (
+		parentTag    string
+		nextGen      = 1
+		rebased      = true
+		needsRebase  = r.cfg.ForceRebase
+		newestTag    *ateapi.Tag
+		newestGen    int
+		newestRev12  string
+		newestParsed bool
+	)
+	if len(readyTags) > 0 {
+		newestTag = readyTags[0]
+		newestGen, newestRev12, _, newestParsed = ParseTagName(r.cfg.TagPrefix, newestTag.GetMetadata().GetName())
+		if !newestParsed {
+			newestGen = 1
+		}
+		if newestGen >= r.cfg.MaxChainDepth {
+			needsRebase = true
+		}
+		if r.cfg.MaxBaseAge > 0 {
+			chainBaseTime := chainOriginTime(readyTags, r.cfg.TagPrefix)
+			if !chainBaseTime.IsZero() && now.Sub(chainBaseTime) >= r.cfg.MaxBaseAge {
+				needsRebase = true
+			}
+		}
+	}
+
+	if !r.cfg.Force && !needsRebase && newestTag != nil && newestParsed && newestRev12 == rev12 {
+		pruned, pruneErr := r.pruneTags(ctx, readyTags, stalePending, "")
+		if pruneErr != nil {
+			r.logger.Warn("tag prune failed on no-op", slog.String("error", pruneErr.Error()))
+		}
+		return Result{
+			Skipped:      true,
+			SkipReason:   "revision unchanged",
+			TemplateName: tplName,
+			TemplateUID:  tplUID,
+			TagName:      newestTag.GetMetadata().GetName(),
+			Generation:   newestGen,
+			Revision:     rev,
+			TotalElapsed: time.Since(totalStart),
+			PrunedTags:   pruned,
+		}, nil
+	}
+
+	if newestTag != nil && !needsRebase {
+		parentTag = newestTag.GetMetadata().GetName()
+		nextGen = newestGen + 1
+		rebased = false
+	}
+
+	newTagName, err := FormatTagName(r.cfg.TagPrefix, nextGen, rev, now)
+	if err != nil {
+		return Result{}, err
+	}
+
+	maintActor := r.cfg.MaintActorPrefix + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+	maintRef := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: maintActor}
+
+	r.logger.Info("starting incremental snapshot tag refresh",
+		slog.String("template", tplName),
+		slog.String("template_uid", tplUID),
+		slog.String("parent_tag", parentTag),
+		slog.String("target_tag", newTagName),
+		slog.Int("generation", nextGen),
+		slog.Bool("rebased", rebased),
+		slog.String("revision", rev12),
+		slog.String("maintenance_actor", maintActor),
+	)
+
+	actorSpec := &ateapi.Actor{
+		Metadata:      &ateapi.ResourceMetadata{Atespace: r.cfg.Atespace, Name: maintActor},
+		ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: tplName},
+	}
+	if parentTag != "" {
+		actorSpec.SourceTag = &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: parentTag}
+	}
+
+	created, err := r.control.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: actorSpec})
+	if err != nil {
+		return Result{}, fmt.Errorf("create maintenance actor %s: %w", maintActor, err)
+	}
+	maintUID := created.GetMetadata().GetUid()
+	defer func() {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := r.deleteActor(delCtx, maintActor, maintUID); err != nil {
+			r.logger.Warn("delete maintenance actor failed", slog.String("actor", maintActor), slog.String("error", err.Error()))
+		}
+	}()
+
+	egressPol := substrate.BuildEgressPolicy(r.cfg.Atespace, r.cfg.HTTPEgress, r.cfg.HTTPSEgress, r.cfg.TLSHosts)
+	if _, err := r.control.CreateActorEgressPolicy(ctx, &ateapi.CreateActorEgressPolicyRequest{
+		Actor:        maintRef,
+		EgressPolicy: egressPol,
+	}); err != nil {
+		return Result{}, fmt.Errorf("create maintenance egress policy for %s: %w", maintActor, err)
+	}
+
+	if _, err := r.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: maintRef}); err != nil {
+		return Result{}, fmt.Errorf("resume maintenance actor %s: %w", maintActor, err)
+	}
+
+	warmStart := time.Now()
+	warmCtx, warmCancel := context.WithTimeout(ctx, r.cfg.WarmTimeout)
+	err = r.invokeWarm(warmCtx, maintActor, rev)
+	warmCancel()
+	if err != nil {
+		// Never suspend or tag a failed warm; defer deletes maintActor.
+		return Result{}, fmt.Errorf("warm maintenance actor %s at %s: %w", maintActor, rev12, err)
+	}
+	warmDur := time.Since(warmStart)
+	r.logger.Info("maintenance actor warm succeeded; suspending synchronously",
+		slog.String("actor", maintActor),
+		slog.Duration("warm_duration", warmDur),
+	)
+
+	suspCtx, suspCancel := context.WithTimeout(ctx, r.cfg.SuspendTimeout)
+	_, err = r.control.SuspendActor(suspCtx, &ateapi.SuspendActorRequest{
+		Actor: maintRef,
+		Options: &ateapi.SuspendOptions{
+			Mode: ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS,
+		},
+	})
+	suspCancel()
+	if err != nil {
+		return Result{}, fmt.Errorf("suspend maintenance actor %s: %w", maintActor, err)
+	}
+
+	tagObj, err := r.control.CreateTag(ctx, &ateapi.CreateTagRequest{
+		Tag: &ateapi.Tag{
+			Metadata: &ateapi.ResourceMetadata{
+				Atespace: r.cfg.Atespace,
+				Name:     newTagName,
+			},
+			Scope:       ateapi.TagScope_TAG_SCOPE_ATESPACE,
+			SourceActor: maintRef,
+		},
+	})
+	if err != nil {
+		return Result{}, fmt.Errorf("create tag %s: %w", newTagName, err)
+	}
+	newTagUID := tagObj.GetMetadata().GetUid()
+
+	if err := r.waitForTagReady(ctx, newTagName); err != nil {
+		r.cleanupBrokenTag(ctx, newTagName, newTagUID)
+		return Result{}, err
+	}
+
+	if !r.cfg.SkipVerify {
+		if err := r.verifyTagRestore(ctx, tplName, newTagName); err != nil {
+			r.cleanupBrokenTag(ctx, newTagName, newTagUID)
+			return Result{}, fmt.Errorf("verify restored tag %s: %w", newTagName, err)
+		}
+	}
+
+	// Re-list ready tags so pruning includes the newly verified tag at position 0.
+	updatedReady, updatedPending, err := r.listTemplateTags(ctx, tplUID)
+	if err != nil {
+		r.logger.Warn("list tags for pruning failed", slog.String("error", err.Error()))
+	}
+	var pruned []string
+	if err == nil {
+		pruned, err = r.pruneTags(ctx, updatedReady, updatedPending, newTagName)
+		if err != nil {
+			r.logger.Warn("prune old tags failed", slog.String("error", err.Error()))
+		}
+	}
+
+	res := Result{
+		Rebased:      rebased,
+		TemplateName: tplName,
+		TemplateUID:  tplUID,
+		ParentTag:    parentTag,
+		TagName:      newTagName,
+		Generation:   nextGen,
+		Revision:     rev,
+		WarmDuration: warmDur,
+		TotalElapsed: time.Since(totalStart),
+		PrunedTags:   pruned,
+	}
+	r.logger.Info("incremental snapshot tag promoted",
+		slog.String("tag", newTagName),
+		slog.String("template", tplName),
+		slog.Int("generation", nextGen),
+		slog.Bool("rebased", rebased),
+		slog.Duration("warm_duration", warmDur),
+		slog.Duration("total_elapsed", res.TotalElapsed),
+		slog.Int("pruned_tags", len(pruned)),
+	)
+	return res, nil
+}
+
+func (r *Reconciler) activeTemplate(ctx context.Context) (*ateapi.ActorTemplate, error) {
+	var all []*ateapi.ActorTemplate
+	var pageToken string
+	for {
+		resp, err := r.control.ListActorTemplates(ctx, &ateapi.ListActorTemplatesRequest{
+			Atespace: r.cfg.Atespace,
+			Options:  &ateapi.ListOptions{PageSize: 200, PageToken: pageToken},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list actor templates in %s: %w", r.cfg.Atespace, err)
+		}
+		all = append(all, resp.GetActorTemplates()...)
+		pageToken = resp.GetNextPageToken()
+		if pageToken == "" {
+			break
+		}
+	}
+	var best *ateapi.ActorTemplate
+	var bestTime time.Time
+	for _, tpl := range all {
+		meta := tpl.GetMetadata()
+		if !strings.HasPrefix(meta.GetName(), r.cfg.TemplatePrefix) {
+			continue
+		}
+		if meta.GetDeleteTime() != nil {
+			continue
+		}
+		gs := tpl.GetStatus().GetGoldenSnapshotStatus()
+		if gs.GetErrorMessage() != "" || gs.GetGoldenTag().GetName() == "" {
+			continue
+		}
+		created := meta.GetCreateTime().AsTime()
+		if best == nil || created.After(bestTime) {
+			best = tpl
+			bestTime = created
+		}
+	}
+	if best == nil {
+		return nil, fmt.Errorf("no ready golden-snapshot ActorTemplate matching prefix %q in atespace %q", r.cfg.TemplatePrefix, r.cfg.Atespace)
+	}
+	return best, nil
+}
+
+func (r *Reconciler) listTemplateTags(ctx context.Context, tplUID string) (ready []*ateapi.Tag, stalePending []*ateapi.Tag, err error) {
+	var all []*ateapi.Tag
+	var pageToken string
+	for {
+		resp, err := r.control.ListTags(ctx, &ateapi.ListTagsRequest{
+			Atespace: r.cfg.Atespace,
+			Options:  &ateapi.ListOptions{PageSize: 200, PageToken: pageToken},
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("list tags in %s: %w", r.cfg.Atespace, err)
+		}
+		all = append(all, resp.GetTags()...)
+		pageToken = resp.GetNextPageToken()
+		if pageToken == "" {
+			break
+		}
+	}
+	now := r.nowFn()
+	for _, tag := range all {
+		meta := tag.GetMetadata()
+		if !strings.HasPrefix(meta.GetName(), r.cfg.TagPrefix) {
+			continue
+		}
+		if meta.GetDeleteTime() != nil {
+			continue
+		}
+		st := tag.GetStatus()
+		if st.GetActorTemplateUid() != tplUID {
+			continue
+		}
+		state := st.GetSnapshot().GetDurableSnapshot().GetState()
+		switch state {
+		case ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED:
+			ready = append(ready, tag)
+		case ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING, ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_UNSPECIFIED:
+			created := meta.GetCreateTime().AsTime()
+			if !created.IsZero() && now.Sub(created) >= r.cfg.StalePendingAge {
+				stalePending = append(stalePending, tag)
+			}
+		}
+	}
+	sort.Slice(ready, func(i, j int) bool {
+		ti := ready[i].GetMetadata().GetCreateTime().AsTime()
+		tj := ready[j].GetMetadata().GetCreateTime().AsTime()
+		if ti.Equal(tj) {
+			return ready[i].GetMetadata().GetName() > ready[j].GetMetadata().GetName()
+		}
+		return ti.After(tj)
+	})
+	return ready, stalePending, nil
+}
+
+// chainOriginTime estimates when the current incremental lineage started by looking
+// at the oldest surviving tag whose generation is <= newest generation (or the
+// newest tag's creation time if it is gen 1).
+func chainOriginTime(readyDesc []*ateapi.Tag, prefix string) time.Time {
+	if len(readyDesc) == 0 {
+		return time.Time{}
+	}
+	newestGen, _, _, ok := ParseTagName(prefix, readyDesc[0].GetMetadata().GetName())
+	if !ok || newestGen <= 1 {
+		return readyDesc[0].GetMetadata().GetCreateTime().AsTime()
+	}
+	origin := readyDesc[0].GetMetadata().GetCreateTime().AsTime()
+	prevGen := newestGen
+	for _, tag := range readyDesc[1:] {
+		g, _, _, parsed := ParseTagName(prefix, tag.GetMetadata().GetName())
+		if !parsed || g >= prevGen {
+			break
+		}
+		origin = tag.GetMetadata().GetCreateTime().AsTime()
+		prevGen = g
+		if g == 1 {
+			break
+		}
+	}
+	return origin
+}
+
+func (r *Reconciler) invokeWarm(ctx context.Context, actorName, rev string) error {
+	env := make(map[string]string, len(r.cfg.ExtraEnv)+4)
+	for k, v := range r.cfg.ExtraEnv {
+		env[k] = v
+	}
+	if r.cfg.RBEEndpoint != "" {
+		env["RBE_ENDPOINT"] = r.cfg.RBEEndpoint
+		env["NATIVELINK_ENDPOINT"] = r.cfg.RBEEndpoint
+	}
+	if r.cfg.RBEInstance != "" {
+		env["RBE_INSTANCE"] = r.cfg.RBEInstance
+		env["NATIVELINK_INSTANCE"] = r.cfg.RBEInstance
+	}
+
+	payload, err := json.Marshal(struct {
+		Revision string            `json:"revision"`
+		Env      map[string]string `json:"env,omitempty"`
+	}{
+		Revision: rev,
+		Env:      env,
+	})
+	if err != nil {
+		return err
+	}
+
+	target := r.cfg.Atespace + "/" + actorName
+	endpoint := r.routerBaseURL + "/warm"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set(targetActorHeader, target)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "ate-ci-runner")
+
+	resp, err := r.warmHTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("POST /warm: %w", err)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("POST /warm returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func (r *Reconciler) waitForTagReady(ctx context.Context, tagName string) error {
+	deadline := time.Now().Add(r.cfg.TagWait)
+	ref := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: tagName}
+	for {
+		tag, err := r.control.GetTag(ctx, &ateapi.GetTagRequest{Tag: ref})
+		if err != nil {
+			return fmt.Errorf("get tag %s: %w", tagName, err)
+		}
+		if tag.GetStatus().GetSnapshot().GetDurableSnapshot().GetState() == ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %s waiting for tag %s to reach COMPLETED", r.cfg.TagWait, tagName)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(r.cfg.PollInterval):
+		}
+	}
+}
+
+func (r *Reconciler) verifyTagRestore(ctx context.Context, tplName, tagName string) error {
+	verifyActor := r.cfg.MaintActorPrefix + "v-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+	verifyRef := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: verifyActor}
+
+	created, err := r.control.CreateActor(ctx, &ateapi.CreateActorRequest{
+		Actor: &ateapi.Actor{
+			Metadata:      &ateapi.ResourceMetadata{Atespace: r.cfg.Atespace, Name: verifyActor},
+			ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: tplName},
+			SourceTag:     &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: tagName},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("create verify actor %s: %w", verifyActor, err)
+	}
+	verifyUID := created.GetMetadata().GetUid()
+	defer func() {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_ = r.deleteActor(delCtx, verifyActor, verifyUID)
+	}()
+
+	if _, err := r.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: verifyRef}); err != nil {
+		return fmt.Errorf("resume verify actor %s: %w", verifyActor, err)
+	}
+
+	target := r.cfg.Atespace + "/" + verifyActor
+	endpoint := r.routerBaseURL + "/healthz"
+	var lastErr error
+	for attempt := range 5 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set(targetActorHeader, target)
+		req.Header.Set("User-Agent", "ate-ci-runner")
+
+		resp, err := r.checkHTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("GET /healthz HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			continue
+		}
+		var parsed struct {
+			OK            bool `json:"ok"`
+			RunnerStarted bool `json:"runner_started"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return fmt.Errorf("parse verify /healthz JSON: %w", err)
+		}
+		if !parsed.OK {
+			return fmt.Errorf("verify /healthz returned ok=false: %s", strings.TrimSpace(string(body)))
+		}
+		if parsed.RunnerStarted {
+			return errors.New("verify /healthz reported runner_started=true (tainted snapshot)")
+		}
+		return nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("verify /healthz failed")
+	}
+	return lastErr
+}
+
+func (r *Reconciler) pruneTags(ctx context.Context, readyDesc []*ateapi.Tag, stalePending []*ateapi.Tag, protectTag string) ([]string, error) {
+	inUse, err := r.referencedTagNames(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list actors before tag pruning: %w", err)
+	}
+	var candidates []*ateapi.Tag
+	if len(readyDesc) > r.cfg.KeepTags {
+		candidates = append(candidates, readyDesc[r.cfg.KeepTags:]...)
+	}
+	candidates = append(candidates, stalePending...)
+
+	var pruned []string
+	for _, tag := range candidates {
+		name := tag.GetMetadata().GetName()
+		if name == "" || name == protectTag {
+			continue
+		}
+		if inUse[name] {
+			r.logger.Info("skipping prune for tag still referenced by an actor", slog.String("tag", name))
+			continue
+		}
+		req := &ateapi.DeleteTagRequest{
+			Tag: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: name},
+		}
+		if uid := tag.GetMetadata().GetUid(); uid != "" {
+			req.Options = &ateapi.DeleteOptions{Uid: uid}
+		}
+		if _, err := r.control.DeleteTag(ctx, req); err != nil && status.Code(err) != codes.NotFound {
+			r.logger.Warn("delete old tag failed", slog.String("tag", name), slog.String("error", err.Error()))
+			continue
+		}
+		pruned = append(pruned, name)
+	}
+	return pruned, nil
+}
+
+func (r *Reconciler) referencedTagNames(ctx context.Context) (map[string]bool, error) {
+	refs := make(map[string]bool)
+	var pageToken string
+	for {
+		resp, err := r.control.ListActors(ctx, &ateapi.ListActorsRequest{
+			Atespace: r.cfg.Atespace,
+			Options:  &ateapi.ListOptions{PageSize: 200, PageToken: pageToken},
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, actor := range resp.GetActors() {
+			if actor.GetMetadata().GetDeleteTime() != nil {
+				continue
+			}
+			if tagName := actor.GetSourceTag().GetName(); tagName != "" {
+				refs[tagName] = true
+			}
+		}
+		pageToken = resp.GetNextPageToken()
+		if pageToken == "" {
+			return refs, nil
+		}
+	}
+}
+
+func (r *Reconciler) cleanupBrokenTag(ctx context.Context, name, uid string) {
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	req := &ateapi.DeleteTagRequest{
+		Tag: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: name},
+	}
+	if uid != "" {
+		req.Options = &ateapi.DeleteOptions{Uid: uid}
+	}
+	if _, err := r.control.DeleteTag(delCtx, req); err != nil && status.Code(err) != codes.NotFound {
+		r.logger.Warn("cleanup broken tag failed", slog.String("tag", name), slog.String("error", err.Error()))
+	}
+}
+
+func (r *Reconciler) deleteActor(ctx context.Context, name, uid string) error {
+	req := &ateapi.DeleteActorRequest{
+		Actor: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: name},
+	}
+	if uid != "" {
+		req.Options = &ateapi.DeleteOptions{Uid: uid}
+	}
+	_, err := r.control.DeleteActor(ctx, req)
+	if err != nil && status.Code(err) != codes.NotFound {
+		return err
+	}
+	return nil
+}

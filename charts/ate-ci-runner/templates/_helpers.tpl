@@ -94,6 +94,26 @@ app.kubernetes.io/component: controller
 {{- end -}}
 {{- end -}}
 
+{{- define "ate-ci-runner.tagPrefix" -}}
+{{- if .Values.tagRefresh.tagPrefix -}}
+{{- .Values.tagRefresh.tagPrefix -}}
+{{- else if .Values.substrate.tagPrefix -}}
+{{- .Values.substrate.tagPrefix -}}
+{{- else if .Values.tagRefresh.enabled -}}
+{{- printf "%s-t-" (include "ate-ci-runner.fullname" .) -}}
+{{- else -}}
+{{- "" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "ate-ci-runner.tagRefreshServiceAccountName" -}}
+{{- if .Values.tagRefresh.serviceAccountName -}}
+{{- .Values.tagRefresh.serviceAccountName -}}
+{{- else -}}
+{{- printf "%s-tag-refresh" (include "ate-ci-runner.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "ate-ci-runner.image" -}}
 {{- if .Values.image.digest -}}
 {{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}

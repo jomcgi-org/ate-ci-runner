@@ -132,6 +132,12 @@ func extractRepoName(gitURL string) string {
 	return strings.TrimSuffix(parts[len(parts)-1], ".git")
 }
 
+// MintGitHubAppToken exchanges a mounted GitHub App secret for a short-lived
+// contents:read installation access token scoped to the target repository.
+func MintGitHubAppToken(ctx context.Context, secretDir, apiBaseURL, gitURL string, httpClient *http.Client) (string, error) {
+	return mintGitHubAppToken(ctx, secretDir, apiBaseURL, gitURL, httpClient)
+}
+
 // mintGitHubAppToken exchanges a mounted GitHub App secret for a short-lived
 // contents:read installation access token scoped to the target repository.
 func mintGitHubAppToken(ctx context.Context, secretDir, apiBaseURL, gitURL string, httpClient *http.Client) (string, error) {

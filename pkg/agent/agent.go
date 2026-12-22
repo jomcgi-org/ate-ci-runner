@@ -2,16 +2,20 @@
 // CI runner actors.
 //
 // Lifecycle:
-//  1. Optional warmup phase before golden snapshot capture (e.g. warming a Bazel Skyframe JVM
+//  1. Optional warmup phase before golden snapshot capture (e.g. warming a build tool JVM
 //     or language toolchain cache offline).
 //  2. HTTP server on :80 (or --listen) serving:
 //     - GET  /healthz   200 JSON (Substrate wakeupProbe)
+//     - POST /warm      Runs the operator-configured warm hook in a trusted maintenance actor
+//     and returns 200 JSON without exiting (for SuspendActor + CreateTag incremental snapshots).
+//     Permanently returns 409 Conflict once /dispatch or /run-jit has started.
 //     - POST /dispatch  Starts one provider-agnostic ephemeral runner command, returns 202 Accepted,
 //     and exits the actor when the runner process finishes.
 //     - POST /run-jit   Backwards-compatible GitHub Actions JIT runner endpoint.
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -19,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -34,11 +39,13 @@ import (
 const (
 	maxBodyBytes      = 128 * 1024
 	maxJITConfigBytes = 65536
+	maxWarmErrBytes   = 4096
 )
 
 var (
 	safeRunnerNameRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`)
 	safeEndpointRe   = regexp.MustCompile(`^grpcs?://[0-9A-Za-z._:-]{1,253}$`)
+	safeRevisionRe   = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._/-]{0,127}$`)
 	validEnvKeyRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
@@ -59,6 +66,7 @@ type Config struct {
 	ListenAddr       string
 	WorkspaceDir     string
 	WarmupCmd        string
+	WarmCmd          string
 	RunnerBinary     string
 	RunnerDir        string
 	SystemCABundle   string
@@ -83,15 +91,16 @@ func DefaultConfig() Config {
 	}
 }
 
-// Server serves /healthz, /dispatch, and /run-jit inside a single-use sandbox actor.
+// Server serves /healthz, /warm, /dispatch, and /run-jit inside a sandbox actor.
 type Server struct {
-	cfg      Config
-	warmupMS float64
-	meta     map[string]any
-	logger   *slog.Logger
-	exitFn   func(int)
+	cfg    Config
+	logger *slog.Logger
+	exitFn func(int)
 
 	mu            sync.Mutex
+	warmupMS      float64
+	meta          map[string]any
+	warming       bool
 	runnerStarted bool
 	runnerPID     int
 	runnerName    string
@@ -140,8 +149,11 @@ func (s *Server) RunWarmup(ctx context.Context) error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("warmup command failed: %w", err)
 	}
-	s.warmupMS = float64(time.Since(start).Milliseconds())
-	s.logger.Info("seed warmup complete", slog.Float64("warmup_ms", s.warmupMS))
+	ms := float64(time.Since(start).Milliseconds())
+	s.mu.Lock()
+	s.warmupMS = ms
+	s.mu.Unlock()
+	s.logger.Info("seed warmup complete", slog.Float64("warmup_ms", ms))
 	return nil
 }
 
@@ -149,6 +161,7 @@ func (s *Server) RunWarmup(ctx context.Context) error {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("POST /warm", s.handleWarm)
 	mux.HandleFunc("POST /dispatch", s.handleDispatch)
 	mux.HandleFunc("POST /run-jit", s.handleRunJIT)
 	return mux
@@ -164,15 +177,182 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	s.mu.Lock()
 	started := s.runnerStarted
+	warming := s.warming
 	pid := s.runnerPID
+	warmupMS := s.warmupMS
+	metaCopy := make(map[string]any, len(s.meta))
+	maps.Copy(metaCopy, s.meta)
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
-		"warmup_ms":      s.warmupMS,
+		"warmup_ms":      warmupMS,
+		"warming":        warming,
 		"runner_started": started,
 		"runner_pid":     pid,
-		"meta":           s.meta,
+		"meta":           metaCopy,
+	})
+}
+
+type warmRequest struct {
+	Revision string            `json:"revision,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
+}
+
+// tailBuffer retains at most maxBytes of the most recent bytes written to it.
+type tailBuffer struct {
+	max int
+	buf bytes.Buffer
+}
+
+func (tb *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if len(p) >= tb.max {
+		tb.buf.Reset()
+		tb.buf.Write(p[len(p)-tb.max:])
+		return n, nil
+	}
+	if tb.buf.Len()+len(p) > tb.max {
+		drop := tb.buf.Len() + len(p) - tb.max
+		tb.buf.Next(drop)
+	}
+	tb.buf.Write(p)
+	return n, nil
+}
+
+func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
+	warmCmd := strings.TrimSpace(s.cfg.WarmCmd)
+	if warmCmd == "" {
+		warmCmd = strings.TrimSpace(s.cfg.WarmupCmd)
+	}
+	if warmCmd == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": "no --warm-cmd or --warmup-cmd configured on agent",
+		})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "request body too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	var req warmRequest
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
+			return
+		}
+	}
+	rev := strings.TrimSpace(req.Revision)
+	if rev != "" && (!safeRevisionRe.MatchString(rev) || strings.Contains(rev, "..")) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid revision"})
+		return
+	}
+
+	extra := make(map[string]string, len(req.Env)+2)
+	for k, v := range req.Env {
+		extra[k] = v
+	}
+	if rev != "" {
+		extra["TARGET_REVISION"] = rev
+		extra["ATE_TARGET_REVISION"] = rev
+	}
+	workDir, err := validateAndCreateWorkDir("", s.cfg.DefaultWorkDir)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	env, err := s.buildEnv(extra, workDir)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	s.mu.Lock()
+	if s.runnerStarted {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":    false,
+			"error": "runner already started in this actor; refusing to warm",
+		})
+		return
+	}
+	if s.warming {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":    false,
+			"error": "warm already in progress",
+		})
+		return
+	}
+	s.warming = true
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.warming = false
+		s.mu.Unlock()
+	}()
+
+	start := time.Now()
+	cmd := exec.CommandContext(r.Context(), "/bin/sh", "-eu", "-c", warmCmd)
+	if s.cfg.WorkspaceDir != "" {
+		if _, statErr := os.Stat(s.cfg.WorkspaceDir); statErr == nil {
+			cmd.Dir = s.cfg.WorkspaceDir
+		}
+	}
+	cmd.Env = env
+	errTail := &tailBuffer{max: maxWarmErrBytes}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = io.MultiWriter(os.Stderr, errTail)
+
+	if err := cmd.Run(); err != nil {
+		dur := time.Since(start)
+		s.logger.Error("incremental warm failed",
+			slog.String("revision", rev),
+			slog.Duration("duration", dur),
+			slog.String("error", err.Error()),
+		)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":          false,
+			"error":       err.Error(),
+			"stderr_tail": strings.TrimSpace(errTail.buf.String()),
+			"duration_ms": float64(dur.Milliseconds()),
+		})
+		return
+	}
+
+	dur := time.Since(start)
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	s.mu.Lock()
+	s.warmupMS = float64(dur.Milliseconds())
+	if s.meta == nil {
+		s.meta = map[string]any{}
+	}
+	if rev != "" {
+		s.meta["revision"] = rev
+	}
+	s.meta["warmed_at"] = nowStr
+	s.mu.Unlock()
+
+	s.logger.Info("incremental warm complete",
+		slog.String("revision", rev),
+		slog.Duration("duration", dur),
+	)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"revision":    rev,
+		"warmed_at":   nowStr,
+		"duration_ms": float64(dur.Milliseconds()),
 	})
 }
 
@@ -340,6 +520,14 @@ func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []s
 	}
 
 	s.mu.Lock()
+	if s.warming {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":    false,
+			"error": "warm in progress in this actor",
+		})
+		return
+	}
 	if s.runnerStarted {
 		pid := s.runnerPID
 		s.mu.Unlock()

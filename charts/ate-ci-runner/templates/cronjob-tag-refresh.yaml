@@ -1,0 +1,206 @@
+{{- if .Values.tagRefresh.enabled }}
+{{- if and .Values.tagRefresh.git.tokenSecret .Values.tagRefresh.git.appSecret }}
+{{- fail "set only one of tagRefresh.git.tokenSecret or tagRefresh.git.appSecret" }}
+{{- end }}
+{{- if .Values.tagRefresh.createServiceAccount }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "ate-ci-runner.tagRefreshServiceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tag-refresh
+  {{- with .Values.tagRefresh.serviceAccountAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: {{ .Values.tagRefresh.automountServiceAccountToken | default false }}
+---
+{{- end }}
+# Incremental Substrate Tag refresher: maintains warm same-template snapshot tags
+# via an isolated maintenance actor (POST /warm -> SuspendActor(SYNC) -> CreateTag -> verify).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "tag-refresh") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tag-refresh
+spec:
+  schedule: {{ .Values.tagRefresh.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ int .Values.tagRefresh.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: tag-refresh
+            {{- with .Values.tagRefresh.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.tagRefresh.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        spec:
+          serviceAccountName: {{ include "ate-ci-runner.tagRefreshServiceAccountName" . }}
+          restartPolicy: Never
+          terminationGracePeriodSeconds: 30
+          automountServiceAccountToken: {{ .Values.tagRefresh.automountServiceAccountToken | default false }}
+          enableServiceLinks: false
+          {{- with .Values.tagRefresh.priorityClassName }}
+          priorityClassName: {{ . | quote }}
+          {{- end }}
+          {{- with .Values.tagRefresh.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tagRefresh.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: tag-refresh
+              image: {{ include "ate-ci-runner.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args:
+                - refresh-tag
+                - {{ printf "--ate-api-endpoint=%s" .Values.substrate.ateApiEndpoint | quote }}
+                - {{ printf "--ate-api-server-name=%s" .Values.substrate.ateApiServerName | quote }}
+                - --ate-api-token-file=/var/run/ate/token
+                - {{ printf "--router-url=%s" .Values.substrate.routerUrl | quote }}
+                - {{ printf "--router-server-name=%s" .Values.substrate.routerServerName | quote }}
+                - --ca-file=/var/run/router-ca/trust-bundle.pem
+                - --router-cert-file=/var/run/router/credential-bundle.pem
+                - {{ printf "--atespace=%s" (include "ate-ci-runner.atespace" .) | quote }}
+                - {{ printf "--template-prefix=%s" (include "ate-ci-runner.templatePrefix" .) | quote }}
+                - {{ printf "--tag-prefix=%s" (include "ate-ci-runner.tagPrefix" .) | quote }}
+                - {{ printf "--maint-actor-prefix=%s" .Values.tagRefresh.maintActorPrefix | quote }}
+                - {{ printf "--git-url=%s" (required "tagRefresh.git.url is required when tagRefresh.enabled=true" .Values.tagRefresh.git.url) | quote }}
+                - {{ printf "--git-ref=%s" .Values.tagRefresh.git.ref | quote }}
+                {{- if .Values.tagRefresh.git.tokenSecret }}
+                - {{ printf "--git-username=%s" .Values.tagRefresh.git.username | quote }}
+                - {{ printf "--git-token-file=/var/run/git-token/%s" .Values.tagRefresh.git.tokenKey | quote }}
+                {{- end }}
+                {{- if .Values.tagRefresh.git.appSecret }}
+                - --git-github-app-dir=/var/run/git-app
+                {{- if .Values.tagRefresh.git.appApiUrl }}
+                - {{ printf "--git-github-api-url=%s" .Values.tagRefresh.git.appApiUrl | quote }}
+                {{- end }}
+                {{- end }}
+                {{- if .Values.substrate.clusterDomain }}
+                - {{ printf "--cluster-domain=%s" .Values.substrate.clusterDomain | quote }}
+                {{- end }}
+                - --egress-config=/etc/ate-ci-runner/egress.yaml
+                {{- if .Values.tagRefresh.rbe.endpoint }}
+                - {{ printf "--rbe-endpoint=%s" .Values.tagRefresh.rbe.endpoint | quote }}
+                {{- end }}
+                {{- if .Values.tagRefresh.rbe.instance }}
+                - {{ printf "--rbe-instance=%s" .Values.tagRefresh.rbe.instance | quote }}
+                {{- end }}
+                {{- range $k := keys .Values.tagRefresh.extraEnv | sortAlpha }}
+                - {{ printf "--extra-env=%s=%s" $k (index $.Values.tagRefresh.extraEnv $k) | quote }}
+                {{- end }}
+                - {{ printf "--keep-tags=%d" (int .Values.tagRefresh.keepTags) | quote }}
+                - {{ printf "--max-chain-depth=%d" (int .Values.tagRefresh.maxChainDepth) | quote }}
+                - {{ printf "--max-base-age=%s" .Values.tagRefresh.maxBaseAge | quote }}
+                - {{ printf "--warm-timeout=%s" .Values.tagRefresh.warmTimeout | quote }}
+                - {{ printf "--suspend-timeout=%s" .Values.tagRefresh.suspendTimeout | quote }}
+                - {{ printf "--tag-wait=%s" .Values.tagRefresh.tagWait | quote }}
+                {{- if .Values.tagRefresh.skipVerify }}
+                - --skip-verify=true
+                {{- end }}
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 32Mi
+                limits:
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: egress-config
+                  mountPath: /etc/ate-ci-runner
+                  readOnly: true
+                - name: ate-token
+                  mountPath: /var/run/ate
+                  readOnly: true
+                - name: router-cert
+                  mountPath: /var/run/router
+                  readOnly: true
+                - name: router-ca
+                  mountPath: /var/run/router-ca
+                  readOnly: true
+                {{- if .Values.tagRefresh.git.tokenSecret }}
+                - name: git-token
+                  mountPath: /var/run/git-token
+                  readOnly: true
+                {{- end }}
+                {{- if .Values.tagRefresh.git.appSecret }}
+                - name: git-app
+                  mountPath: /var/run/git-app
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: egress-config
+              configMap:
+                name: {{ include "ate-ci-runner.fullname" . }}-tag-refresh-egress
+            - name: ate-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: {{ .Values.substrate.ateApiTokenAudience | quote }}
+                      expirationSeconds: 3600
+                      path: token
+            - name: router-cert
+              projected:
+                sources:
+                  - podCertificate:
+                      signerName: podidentity.podcert.ate.dev/identity
+                      keyType: ECDSAP384
+                      credentialBundlePath: credential-bundle.pem
+            - name: router-ca
+              projected:
+                sources:
+                  - clusterTrustBundle:
+                      signerName: servicedns.podcert.ate.dev/identity
+                      labelSelector:
+                        matchLabels:
+                          podcert.ate.dev/canarying: live
+                      path: trust-bundle.pem
+            {{- if .Values.tagRefresh.git.tokenSecret }}
+            - name: git-token
+              secret:
+                secretName: {{ .Values.tagRefresh.git.tokenSecret | quote }}
+                defaultMode: 0440
+            {{- end }}
+            {{- if .Values.tagRefresh.git.appSecret }}
+            - name: git-app
+              secret:
+                secretName: {{ .Values.tagRefresh.git.appSecret | quote }}
+                defaultMode: 0440
+            {{- end }}
+{{- end }}

@@ -91,6 +91,10 @@ spec:
             - --router-cert-file=/var/run/router/credential-bundle.pem
             - {{ printf "--atespace=%s" (include "ate-ci-runner.atespace" .) | quote }}
             - {{ printf "--template-prefix=%s" (include "ate-ci-runner.templatePrefix" .) | quote }}
+            {{- $tagPrefix := include "ate-ci-runner.tagPrefix" . }}
+            {{- if $tagPrefix }}
+            - {{ printf "--tag-prefix=%s" $tagPrefix | quote }}
+            {{- end }}
             - {{ printf "--actor-prefix=%s" (include "ate-ci-runner.actorPrefix" .) | quote }}
             - {{ printf "--dispatch-mode=%s" .Values.substrate.dispatchMode | quote }}
             {{- if .Values.substrate.clusterDomain }}

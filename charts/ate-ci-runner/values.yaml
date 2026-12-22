@@ -80,6 +80,8 @@ substrate:
   routerServerName: atenet-router.ate-system.svc
   atespace: ""
   templatePrefix: ""
+  # Optional Substrate Tag prefix for same-template incremental snapshots (set alongside tagRefresh.enabled=true).
+  tagPrefix: ""
   actorPrefix: ""
   # "dispatch" uses POST /dispatch (ate-ci-runner agent); "run-jit" uses POST /run-jit (legacy compat).
   dispatchMode: dispatch
@@ -90,7 +92,7 @@ substrate:
 # Per-actor default-deny EgressPolicy attached to every spawned sandbox runner.
 # Provider defaults (e.g. github-actions minimal hosts) are added automatically.
 egress:
-  # Named presets: github-actions, bazel-bcr, oci-registries, go-proxy, pypi, npm, alpine
+  # Named presets: github-actions, bazel-bcr, oci-registries, go-proxy, pypi, npm, alpine, rust
   presets: []
   # Additional TLS (port 443) SNI hostnames allowed from inside runner sandboxes.
   allowedHosts: []
@@ -209,6 +211,56 @@ seedRefresh:
   tolerations: []
   priorityClassName: ""
 
+# Optional: CronJob that maintains an incremental Substrate Tag snapshot chain on an
+# immutable ActorTemplate (`ate-ci-runner refresh-tag`). Resumes a trusted maintenance
+# actor from the newest ready tag, invokes POST /warm, synchronously suspends, creates
+# a verified Tag, and safely prunes old tags while preserving rollback tags.
+tagRefresh:
+  enabled: false
+  schedule: "*/5 * * * *"
+  createServiceAccount: false
+  serviceAccountName: ate-client
+  serviceAccountAnnotations: {}
+  automountServiceAccountToken: false
+  # Defaults to substrate.tagPrefix (or "<fullname>-t-") when empty.
+  tagPrefix: ""
+  maintActorPrefix: "tag-refresh-"
+  git:
+    url: ""
+    ref: main
+    username: x-access-token
+    # Static read-only git token Secret (mutually exclusive with appSecret).
+    tokenSecret: ""
+    tokenKey: token
+    # Separate read-only GitHub App Secret (Contents: read) for short-lived polling tokens.
+    appSecret: ""
+    appApiUrl: ""
+  # Dedicated maintenance actor egress policy (kept separate from untrusted PR runner egress
+  # so trusted maintenance can reach writable RBE/AC endpoints without exposing them to PRs).
+  egress:
+    presets: []
+    allowedHosts: []
+    httpRules: []
+    httpsRules: []
+  # Optional dedicated RBE endpoint & instance for maintenance /warm runs (e.g. writable AC).
+  rbe:
+    endpoint: ""
+    instance: ""
+  extraEnv: {}
+  keepTags: 2
+  maxChainDepth: 24
+  maxBaseAge: "24h"
+  warmTimeout: "20m"
+  suspendTimeout: "10m"
+  tagWait: "5m"
+  skipVerify: false
+  activeDeadlineSeconds: 2100
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  priorityClassName: ""
+
 # Optional: Kubernetes-native, Docker-free 3-layer warm seed builder CronJob.
 # Runs in strictly isolated containers to protect credentials:
 #   1. initContainer "checkout"      — mounts gitTokenSecret or gitAppSecret ONLY (no registry auth, no repo code)
@@ -298,6 +350,9 @@ networkPolicy:
       - pkg-containers.githubusercontent.com
       - bcr.bazel.build
     seedBuilderDnsPatterns: []
+    tagRefreshDnsHostnames:
+      - github.com
+    tagRefreshDnsPatterns: []
     extraIngress: []
     extraEgress: []
 

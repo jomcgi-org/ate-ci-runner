@@ -98,3 +98,82 @@ func TestAgentRunJITValidation(t *testing.T) {
 		t.Fatalf("expected 503 when runner binary missing, got %d", rr2.Code)
 	}
 }
+
+func TestAgentWarmEndpointAndTaintGuard(t *testing.T) {
+	tmp := t.TempDir()
+	marker := filepath.Join(tmp, "rev.txt")
+	script := filepath.Join(tmp, "runner.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.WorkspaceDir = tmp
+	cfg.WarmCmd = `printf '%s:%s' "$TARGET_REVISION" "${CUSTOM_FLAG:-}" > ` + marker
+	cfg.DefaultWorkDir = filepath.Join("/tmp", "ate-ci-runner-warm-test")
+	t.Cleanup(func() { _ = os.RemoveAll(cfg.DefaultWorkDir) })
+
+	exited := make(chan int, 1)
+	srv := New(cfg, nil)
+	srv.exitFn = func(code int) { exited <- code }
+
+	// 1. POST /warm runs warm command without exiting and updates /healthz metadata.
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/warm", bytes.NewBufferString(`{"revision":"abcdef123456","env":{"CUSTOM_FLAG":"ok"}}`)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("warm status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read marker: %v", err)
+	}
+	if string(got) != "abcdef123456:ok" {
+		t.Fatalf("unexpected marker content %q", string(got))
+	}
+
+	// Verify /healthz reports updated revision and runner_started=false.
+	hz := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hz, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var hzBody map[string]any
+	if err := json.Unmarshal(hz.Body.Bytes(), &hzBody); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := hzBody["meta"].(map[string]any)
+	if meta["revision"] != "abcdef123456" {
+		t.Fatalf("expected revision in healthz meta, got %+v", hzBody)
+	}
+	if hzBody["runner_started"] != false {
+		t.Fatalf("expected runner_started=false after /warm, got %+v", hzBody)
+	}
+
+	// 2. Reject invalid revision and reserved env key.
+	badRev := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badRev, httptest.NewRequest(http.MethodPost, "/warm", bytes.NewBufferString(`{"revision":"../etc/passwd"}`)))
+	if badRev.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for bad revision, got %d", badRev.Code)
+	}
+
+	// 3. Once /dispatch starts, /warm is permanently rejected with 409 Conflict.
+	dispatchBody, _ := json.Marshal(provider.Bootstrap{
+		RunnerName: "ci-runner-taint",
+		Command:    []string{script},
+		WorkDir:    cfg.DefaultWorkDir,
+	})
+	dr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dr, httptest.NewRequest(http.MethodPost, "/dispatch", bytes.NewReader(dispatchBody)))
+	if dr.Code != http.StatusAccepted {
+		t.Fatalf("dispatch status = %d, body = %s", dr.Code, dr.Body.String())
+	}
+
+	after := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(after, httptest.NewRequest(http.MethodPost, "/warm", bytes.NewBufferString(`{"revision":"111111111111"}`)))
+	if after.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on /warm after /dispatch, got %d", after.Code)
+	}
+
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for runner exit")
+	}
+}

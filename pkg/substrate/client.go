@@ -52,10 +52,18 @@ type SpawnResult struct {
 	Duration time.Duration
 }
 
+// SeedRef identifies the active ActorTemplate and optional same-template Tag
+// used to seed new runner actors.
+type SeedRef struct {
+	TemplateName string
+	TemplateUID  string
+	SourceTag    string
+}
+
 // Runtime is the subset of Agent Substrate control + router operations used by the controller.
 type Runtime interface {
-	ActiveSeedTemplate(ctx context.Context) (string, error)
-	SpawnRunner(ctx context.Context, actorName, templateName string, bootstrap provider.Bootstrap) (SpawnResult, error)
+	ActiveSeed(ctx context.Context) (SeedRef, error)
+	SpawnRunner(ctx context.Context, actorName string, seed SeedRef, bootstrap provider.Bootstrap) (SpawnResult, error)
 	DeleteRunner(ctx context.Context, actorName, uid string) error
 	ListActiveRunners(ctx context.Context) (active map[string]ActorInfo, exited []ActorInfo, err error)
 }
@@ -64,6 +72,7 @@ type Runtime interface {
 type ClientConfig struct {
 	Atespace            string
 	TemplatePref        string
+	TagPrefix           string
 	ActorPrefix         string
 	DispatchMode        DispatchMode
 	HTTPEgress          []HTTPEgressRule
@@ -206,18 +215,40 @@ func (c *Client) listAllActorTemplates(ctx context.Context) ([]*ateapi.ActorTemp
 	}
 }
 
-// ActiveSeedTemplate returns the newest non-deleting ActorTemplate matching TemplatePref.
-// It prefers templates whose golden snapshot is ready (goldenTag set and no errorMessage),
-// and falls back to non-golden templates (GOLDEN_SNAPSHOT_MODE_DISABLED, e.g. microvm pools)
-// when no golden snapshot template is present.
-func (c *Client) ActiveSeedTemplate(ctx context.Context) (string, error) {
+func (c *Client) listAllTags(ctx context.Context) ([]*ateapi.Tag, error) {
+	var all []*ateapi.Tag
+	var pageToken string
+	for {
+		resp, err := c.control.ListTags(ctx, &ateapi.ListTagsRequest{
+			Atespace: c.cfg.Atespace,
+			Options: &ateapi.ListOptions{
+				PageSize:  200,
+				PageToken: pageToken,
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list tags in %s: %w", c.cfg.Atespace, err)
+		}
+		all = append(all, resp.GetTags()...)
+		pageToken = resp.GetNextPageToken()
+		if pageToken == "" {
+			return all, nil
+		}
+	}
+}
+
+// ActiveSeed returns the newest ready ActorTemplate matching TemplatePref together
+// with the newest COMPLETED same-template Tag matching TagPrefix (if TagPrefix is set).
+// When no ready tag exists for the active template UID, SourceTag is empty and actors
+// fall back cleanly to the template's base golden snapshot.
+func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 	templates, err := c.listAllActorTemplates(ctx)
 	if err != nil {
-		return "", err
+		return SeedRef{}, err
 	}
-	var bestGolden string
+	var bestGolden *ateapi.ActorTemplate
 	var bestGoldenTime time.Time
-	var bestPlain string
+	var bestPlain *ateapi.ActorTemplate
 	var bestPlainTime time.Time
 	for _, tpl := range templates {
 		meta := tpl.GetMetadata()
@@ -235,26 +266,78 @@ func (c *Client) ActiveSeedTemplate(ctx context.Context) (string, error) {
 		}
 		created := meta.GetCreateTime().AsTime()
 		if gs.GetGoldenTag().GetName() != "" {
-			if bestGolden == "" || created.After(bestGoldenTime) {
-				bestGolden = name
+			if bestGolden == nil || created.After(bestGoldenTime) {
+				bestGolden = tpl
 				bestGoldenTime = created
 			}
 			continue
 		}
 		if tpl.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() == ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
-			if bestPlain == "" || created.After(bestPlainTime) {
-				bestPlain = name
+			if bestPlain == nil || created.After(bestPlainTime) {
+				bestPlain = tpl
 				bestPlainTime = created
 			}
 		}
 	}
-	if bestGolden != "" {
-		return bestGolden, nil
+
+	chosen := bestGolden
+	if chosen == nil {
+		chosen = bestPlain
 	}
-	if bestPlain != "" {
-		return bestPlain, nil
+	if chosen == nil {
+		return SeedRef{}, fmt.Errorf("no ready actor template with prefix %q in atespace %q", c.cfg.TemplatePref, c.cfg.Atespace)
 	}
-	return "", fmt.Errorf("no ready actor template with prefix %q in atespace %q", c.cfg.TemplatePref, c.cfg.Atespace)
+
+	seed := SeedRef{
+		TemplateName: chosen.GetMetadata().GetName(),
+		TemplateUID:  chosen.GetMetadata().GetUid(),
+	}
+
+	if c.cfg.TagPrefix != "" && seed.TemplateUID != "" {
+		tags, err := c.listAllTags(ctx)
+		if err != nil {
+			c.logger.Warn("list tags failed; falling back to base golden snapshot",
+				slog.String("template", seed.TemplateName),
+				slog.String("error", err.Error()),
+			)
+			return seed, nil
+		}
+		var bestTag string
+		var bestTagTime time.Time
+		for _, tag := range tags {
+			meta := tag.GetMetadata()
+			name := meta.GetName()
+			if !strings.HasPrefix(name, c.cfg.TagPrefix) {
+				continue
+			}
+			if meta.GetDeleteTime() != nil {
+				continue
+			}
+			st := tag.GetStatus()
+			if st.GetActorTemplateUid() != seed.TemplateUID {
+				continue
+			}
+			if st.GetSnapshot().GetDurableSnapshot().GetState() != ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED {
+				continue
+			}
+			created := meta.GetCreateTime().AsTime()
+			if bestTag == "" || created.After(bestTagTime) || (created.Equal(bestTagTime) && name > bestTag) {
+				bestTag = name
+				bestTagTime = created
+			}
+		}
+		seed.SourceTag = bestTag
+	}
+	return seed, nil
+}
+
+// ActiveSeedTemplate returns the active template name (convenience wrapper over ActiveSeed).
+func (c *Client) ActiveSeedTemplate(ctx context.Context) (string, error) {
+	seed, err := c.ActiveSeed(ctx)
+	if err != nil {
+		return "", err
+	}
+	return seed.TemplateName, nil
 }
 
 // BuildChildEgressPolicy builds the per-actor EgressPolicy attached to each spawned runner.
@@ -269,17 +352,23 @@ type runJITPayload struct {
 	WorkDir            string `json:"work_dir,omitempty"`
 }
 
-// SpawnRunner creates a single-use actor, attaches its EgressPolicy, resumes it from the
-// golden snapshot, and dispatches the ephemeral bootstrap over the mTLS router.
-func (c *Client) SpawnRunner(ctx context.Context, actorName, templateName string, bootstrap provider.Bootstrap) (SpawnResult, error) {
+// SpawnRunner creates a single-use actor (seeded from seed.SourceTag when set, or
+// from the template's base golden snapshot otherwise), attaches its EgressPolicy,
+// resumes it, and dispatches the ephemeral bootstrap over the mTLS router.
+func (c *Client) SpawnRunner(ctx context.Context, actorName string, seed SeedRef, bootstrap provider.Bootstrap) (SpawnResult, error) {
 	start := time.Now()
 	actorRef := &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: actorName}
 
+	actor := &ateapi.Actor{
+		Metadata:      &ateapi.ResourceMetadata{Atespace: c.cfg.Atespace, Name: actorName},
+		ActorTemplate: &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: seed.TemplateName},
+	}
+	if seed.SourceTag != "" {
+		actor.SourceTag = &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: seed.SourceTag}
+	}
+
 	created, err := c.control.CreateActor(ctx, &ateapi.CreateActorRequest{
-		Actor: &ateapi.Actor{
-			Metadata:      &ateapi.ResourceMetadata{Atespace: c.cfg.Atespace, Name: actorName},
-			ActorTemplate: &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: templateName},
-		},
+		Actor: actor,
 	})
 	if err != nil {
 		return SpawnResult{}, fmt.Errorf("create actor %s: %w", actorName, err)

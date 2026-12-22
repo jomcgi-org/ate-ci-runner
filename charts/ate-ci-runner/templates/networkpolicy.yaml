@@ -127,6 +127,15 @@ spec:
               {{- include "ate-ci-runner.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: seed-refresh
         {{- end }}
+        {{- if .Values.tagRefresh.enabled }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- include "ate-ci-runner.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: tag-refresh
+        {{- end }}
       ports:
         - port: 443
           protocol: TCP
@@ -178,6 +187,65 @@ spec:
           protocol: TCP
     {{- end }}
 {{- end }}
+{{- if .Values.tagRefresh.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ate-ci-runner.fullname" . }}-tag-refresh
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: tag-refresh
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.kubernetes.dnsNamespaceLabels | nindent 14 }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $substrateNS | quote }}
+          podSelector:
+            matchLabels:
+              app: ate-api-server
+      ports:
+        - port: 443
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $substrateNS | quote }}
+          podSelector:
+            matchLabels:
+              app: atenet-router
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 8443
+          protocol: TCP
+    {{- with .Values.networkPolicy.kubernetes.egressHttpsCIDRs }}
+    - to:
+        {{- range . }}
+        - ipBlock:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
+      ports:
+        - port: 443
+          protocol: TCP
+    {{- end }}
+{{- end }}
 {{- if .Values.seedBuilder.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -203,6 +271,65 @@ spec:
         - port: 53
           protocol: UDP
         - port: 53
+          protocol: TCP
+    {{- with .Values.networkPolicy.kubernetes.egressHttpsCIDRs }}
+    - to:
+        {{- range . }}
+        - ipBlock:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
+      ports:
+        - port: 443
+          protocol: TCP
+    {{- end }}
+{{- end }}
+{{- if .Values.tagRefresh.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ate-ci-runner.fullname" . }}-tag-refresh
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: tag-refresh
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.kubernetes.dnsNamespaceLabels | nindent 14 }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $substrateNS | quote }}
+          podSelector:
+            matchLabels:
+              app: ate-api-server
+      ports:
+        - port: 443
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $substrateNS | quote }}
+          podSelector:
+            matchLabels:
+              app: atenet-router
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 8443
           protocol: TCP
     {{- with .Values.networkPolicy.kubernetes.egressHttpsCIDRs }}
     - to:
@@ -403,6 +530,12 @@ spec:
             {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
             app.kubernetes.io/component: seed-refresh
         {{- end }}
+        {{- if .Values.tagRefresh.enabled }}
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ .Release.Namespace | quote }}
+            {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: tag-refresh
+        {{- end }}
       toPorts:
         - ports:
             - port: "443"
@@ -445,6 +578,75 @@ spec:
               protocol: TCP
     - toFQDNs:
         - matchName: {{ .Values.seedRefresh.registryHost | quote }}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+{{- end }}
+{{- if .Values.tagRefresh.enabled }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "ate-ci-runner.fullname" . }}-tag-refresh
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: tag-refresh
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: {{ printf "%s*" .Values.substrate.ateApiServerName | quote }}
+              - matchPattern: {{ printf "%s*" .Values.substrate.routerServerName | quote }}
+              {{- range .Values.networkPolicy.cilium.tagRefreshDnsHostnames }}
+              - matchName: {{ . | quote }}
+              {{- end }}
+              {{- if and .Values.tagRefresh.git.appSecret (not (has "api.github.com" .Values.networkPolicy.cilium.tagRefreshDnsHostnames)) }}
+              - matchName: "api.github.com"
+              {{- end }}
+              {{- range .Values.networkPolicy.cilium.tagRefreshDnsPatterns }}
+              - matchPattern: {{ . | quote }}
+              {{- end }}
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $substrateNS | quote }}
+            app: ate-api-server
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $substrateNS | quote }}
+            app: atenet-router
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "8443"
+              protocol: TCP
+    - toFQDNs:
+        {{- range .Values.networkPolicy.cilium.tagRefreshDnsHostnames }}
+        - matchName: {{ . | quote }}
+        {{- end }}
+        {{- if and .Values.tagRefresh.git.appSecret (not (has "api.github.com" .Values.networkPolicy.cilium.tagRefreshDnsHostnames)) }}
+        - matchName: "api.github.com"
+        {{- end }}
+        {{- range .Values.networkPolicy.cilium.tagRefreshDnsPatterns }}
+        - matchPattern: {{ . | quote }}
+        {{- end }}
       toPorts:
         - ports:
             - port: "443"

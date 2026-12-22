@@ -54,6 +54,12 @@ var EgressPresets = map[string][]string{
 	"alpine": {
 		"dl-cdn.alpinelinux.org",
 	},
+	"rust": {
+		"static.rust-lang.org",
+		"crates.io",
+		"static.crates.io",
+		"index.crates.io",
+	},
 }
 
 // ActorJWTConfig configures Substrate-minted actor JWT injection on an HTTP or HTTPS egress rule.

@@ -363,7 +363,7 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 		defer cancel()
 	}
 
-	tpl, err := c.runtime.ActiveSeedTemplate(spawnCtx)
+	seed, err := c.runtime.ActiveSeed(spawnCtx)
 	if err != nil {
 		c.metrics.spawnsTotal.WithLabelValues("no_seed").Inc()
 		return fmt.Errorf("find warm seed: %w", err)
@@ -375,10 +375,10 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 		return fmt.Errorf("mint bootstrap for %s: %w", name, err)
 	}
 
-	res, err := c.runtime.SpawnRunner(spawnCtx, name, tpl, bootstrap)
+	res, err := c.runtime.SpawnRunner(spawnCtx, name, seed, bootstrap)
 	if err != nil {
 		c.metrics.spawnsTotal.WithLabelValues("spawn_error").Inc()
-		return fmt.Errorf("spawn runner %s from %s: %w", name, tpl, err)
+		return fmt.Errorf("spawn runner %s from %s: %w", name, seed.TemplateName, err)
 	}
 
 	c.mu.Lock()
@@ -397,7 +397,8 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 	c.logger.Info("ephemeral runner started",
 		slog.String("provider", c.provider.Name()),
 		slog.String("runner", name),
-		slog.String("template", tpl),
+		slog.String("template", seed.TemplateName),
+		slog.String("source_tag", seed.SourceTag),
 		slog.Duration("spawn_duration", res.Duration),
 		slog.Int("active_runners", active),
 	)

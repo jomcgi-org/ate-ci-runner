@@ -22,8 +22,10 @@ type stubRuntime struct {
 	deleted []string
 }
 
-func (s *stubRuntime) ActiveSeedTemplate(context.Context) (string, error) { return "seed-gs-1", nil }
-func (s *stubRuntime) SpawnRunner(_ context.Context, name, _ string, _ provider.Bootstrap) (substrate.SpawnResult, error) {
+func (s *stubRuntime) ActiveSeed(context.Context) (substrate.SeedRef, error) {
+	return substrate.SeedRef{TemplateName: "seed-gs-1"}, nil
+}
+func (s *stubRuntime) SpawnRunner(_ context.Context, name string, _ substrate.SeedRef, _ provider.Bootstrap) (substrate.SpawnResult, error) {
 	s.spawned = append(s.spawned, name)
 	return substrate.SpawnResult{UID: "uid-" + name, Duration: 100 * time.Millisecond}, nil
 }

@@ -23,17 +23,23 @@ import (
 
 type fakeControl struct {
 	ateapi.UnimplementedControlServer
-	templates      []*ateapi.ActorTemplate
-	actors         []*ateapi.Actor
-	createdActors  []string
-	deletedActors  []string
-	deletedUIDs    map[string]string
-	egressPolicies map[string]*ateapi.EgressPolicy
-	resumedActors  []string
+	templates         []*ateapi.ActorTemplate
+	tags              []*ateapi.Tag
+	actors            []*ateapi.Actor
+	createdActors     []string
+	createdSourceTags map[string]string
+	deletedActors     []string
+	deletedUIDs       map[string]string
+	egressPolicies    map[string]*ateapi.EgressPolicy
+	resumedActors     []string
 }
 
 func (f *fakeControl) ListActorTemplates(_ context.Context, _ *ateapi.ListActorTemplatesRequest) (*ateapi.ListActorTemplatesResponse, error) {
 	return &ateapi.ListActorTemplatesResponse{ActorTemplates: f.templates}, nil
+}
+
+func (f *fakeControl) ListTags(_ context.Context, _ *ateapi.ListTagsRequest) (*ateapi.ListTagsResponse, error) {
+	return &ateapi.ListTagsResponse{Tags: f.tags}, nil
 }
 
 func (f *fakeControl) ListActors(_ context.Context, _ *ateapi.ListActorsRequest) (*ateapi.ListActorsResponse, error) {
@@ -43,6 +49,10 @@ func (f *fakeControl) ListActors(_ context.Context, _ *ateapi.ListActorsRequest)
 func (f *fakeControl) CreateActor(_ context.Context, req *ateapi.CreateActorRequest) (*ateapi.Actor, error) {
 	name := req.GetActor().GetMetadata().GetName()
 	f.createdActors = append(f.createdActors, name)
+	if f.createdSourceTags == nil {
+		f.createdSourceTags = make(map[string]string)
+	}
+	f.createdSourceTags[name] = req.GetActor().GetSourceTag().GetName()
 	return &ateapi.Actor{
 		Metadata: &ateapi.ResourceMetadata{
 			Atespace: req.GetActor().GetMetadata().GetAtespace(),
@@ -209,12 +219,19 @@ func TestSpawnRunnerDispatchesGenericAndReturnsUID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := client.SpawnRunner(context.Background(), "ci-runner-abc", "ci-runner-gs-1", provider.Bootstrap{
+	res, err := client.SpawnRunner(context.Background(), "ci-runner-abc", SeedRef{
+		TemplateName: "ci-runner-gs-1",
+		TemplateUID:  "tpl-uid-1",
+		SourceTag:    "ci-runner-t-2-abcdef123456-1700000000",
+	}, provider.Bootstrap{
 		Command: []string{"/opt/actions-runner/bin/Runner.Listener", "run", "--jitconfig", "xyz"},
 		WorkDir: "/tmp/runner-work",
 	})
 	if err != nil {
 		t.Fatalf("SpawnRunner: %v", err)
+	}
+	if fake.createdSourceTags["ci-runner-abc"] != "ci-runner-t-2-abcdef123456-1700000000" {
+		t.Fatalf("expected source_tag passed to CreateActor, got %q", fake.createdSourceTags["ci-runner-abc"])
 	}
 	if res.UID != "uid-ci-runner-abc" {
 		t.Fatalf("expected UID uid-ci-runner-abc, got %q", res.UID)
@@ -249,7 +266,7 @@ func TestSpawnRunnerRollsBackWithUIDOnDispatchFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = client.SpawnRunner(context.Background(), "ci-runner-fail", "ci-runner-gs-1", provider.Bootstrap{
+	_, err = client.SpawnRunner(context.Background(), "ci-runner-fail", SeedRef{TemplateName: "ci-runner-gs-1"}, provider.Bootstrap{
 		Command: []string{"/bin/true"},
 	})
 	if err == nil {
@@ -385,5 +402,80 @@ func TestQualifyClusterDomainExpandsShortSvcHosts(t *testing.T) {
 	}
 	if cfg.AllowedHosts[0] != "cache.ci.svc.cluster.local" || cfg.AllowedHosts[1] != "github.com" {
 		t.Fatalf("unexpected qualified allowed hosts %v", cfg.AllowedHosts)
+	}
+}
+
+func TestActiveSeedSelectsNewestCompletedSameTemplateTag(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Minute)
+	t3 := t2.Add(time.Minute)
+	t4 := t3.Add(time.Minute)
+
+	fake := &fakeControl{
+		templates: []*ateapi.ActorTemplate{
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-gs-v1", Uid: "uid-tpl-1", CreateTime: timestamppb.New(t1)},
+				Status: &ateapi.ActorTemplateStatus{
+					GoldenSnapshotStatus: &ateapi.GoldenSnapshotStatus{GoldenTag: &ateapi.ObjectRef{Name: "golden-1"}},
+				},
+			},
+		},
+		tags: []*ateapi.Tag{
+			// Older completed tag for same template.
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-t-1-aaaa-1", CreateTime: timestamppb.New(t1)},
+				Status: &ateapi.TagStatus{
+					ActorTemplateUid: "uid-tpl-1",
+					Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED}},
+				},
+			},
+			// Newest completed tag for same template (winner).
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-t-2-bbbb-2", CreateTime: timestamppb.New(t2)},
+				Status: &ateapi.TagStatus{
+					ActorTemplateUid: "uid-tpl-1",
+					Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED}},
+				},
+			},
+			// Newer pending tag must be ignored.
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-t-3-cccc-3", CreateTime: timestamppb.New(t3)},
+				Status: &ateapi.TagStatus{
+					ActorTemplateUid: "uid-tpl-1",
+					Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING}},
+				},
+			},
+			// Newer completed tag from a different template UID must be ignored.
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-t-4-dddd-4", CreateTime: timestamppb.New(t4)},
+				Status: &ateapi.TagStatus{
+					ActorTemplateUid: "uid-other-tpl",
+					Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED}},
+				},
+			},
+		},
+	}
+
+	conn := startFakeControl(t, fake)
+	client, err := NewClient(conn, "http://unused", nil, ClientConfig{
+		Atespace:            "ci-runners",
+		TemplatePref:        "ci-runner-gs-",
+		TagPrefix:           "ci-runner-t-",
+		ActorPrefix:         "ci-runner-",
+		AllowInsecureRouter: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seed, err := client.ActiveSeed(context.Background())
+	if err != nil {
+		t.Fatalf("ActiveSeed: %v", err)
+	}
+	if seed.TemplateName != "ci-runner-gs-v1" || seed.TemplateUID != "uid-tpl-1" {
+		t.Fatalf("unexpected template: %+v", seed)
+	}
+	if seed.SourceTag != "ci-runner-t-2-bbbb-2" {
+		t.Fatalf("want source tag ci-runner-t-2-bbbb-2, got %q", seed.SourceTag)
 	}
 }

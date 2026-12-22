@@ -47,11 +47,11 @@ type fakeRuntime struct {
 	onSpawn    func(name string)
 }
 
-func (r *fakeRuntime) ActiveSeedTemplate(context.Context) (string, error) {
-	return r.seed, nil
+func (r *fakeRuntime) ActiveSeed(context.Context) (substrate.SeedRef, error) {
+	return substrate.SeedRef{TemplateName: r.seed}, nil
 }
 
-func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName, _ string, _ provider.Bootstrap) (substrate.SpawnResult, error) {
+func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName string, _ substrate.SeedRef, _ provider.Bootstrap) (substrate.SpawnResult, error) {
 	if r.onSpawn != nil {
 		r.onSpawn(actorName)
 	}

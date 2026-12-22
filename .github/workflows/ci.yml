@@ -114,6 +114,25 @@ jobs:
           grep -q '"ate.dev/kvm": 1' /tmp/microvm.yaml
           grep -q 'golden-snapshot-mode=disabled' /tmp/microvm.yaml
 
+          # Verify incremental tagRefresh CronJob, ConfigMap, --tag-prefix, and network policies.
+          for mode in none kubernetes cilium; do
+            helm template ate-ci-runner charts/ate-ci-runner \
+              --namespace ate-system \
+              -f examples/bazel-values.yaml \
+              --set "networkPolicy.mode=${mode}" \
+              --set tagRefresh.enabled=true \
+              --set tagRefresh.git.url=https://github.com/example/repo.git \
+              --set tagRefresh.rbe.endpoint=grpc://nativelink-rw.nativelink.svc:50052 \
+              > "/tmp/tag-refresh-${mode}.yaml"
+            grep -q -- '--tag-prefix=ate-ci-runner-t-' "/tmp/tag-refresh-${mode}.yaml"
+            grep -q -- '- refresh-tag' "/tmp/tag-refresh-${mode}.yaml"
+            grep -q 'ate-ci-runner-tag-refresh-egress' "/tmp/tag-refresh-${mode}.yaml"
+          done
+          grep -q 'kind: NetworkPolicy' /tmp/tag-refresh-kubernetes.yaml
+          grep -q 'ate-ci-runner-tag-refresh' /tmp/tag-refresh-kubernetes.yaml
+          grep -q 'kind: CiliumNetworkPolicy' /tmp/tag-refresh-cilium.yaml
+          grep -q 'ate-ci-runner-tag-refresh' /tmp/tag-refresh-cilium.yaml
+
           # Verify mutual-exclusion guards fail loudly.
           if helm template ate-ci-runner charts/ate-ci-runner -f examples/bazel-values.yaml --set hpa.enabled=true --set keda.enabled=true >/dev/null 2>&1; then
             echo "Expected failure when both hpa.enabled and keda.enabled are true" >&2
