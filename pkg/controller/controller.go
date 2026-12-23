@@ -421,7 +421,9 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 // created before the sweep began, and retries unsatisfied level-triggered demand.
 func (c *Controller) Reap(ctx context.Context) {
 	sweepStart := time.Now()
-	clusterState, err := c.runtime.ListActiveRunners(ctx)
+	reapCtx, reapCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer reapCancel()
+	clusterState, err := c.runtime.ListActiveRunners(reapCtx)
 	if err != nil {
 		c.logger.Warn("reap list actors failed", slog.String("error", err.Error()))
 		return
@@ -431,7 +433,7 @@ func (c *Controller) Reap(ctx context.Context) {
 	externalActive := clusterState.ExternalActive
 
 	if c.podProtector != nil {
-		if err := c.podProtector.ProtectBusyWorkers(ctx, clusterState.BusyWorkerPods); err != nil {
+		if err := c.podProtector.ProtectBusyWorkers(reapCtx, clusterState.BusyWorkerPods); err != nil {
 			c.logger.Warn("protect busy worker pods failed", slog.String("error", err.Error()))
 		}
 	}
@@ -447,7 +449,7 @@ func (c *Controller) Reap(ctx context.Context) {
 	c.mu.Unlock()
 
 	for _, info := range retryDeletes {
-		if err := c.runtime.DeleteRunner(ctx, info.Name, info.UID); err != nil {
+		if err := c.runtime.DeleteRunner(reapCtx, info.Name, info.UID); err != nil {
 			c.logger.Warn("reap retry delete failed", slog.String("runner", info.Name), slog.String("error", err.Error()))
 		} else {
 			c.mu.Lock()
@@ -470,7 +472,7 @@ func (c *Controller) Reap(ctx context.Context) {
 			// Untracked recently-created actor in SUSPENDED state: allow Create->Resume to finish.
 			continue
 		}
-		if err := c.runtime.DeleteRunner(ctx, info.Name, info.UID); err != nil {
+		if err := c.runtime.DeleteRunner(reapCtx, info.Name, info.UID); err != nil {
 			c.logger.Warn("reap delete exited actor failed",
 				slog.String("runner", info.Name),
 				slog.String("error", err.Error()),

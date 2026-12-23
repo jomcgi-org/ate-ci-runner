@@ -275,12 +275,15 @@ func runServe(args []string, logger *slog.Logger) error {
 		go func() {
 			ticker := time.NewTicker(*reapInterval)
 			defer ticker.Stop()
+			// Allow retryLevelDemand inside Reap to honor the full --spawn-timeout
+			// (e.g. cold-node snapshot download) instead of aborting ResumeActor at 15s.
+			sweepTimeout := max(30*time.Second, *spawnTimeout+30*time.Second)
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					sweepCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+					sweepCtx, cancel := context.WithTimeout(ctx, sweepTimeout)
 					ctrl.Reap(sweepCtx)
 					cancel()
 				}
