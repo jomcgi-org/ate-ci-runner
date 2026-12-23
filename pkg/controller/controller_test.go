@@ -36,9 +36,10 @@ func (f *fakeProvider) MintBootstrap(_ context.Context, runnerName string) (prov
 }
 
 type fakeRuntime struct {
-	mu         sync.Mutex
-	seed       string
-	spawned    []string
+	mu            sync.Mutex
+	seed          string
+	tagCreateTime time.Time
+	spawned       []string
 	deleted    []string
 	spawnErr   error
 	deleteErr  error
@@ -50,7 +51,9 @@ type fakeRuntime struct {
 }
 
 func (r *fakeRuntime) ActiveSeed(context.Context) (substrate.SeedRef, error) {
-	return substrate.SeedRef{TemplateName: r.seed}, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return substrate.SeedRef{TemplateName: r.seed, TagCreateTime: r.tagCreateTime}, nil
 }
 
 func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName string, _ substrate.SeedRef, _ provider.Bootstrap) (substrate.SpawnResult, error) {
@@ -282,5 +285,40 @@ func TestControllerReapProtectsBusyWorkerPods(t *testing.T) {
 	}
 	if _, ok := prot.calls[0]["bazel-rbe-abc"]; !ok {
 		t.Fatalf("expected bazel-rbe-abc in protected pods, got %+v", prot.calls[0])
+	}
+}
+
+func TestControllerWarmTagTimestampMetric(t *testing.T) {
+	prov := &fakeProvider{}
+	ts := time.Unix(1798013029, 0).UTC()
+	rt := &fakeRuntime{
+		seed:          "ci-runner-gs-1",
+		tagCreateTime: ts,
+	}
+	metrics := NewMetrics("ns", "pool")
+	ctrl := New(Config{
+		MinRunners:       0,
+		MaxRunners:       1,
+		RunnersPerWorker: 1,
+		ActorPrefix:      "ci-runner-",
+	}, prov, rt, metrics, nil)
+
+	ctrl.Reap(context.Background())
+
+	mfs, err := metrics.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather metrics: %v", err)
+	}
+	var got float64 = -1
+	for _, mf := range mfs {
+		if mf.GetName() != "ate_ci_runner_warm_tag_timestamp_seconds" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			got = m.GetGauge().GetValue()
+		}
+	}
+	if got != float64(ts.Unix()) {
+		t.Fatalf("expected warm_tag_timestamp_seconds=%d, got %v", ts.Unix(), got)
 	}
 }

@@ -56,9 +56,10 @@ type SpawnResult struct {
 // SeedRef identifies the active ActorTemplate and optional same-template Tag
 // used to seed new runner actors.
 type SeedRef struct {
-	TemplateName string
-	TemplateUID  string
-	SourceTag    string
+	TemplateName  string
+	TemplateUID   string
+	SourceTag     string
+	TagCreateTime time.Time
 }
 
 // ClusterState summarizes active runner actors, exited runner actors, active
@@ -351,9 +352,10 @@ func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 				uid := tpl.GetMetadata().GetUid()
 				if best, ok := bestTagByUID[uid]; ok {
 					return SeedRef{
-						TemplateName: tpl.GetMetadata().GetName(),
-						TemplateUID:  uid,
-						SourceTag:    best.name,
+						TemplateName:  tpl.GetMetadata().GetName(),
+						TemplateUID:   uid,
+						SourceTag:     best.name,
+						TagCreateTime: best.created,
 					}, nil
 				}
 			}

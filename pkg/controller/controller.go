@@ -379,6 +379,7 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 		c.metrics.spawnsTotal.WithLabelValues("no_seed").Inc()
 		return fmt.Errorf("find warm seed: %w", err)
 	}
+	c.metrics.SetWarmTagTimestamp(seed.TagCreateTime)
 
 	bootstrap, err := c.provider.MintBootstrap(spawnCtx, name)
 	if err != nil {
@@ -522,6 +523,10 @@ func (c *Controller) Reap(ctx context.Context) {
 	c.externalActive = externalActive
 	c.publishMetricsLocked()
 	c.mu.Unlock()
+
+	if seed, err := c.runtime.ActiveSeed(reapCtx); err == nil {
+		c.metrics.SetWarmTagTimestamp(seed.TagCreateTime)
+	}
 
 	// Retry unsatisfied level-triggered demand in case HPA added worker capacity (H12).
 	if err := c.retryLevelDemand(ctx); err != nil {

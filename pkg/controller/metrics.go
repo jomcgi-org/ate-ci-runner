@@ -4,6 +4,7 @@ package controller
 import (
 	"net/http"
 	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -20,9 +21,10 @@ type Metrics struct {
 	jobsCompleted  *prometheus.CounterVec
 	reapedTotal    prometheus.Counter
 	spawnDuration  prometheus.Histogram
-	poolDemand     *prometheus.GaugeVec
-	poolSpare      *prometheus.GaugeVec
-	ready          atomic.Bool
+	poolDemand       *prometheus.GaugeVec
+	poolSpare        *prometheus.GaugeVec
+	warmTagTimestamp *prometheus.GaugeVec
+	ready            atomic.Bool
 }
 
 // NewMetrics constructs an isolated Prometheus registry for the runner controller.
@@ -71,6 +73,10 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 			Name: "ate_ci_runner_worker_pool_spare",
 			Help: "Extra spare worker pods requested for the Substrate WorkerPool while active.",
 		}, []string{"pool_namespace", "pool"}),
+		warmTagTimestamp: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "ate_ci_runner_warm_tag_timestamp_seconds",
+			Help: "Unix timestamp of the active warm snapshot tag (0 when no warm tag is ready).",
+		}, []string{"pool_namespace", "pool"}),
 	}
 	reg.MustRegister(
 		m.runnersActive,
@@ -81,10 +87,12 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 		m.spawnDuration,
 		m.poolDemand,
 		m.poolSpare,
+		m.warmTagTimestamp,
 	)
 	m.SetActorCounts(0, 0)
 	m.SetPoolDemand(0, 0)
 	m.poolSpare.WithLabelValues(poolNamespace, poolName).Set(0)
+	m.SetWarmTagTimestamp(time.Time{})
 	return m
 }
 
@@ -99,6 +107,16 @@ func (m *Metrics) SetActorCounts(active, desired int) {
 func (m *Metrics) SetPoolDemand(actors, pending int) {
 	m.poolDemand.WithLabelValues(m.poolNamespace, m.poolName, "actors").Set(float64(max(0, actors)))
 	m.poolDemand.WithLabelValues(m.poolNamespace, m.poolName, "pending").Set(float64(max(0, pending)))
+}
+
+// SetWarmTagTimestamp publishes the creation Unix timestamp of the active warm snapshot tag,
+// or 0 when no ready warm tag exists.
+func (m *Metrics) SetWarmTagTimestamp(ts time.Time) {
+	v := 0.0
+	if !ts.IsZero() {
+		v = float64(ts.Unix())
+	}
+	m.warmTagTimestamp.WithLabelValues(m.poolNamespace, m.poolName).Set(v)
 }
 
 // SetReady updates the /readyz probe status.
