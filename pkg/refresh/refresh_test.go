@@ -136,3 +136,36 @@ func TestBuildTemplateSnapshotFidelityAndGoldenMode(t *testing.T) {
 		t.Fatalf("expected fingerprint to change when snapshot fidelity/mode changes, both %q", nameDef)
 	}
 }
+
+func TestBuildTemplateDurableDirs(t *testing.T) {
+	digest := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	base := DefaultConfig()
+	base.ImageRepo = "org/repo/seed"
+	_, nameBase, err := BuildTemplate(base, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	withDirs := base
+	withDirs.DurableDirs = map[string]string{
+		"build-cache": "/var/cache/build",
+		"workspace":   "/ws",
+	}
+	tpl, nameDirs, err := BuildTemplate(withDirs, digest)
+	if err != nil {
+		t.Fatalf("BuildTemplate with durable dirs: %v", err)
+	}
+	if nameDirs == nameBase {
+		t.Fatalf("expected fingerprint to change when durable dirs are added, both %q", nameBase)
+	}
+	if len(tpl.GetVolumes()) != 3 || len(tpl.GetContainers()[0].GetVolumeMounts()) != 3 {
+		t.Fatalf("expected 3 volumes and 3 mounts, got volumes=%d mounts=%d",
+			len(tpl.GetVolumes()), len(tpl.GetContainers()[0].GetVolumeMounts()))
+	}
+	if tpl.GetVolumes()[1].GetName() != "build-cache" || tpl.GetVolumes()[1].GetDurableDir() == nil {
+		t.Fatalf("expected sorted DurableDir volume build-cache, got %+v", tpl.GetVolumes()[1])
+	}
+	if tpl.GetContainers()[0].GetVolumeMounts()[2].GetMountPath() != "/ws" {
+		t.Fatalf("expected /ws mount, got %+v", tpl.GetContainers()[0].GetVolumeMounts()[2])
+	}
+}

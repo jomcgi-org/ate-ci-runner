@@ -118,6 +118,9 @@ spec:
                 {{- range $k := keys .Values.seedRefresh.containerEnv | sortAlpha }}
                 - {{ printf "--env=%s=%s" $k (index $.Values.seedRefresh.containerEnv $k) | quote }}
                 {{- end }}
+                {{- range $k := keys .Values.seedRefresh.durableDirs | sortAlpha }}
+                - {{ printf "--durable-dir=%s=%s" $k (index $.Values.seedRefresh.durableDirs $k) | quote }}
+                {{- end }}
                 - {{ printf "--cpu=%s" (toString .Values.runners.cpu) | quote }}
                 - {{ printf "--memory=%s" (toString .Values.runners.memory) | quote }}
                 - {{ printf "--wakeup-timeout-seconds=%d" (int .Values.runners.wakeupTimeoutSeconds) | quote }}

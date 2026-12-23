@@ -74,6 +74,11 @@ seedRefresh:
     - agent
     - --workspace=/ws
     - --warm-cmd=/usr/local/bin/warm.sh
+  # Mount large build caches and workspaces on host-backed DurableDir volumes so they
+  # participate in incremental tags without exhausting gVisor's RAM-backed root overlay.
+  durableDirs:
+    build-cache: /var/cache/build
+    workspace: /ws
 
 # Maintains the rolling incremental Substrate Tag chain on `main` using a
 # dedicated trusted maintenance EgressPolicy + writable RBE Action Cache (:50052).

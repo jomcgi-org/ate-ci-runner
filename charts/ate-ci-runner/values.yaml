@@ -205,6 +205,9 @@ seedRefresh:
   containerCommand: []
   # Extra environment variables passed into the ActorTemplate (e.g. WARMUP_CMD or BAZEL_WARM_TARGETS).
   containerEnv: {}
+  # Optional host-backed Substrate DurableDir volumes (volumeName: /mount/path) that persist
+  # across resumes and participate in snapshots without consuming gVisor's RAM-backed root overlay.
+  durableDirs: {}
   podLabels: {}
   podAnnotations: {}
   nodeSelector: {}

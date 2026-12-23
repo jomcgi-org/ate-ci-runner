@@ -52,6 +52,7 @@ type Config struct {
 	ContainerName        string
 	ContainerCommand     []string
 	ContainerEnv         map[string]string
+	DurableDirs          map[string]string // volume name -> mount path (host-backed DurableDir volumes)
 	CPUMillicores        int64
 	MemoryBytes          int64
 	WakeupProbeTimeoutS  int32
@@ -166,12 +167,25 @@ func TemplateFingerprint(cfg Config, digest string) string {
 	for _, k := range envKeys {
 		envPairs = append(envPairs, k+"="+cfg.ContainerEnv[k])
 	}
+	var durablePairs []string
+	if len(cfg.DurableDirs) > 0 {
+		dirKeys := make([]string, 0, len(cfg.DurableDirs))
+		for k := range cfg.DurableDirs {
+			dirKeys = append(dirKeys, k)
+		}
+		sort.Strings(dirKeys)
+		durablePairs = make([]string, 0, len(dirKeys))
+		for _, k := range dirKeys {
+			durablePairs = append(durablePairs, k+"="+cfg.DurableDirs[k])
+		}
+	}
 	canonical, _ := json.Marshal(struct {
 		Image            string   `json:"image"`
 		Workload         string   `json:"workload"`
 		Container        string   `json:"container"`
 		Command          []string `json:"command"`
 		Env              []string `json:"env"`
+		DurableDirs      []string `json:"durable_dirs,omitempty"`
 		CPU              int64    `json:"cpu"`
 		Memory           int64    `json:"memory"`
 		WakeupSecond     int32    `json:"wakeup_s"`
@@ -183,6 +197,7 @@ func TemplateFingerprint(cfg Config, digest string) string {
 		Container:        cfg.ContainerName,
 		Command:          cfg.ContainerCommand,
 		Env:              envPairs,
+		DurableDirs:      durablePairs,
 		CPU:              cfg.CPUMillicores,
 		Memory:           cfg.MemoryBytes,
 		WakeupSecond:     cfg.WakeupProbeTimeoutS,
@@ -227,6 +242,52 @@ func BuildTemplate(cfg Config, digest string) (*ateapi.ActorTemplate, string, er
 		return nil, "", err
 	}
 
+	volumeMounts := []*ateapi.VolumeMount{
+		{
+			Name:      "egress-mitm-ca",
+			MountPath: "/etc/substrate/ca",
+		},
+	}
+	volumes := []*ateapi.Volume{
+		{
+			Name: "egress-mitm-ca",
+			SystemInfo: &ateapi.SystemInfoVolumeSource{
+				DataSources: []*ateapi.SystemInfoDataSource{
+					{
+						TrustBundle: &ateapi.TrustBundleDataSource{
+							Names: []string{"egress-mitm.ate.dev"},
+							Path:  "egress-mitm.crt",
+						},
+					},
+				},
+			},
+		},
+	}
+	if len(cfg.DurableDirs) > 0 {
+		dirNames := make([]string, 0, len(cfg.DurableDirs))
+		for k := range cfg.DurableDirs {
+			dirNames = append(dirNames, k)
+		}
+		sort.Strings(dirNames)
+		for _, volName := range dirNames {
+			mountPath := strings.TrimSpace(cfg.DurableDirs[volName])
+			if volName == "" || volName == "egress-mitm-ca" {
+				return nil, "", fmt.Errorf("invalid durable dir volume name %q", volName)
+			}
+			if !strings.HasPrefix(mountPath, "/") || mountPath == "/" || mountPath == "/etc/substrate/ca" {
+				return nil, "", fmt.Errorf("invalid durable dir mount path %q for %q", mountPath, volName)
+			}
+			volumeMounts = append(volumeMounts, &ateapi.VolumeMount{
+				Name:      volName,
+				MountPath: mountPath,
+			})
+			volumes = append(volumes, &ateapi.Volume{
+				Name:       volName,
+				DurableDir: &ateapi.DurableDirVolumeSource{},
+			})
+		}
+	}
+
 	tpl := &ateapi.ActorTemplate{
 		Metadata: &ateapi.ResourceMetadata{
 			Atespace: cfg.Atespace,
@@ -239,16 +300,11 @@ func BuildTemplate(cfg Config, digest string) (*ateapi.ActorTemplate, string, er
 		},
 		Containers: []*ateapi.Container{
 			{
-				Name:    cfg.ContainerName,
-				Image:   image,
-				Command: append([]string(nil), cfg.ContainerCommand...),
-				Env:     envVars,
-				VolumeMounts: []*ateapi.VolumeMount{
-					{
-						Name:      "egress-mitm-ca",
-						MountPath: "/etc/substrate/ca",
-					},
-				},
+				Name:         cfg.ContainerName,
+				Image:        image,
+				Command:      append([]string(nil), cfg.ContainerCommand...),
+				Env:          envVars,
+				VolumeMounts: volumeMounts,
 				WakeupProbe: &ateapi.WakeupProbe{
 					HttpGet: &ateapi.HttpGetAction{
 						Path: "/healthz",
@@ -258,21 +314,7 @@ func BuildTemplate(cfg Config, digest string) (*ateapi.ActorTemplate, string, er
 				},
 			},
 		},
-		Volumes: []*ateapi.Volume{
-			{
-				Name: "egress-mitm-ca",
-				SystemInfo: &ateapi.SystemInfoVolumeSource{
-					DataSources: []*ateapi.SystemInfoDataSource{
-						{
-							TrustBundle: &ateapi.TrustBundleDataSource{
-								Names: []string{"egress-mitm.ate.dev"},
-								Path:  "egress-mitm.crt",
-							},
-						},
-					},
-				},
-			},
-		},
+		Volumes: volumes,
 		Resources: &ateapi.ResourceRequirements{
 			Limits: &ateapi.Resources{
 				CpuMillicores: cfg.CPUMillicores,

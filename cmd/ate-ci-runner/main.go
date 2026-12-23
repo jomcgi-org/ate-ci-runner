@@ -413,6 +413,7 @@ func runRefresh(args []string, logger *slog.Logger) error {
 		memBytes      int64
 		wakeupSec     int
 		envPairs      envSliceFlag
+		durablePairs  envSliceFlag
 	)
 	fs := flag.NewFlagSet("refresh", flag.ContinueOnError)
 	fs.StringVar(&ateEndpoint, "ate-api-endpoint", "api.ate-system.svc:443", "Substrate ate-api-server host:port")
@@ -432,6 +433,7 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	fs.StringVar(&cfg.BridgeEditor, "bridge-editor", cfg.BridgeEditor, "Principal granted editor access on atespace (optional)")
 	fs.StringVar(&commandCSV, "command", "", "Comma-separated container command override")
 	fs.Var(&envPairs, "env", "Container environment variable KEY=VALUE passed into the golden-snapshot ActorTemplate (repeatable)")
+	fs.Var(&durablePairs, "durable-dir", "Host-backed DurableDir volume mount NAME=/mount/path participating in snapshots (repeatable)")
 	fs.StringVar(&cpuStr, "cpu", "2", "Actor CPU limit as Kubernetes quantity (e.g. 500m, 2, 4)")
 	fs.StringVar(&memStr, "memory", "4Gi", "Actor memory limit as Kubernetes quantity (e.g. 512Mi, 4Gi, 8Gi)")
 	fs.Int64Var(&cpuMillis, "cpu-millicores", 0, "Deprecated: actor CPU limit in millicores (overrides --cpu if > 0)")
@@ -470,6 +472,11 @@ func runRefresh(args []string, logger *slog.Logger) error {
 		return err
 	}
 	cfg.ContainerEnv = envMap
+	durableMap, err := parseEnvPairs(durablePairs)
+	if err != nil {
+		return err
+	}
+	cfg.DurableDirs = durableMap
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
