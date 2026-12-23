@@ -34,10 +34,13 @@ type fakeControl struct {
 	createdTags      []string
 	deletedTags      []string
 	egressPolicies   map[string]*ateapi.EgressPolicy
-	tagCompleteAfter int
-	getTagCalls      map[string]int
-	resumeFailCount  int
-	resumeCalls      int
+	tagCompleteAfter      int
+	getTagCalls           map[string]int
+	actorDurableAfter     int
+	getActorCalls         map[string]int
+	createTagBeforeReady  bool
+	resumeFailCount       int
+	resumeCalls           int
 }
 
 func newFakeControl() *fakeControl {
@@ -46,6 +49,7 @@ func newFakeControl() *fakeControl {
 		actors:         make(map[string]*ateapi.Actor),
 		egressPolicies: make(map[string]*ateapi.EgressPolicy),
 		getTagCalls:    make(map[string]int),
+		getActorCalls:  make(map[string]int),
 	}
 }
 
@@ -80,6 +84,12 @@ func (f *fakeControl) GetTag(_ context.Context, req *ateapi.GetTagRequest) (*ate
 func (f *fakeControl) CreateTag(_ context.Context, req *ateapi.CreateTagRequest) (*ateapi.Tag, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.actorDurableAfter > 0 {
+		src := req.GetTag().GetSourceActor().GetName()
+		if f.getActorCalls[src] < f.actorDurableAfter {
+			f.createTagBeforeReady = true
+		}
+	}
 	name := req.GetTag().GetMetadata().GetName()
 	f.createdTags = append(f.createdTags, name)
 	tplUID := ""
@@ -164,6 +174,33 @@ func (f *fakeControl) ResumeActor(_ context.Context, _ *ateapi.ResumeActorReques
 		return nil, status.Error(codes.ResourceExhausted, "no worker has room for the actor")
 	}
 	return &ateapi.ResumeActorResponse{Resumed: true}, nil
+}
+
+func (f *fakeControl) GetActor(_ context.Context, req *ateapi.GetActorRequest) (*ateapi.Actor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := req.GetActor().GetName()
+	f.getActorCalls[name]++
+	actor, ok := f.actors[name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "actor not found")
+	}
+	if f.actorDurableAfter > 0 {
+		st := ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING
+		if f.getActorCalls[name] >= f.actorDurableAfter {
+			st = ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+		}
+		actor.Status = &ateapi.ActorStatus{
+			LastAssignedGeneration: 2,
+			Snapshots: []*ateapi.Snapshot{
+				{
+					Generation:      2,
+					DurableSnapshot: &ateapi.SnapshotStorage{State: st},
+				},
+			},
+		}
+	}
+	return actor, nil
 }
 
 func (f *fakeControl) SuspendActor(_ context.Context, req *ateapi.SuspendActorRequest) (*ateapi.SuspendActorResponse, error) {
@@ -502,5 +539,52 @@ func TestResumeActorRetriesResourceExhausted(t *testing.T) {
 	if res.Generation != 1 || fake.resumeCalls != 4 {
 		// 2 failed + 1 succeeded maint resume + 1 verify resume = 4
 		t.Fatalf("unexpected result=%+v resumeCalls=%d", res, fake.resumeCalls)
+	}
+}
+
+func TestReconcileWaitsForAsyncDurableUploadBeforeCreateTag(t *testing.T) {
+	baseTime := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	fake := newFakeControl()
+	fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", baseTime)}
+	fake.actorDurableAfter = 3
+
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/warm":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"status":"succeeded"}`))
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"runner_started":false}`))
+		}
+	}))
+	defer router.Close()
+
+	conn := startFakeControl(t, fake)
+	cfg := DefaultConfig()
+	cfg.Atespace = "ci-runners"
+	cfg.TemplatePrefix = "ci-runner-gs-"
+	cfg.TagPrefix = "ci-runner-t-"
+	cfg.Revision = "abcdef0123456789"
+	cfg.PollInterval = time.Millisecond
+	cfg.SuspendTimeout = 2 * time.Second
+	cfg.AllowInsecure = true
+
+	rec, err := New(cfg, conn, router.URL, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := rec.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.Generation != 1 {
+		t.Fatalf("expected generation 1, got %d", res.Generation)
+	}
+	if fake.createTagBeforeReady {
+		t.Fatal("CreateTag was called before maintenance actor durable snapshot reached COMPLETED")
+	}
+	if len(fake.createdActors) == 0 || fake.getActorCalls[fake.createdActors[0].GetMetadata().GetName()] != 3 {
+		t.Fatalf("expected 3 GetActor polls before CreateTag, got %+v", fake.getActorCalls)
 	}
 }

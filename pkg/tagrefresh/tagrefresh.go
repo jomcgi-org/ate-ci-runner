@@ -611,6 +611,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		slog.Duration("warm_duration", warmDur),
 	)
 
+	suspStart := time.Now()
 	suspCtx, suspCancel := context.WithTimeout(ctx, r.cfg.SuspendTimeout)
 	_, err = r.control.SuspendActor(suspCtx, &ateapi.SuspendActorRequest{
 		Actor: maintRef,
@@ -621,6 +622,18 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 	suspCancel()
 	if err != nil {
 		return Result{}, fmt.Errorf("suspend maintenance actor %s: %w", maintActor, err)
+	}
+	r.logger.Info("maintenance actor suspended; waiting for background durable upload",
+		slog.String("actor", maintActor),
+		slog.Duration("suspend_duration", time.Since(suspStart)),
+	)
+
+	// Wait for atelet's background durable upload to reach COMPLETED before calling
+	// CreateTag. Calling CreateTag while the upload is still pending forces
+	// ate-api-server into a synchronous atelet.PromoteSnapshot RPC subject to its
+	// 5-minute server RPC deadline, whereas background uploads finish without it.
+	if err := r.waitForActorDurableSnapshot(ctx, maintRef); err != nil {
+		return Result{}, err
 	}
 
 	tagCtx, tagCancel := context.WithTimeout(ctx, r.cfg.SuspendTimeout)
@@ -917,6 +930,58 @@ func (r *Reconciler) invokeWarm(ctx context.Context, actorName, rev string) erro
 			continue
 		default:
 			return fmt.Errorf("unexpected /warm/status %q: %s", st.Status, strings.TrimSpace(string(sbody)))
+		}
+	}
+}
+
+func (r *Reconciler) waitForActorDurableSnapshot(ctx context.Context, actorRef *ateapi.ObjectRef) error {
+	start := time.Now()
+	deadline := start.Add(r.cfg.SuspendTimeout)
+	for {
+		pollCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		actor, err := r.control.GetActor(pollCtx, &ateapi.GetActorRequest{Actor: actorRef})
+		cancel()
+		if err != nil {
+			if status.Code(err) == codes.Unimplemented {
+				return nil
+			}
+			return fmt.Errorf("get actor %s while waiting for durable snapshot: %w", actorRef.GetName(), err)
+		}
+		st := actor.GetStatus()
+		snaps := st.GetSnapshots()
+		targetGen := st.GetLastAssignedGeneration()
+		if len(snaps) == 0 && targetGen == 0 {
+			return nil
+		}
+		var target *ateapi.Snapshot
+		for _, s := range snaps {
+			if targetGen > 0 && s.GetGeneration() == targetGen {
+				target = s
+				break
+			}
+			if target == nil || s.GetGeneration() > target.GetGeneration() {
+				target = s
+			}
+		}
+		if target != nil && target.GetDurableSnapshot().GetState() == ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED {
+			r.logger.Info("maintenance actor durable snapshot completed",
+				slog.String("actor", actorRef.GetName()),
+				slog.Int("generation", int(target.GetGeneration())),
+				slog.Duration("upload_wait", time.Since(start)),
+			)
+			return nil
+		}
+		if time.Now().After(deadline) {
+			state := ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_UNSPECIFIED
+			if target != nil {
+				state = target.GetDurableSnapshot().GetState()
+			}
+			return fmt.Errorf("timed out after %s waiting for actor %s durable snapshot (gen %d, state %s)", r.cfg.SuspendTimeout, actorRef.GetName(), targetGen, state)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(r.cfg.PollInterval):
 		}
 	}
 }
