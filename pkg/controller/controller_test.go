@@ -45,6 +45,7 @@ type fakeRuntime struct {
 	activeList map[string]substrate.ActorInfo
 	exitedList []substrate.ActorInfo
 	extActive  int
+	busyPods   map[string]struct{}
 	onSpawn    func(name string)
 }
 
@@ -75,10 +76,15 @@ func (r *fakeRuntime) DeleteRunner(_ context.Context, actorName, _ string) error
 	return nil
 }
 
-func (r *fakeRuntime) ListActiveRunners(context.Context) (map[string]substrate.ActorInfo, []substrate.ActorInfo, int, error) {
+func (r *fakeRuntime) ListActiveRunners(context.Context) (substrate.ClusterState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.activeList, r.exitedList, r.extActive, nil
+	return substrate.ClusterState{
+		Active:         r.activeList,
+		Exited:         r.exitedList,
+		ExternalActive: r.extActive,
+		BusyWorkerPods: r.busyPods,
+	}, nil
 }
 
 func TestControllerScaleUpCompletionAndDeleteRetry(t *testing.T) {
@@ -205,5 +211,49 @@ func TestControllerPoolDemandIncludesExternalMaintenanceActors(t *testing.T) {
 	}
 	if gotActors != 1 {
 		t.Fatalf("expected worker_pool_demand{source=actors}=1 for active external maintenance actor, got %v", gotActors)
+	}
+}
+
+type fakePodProtector struct {
+	mu    sync.Mutex
+	calls []map[string]struct{}
+}
+
+func (f *fakePodProtector) ProtectBusyWorkers(_ context.Context, busyPods map[string]struct{}) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := make(map[string]struct{}, len(busyPods))
+	for k := range busyPods {
+		cp[k] = struct{}{}
+	}
+	f.calls = append(f.calls, cp)
+	return nil
+}
+
+func TestControllerReapProtectsBusyWorkerPods(t *testing.T) {
+	prov := &fakeProvider{}
+	rt := &fakeRuntime{
+		seed:      "ci-runner-gs-1",
+		extActive: 1,
+		busyPods: map[string]struct{}{
+			"bazel-rbe-abc": {},
+		},
+	}
+	prot := &fakePodProtector{}
+	ctrl := New(Config{
+		MinRunners:       0,
+		MaxRunners:       4,
+		RunnersPerWorker: 1,
+		ActorPrefix:      "ci-runner-",
+		PodProtector:     prot,
+	}, prov, rt, NewMetrics("ns", "pool"), nil)
+
+	ctrl.Reap(context.Background())
+
+	if len(prot.calls) != 1 {
+		t.Fatalf("expected 1 ProtectBusyWorkers call, got %d", len(prot.calls))
+	}
+	if _, ok := prot.calls[0]["bazel-rbe-abc"]; !ok {
+		t.Fatalf("expected bazel-rbe-abc in protected pods, got %+v", prot.calls[0])
 	}
 }

@@ -116,6 +116,12 @@ rbe:
 # are merged automatically alongside the auto-derived cpu and memory limits.
 workerPool:
   enabled: false
+  # When true, the controller annotates WorkerPool pods with
+  # controller.kubernetes.io/pod-deletion-cost ("1" busy, "0" idle) on every reap
+  # sweep so HPA/KEDA scale-downs evict idle workers before active runners or
+  # tagRefresh maintenance actors. Creates a Role/RoleBinding scoped to
+  # workerPool.namespace (pods: get, list, patch) and allows kube-apiserver egress.
+  protectBusyPods: false
   namespace: substrate-ci-runners
   createNamespace: true
   name: ci-runners

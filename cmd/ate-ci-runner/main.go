@@ -18,6 +18,7 @@ import (
 
 	"github.com/jomcgi-org/ate-ci-runner/pkg/agent"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/controller"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/k8s"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/webhook"
@@ -123,6 +124,10 @@ func runServe(args []string, logger *slog.Logger) error {
 		reapInterval     = fs.Duration("reap-interval", 30*time.Second, "Interval between background exited-actor sweeps")
 		spawnTimeout     = fs.Duration("spawn-timeout", 60*time.Second, "Per-runner spawn timeout")
 		deleteOnShutdown = fs.Bool("delete-on-shutdown", false, "Delete running runner actors when the controller exits (default false to keep active CI jobs running across rollouts)")
+		protectBusyPods  = fs.Bool("protect-busy-pods", false, "Annotate busy WorkerPool pods with controller.kubernetes.io/pod-deletion-cost=1 so HPA/KEDA scale-downs evict idle workers first")
+		k8sAPIURL        = fs.String("k8s-api-url", "", "Optional Kubernetes API server base URL for --protect-busy-pods (defaults to in-cluster KUBERNETES_SERVICE_HOST:PORT)")
+		k8sTokenFile     = fs.String("k8s-token-file", "/var/run/k8s/token", "Projected Kubernetes ServiceAccount token file for --protect-busy-pods")
+		k8sCAFile        = fs.String("k8s-ca-file", "/var/run/k8s/ca.crt", "Kubernetes API server CA bundle PEM path for --protect-busy-pods")
 		extraEnvPairs    envSliceFlag
 	)
 	fs.Var(&extraEnvPairs, "extra-env", "Additional non-secret KEY=VALUE env var injected into runner /dispatch payloads (repeatable)")
@@ -214,20 +219,41 @@ func runServe(args []string, logger *slog.Logger) error {
 	defer conn.Close()
 
 	rt, err := substrate.NewClient(conn, *routerURL, tlsSrc.Config(*routerServerName, true), substrate.ClientConfig{
-		Atespace:     *atespace,
-		TemplatePref: *templatePrefix,
-		TagPrefix:    *tagPrefix,
-		ActorPrefix:  *actorPrefix,
-		DispatchMode: substrate.DispatchMode(*dispatchMode),
-		HTTPEgress:   egressCfg.HTTPRules,
-		HTTPSEgress:  egressCfg.HTTPSRules,
-		TLSHosts:     tlsHosts,
-		ExtraEnv:     extraEnv,
-		RBEEndpoint:  qualifiedRBE,
-		RBEInstance:  *rbeInstance,
+		Atespace:      *atespace,
+		TemplatePref:  *templatePrefix,
+		TagPrefix:     *tagPrefix,
+		ActorPrefix:   *actorPrefix,
+		PoolNamespace: *poolNamespace,
+		PoolName:      *poolName,
+		DispatchMode:  substrate.DispatchMode(*dispatchMode),
+		HTTPEgress:    egressCfg.HTTPRules,
+		HTTPSEgress:   egressCfg.HTTPSRules,
+		TLSHosts:      tlsHosts,
+		ExtraEnv:      extraEnv,
+		RBEEndpoint:   qualifiedRBE,
+		RBEInstance:   *rbeInstance,
 	}, logger.With("component", "substrate"))
 	if err != nil {
 		return fmt.Errorf("create substrate client: %w", err)
+	}
+
+	var podProtector controller.PodProtector
+	if *protectBusyPods {
+		p, err := k8s.NewPodProtector(k8s.PodProtectorConfig{
+			APIBaseURL: *k8sAPIURL,
+			Namespace:  *poolNamespace,
+			PoolName:   *poolName,
+			TokenFile:  *k8sTokenFile,
+			CAFile:     *k8sCAFile,
+		})
+		if err != nil {
+			return fmt.Errorf("create pod protector: %w", err)
+		}
+		podProtector = p
+		logger.Info("enabled busy worker pod deletion-cost protection",
+			slog.String("pool_namespace", *poolNamespace),
+			slog.String("pool_name", *poolName),
+		)
 	}
 
 	ctrl := controller.New(controller.Config{
@@ -237,6 +263,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		ActorPrefix:      *actorPrefix,
 		SpawnTimeout:     *spawnTimeout,
 		DeleteOnShutdown: *deleteOnShutdown,
+		PodProtector:     podProtector,
 	}, prov, rt, metrics, logger.With("component", "controller"))
 	defer func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

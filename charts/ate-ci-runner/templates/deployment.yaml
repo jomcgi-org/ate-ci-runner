@@ -117,6 +117,11 @@ spec:
             {{- if .Values.runners.deleteOnShutdown }}
             - --delete-on-shutdown=true
             {{- end }}
+            {{- if .Values.workerPool.protectBusyPods }}
+            - --protect-busy-pods=true
+            - --k8s-token-file=/var/run/k8s/token
+            - --k8s-ca-file=/var/run/k8s/ca.crt
+            {{- end }}
           ports:
             - name: metrics
               containerPort: {{ int .Values.metrics.port }}
@@ -162,6 +167,11 @@ spec:
             - name: router-ca
               mountPath: /var/run/router-ca
               readOnly: true
+            {{- if .Values.workerPool.protectBusyPods }}
+            - name: k8s-api-token
+              mountPath: /var/run/k8s
+              readOnly: true
+            {{- end }}
       volumes:
         - name: ci-secret
           secret:
@@ -193,3 +203,16 @@ spec:
                     matchLabels:
                       podcert.ate.dev/canarying: live
                   path: trust-bundle.pem
+        {{- if .Values.workerPool.protectBusyPods }}
+        - name: k8s-api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+        {{- end }}

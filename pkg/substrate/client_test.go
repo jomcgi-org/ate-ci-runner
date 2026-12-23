@@ -479,3 +479,89 @@ func TestActiveSeedSelectsNewestCompletedSameTemplateTag(t *testing.T) {
 		t.Fatalf("want source tag ci-runner-t-2-bbbb-2, got %q", seed.SourceTag)
 	}
 }
+
+func TestListActiveRunnersTracksBusyWorkerPods(t *testing.T) {
+	now := time.Now()
+	fake := &fakeControl{
+		actors: []*ateapi.Actor{
+			// Active runner on target pool.
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-1", Uid: "u1", CreateTime: timestamppb.New(now)},
+				Status: &ateapi.ActorStatus{
+					State: ateapi.ActorState_ACTOR_STATE_RUNNING,
+					WorkerAssignment: &ateapi.WorkerAssignment{
+						WorkerNamespace: "substrate-ci",
+						WorkerPool:      "ci-runners",
+						WorkerPod:       "ci-runners-pod-a",
+					},
+				},
+			},
+			// External maintenance actor suspending on target pool (must stay protected).
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "tag-refresh-1", Uid: "u2", CreateTime: timestamppb.New(now)},
+				Status: &ateapi.ActorStatus{
+					State: ateapi.ActorState_ACTOR_STATE_SUSPENDING,
+					WorkerAssignment: &ateapi.WorkerAssignment{
+						WorkerNamespace: "substrate-ci",
+						WorkerPool:      "ci-runners",
+						WorkerPod:       "ci-runners-pod-b",
+					},
+				},
+			},
+			// Crashed runner (must NOT be protected).
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-crashed", Uid: "u3", CreateTime: timestamppb.New(now)},
+				Status: &ateapi.ActorStatus{
+					State: ateapi.ActorState_ACTOR_STATE_CRASHED,
+					WorkerAssignment: &ateapi.WorkerAssignment{
+						WorkerNamespace: "substrate-ci",
+						WorkerPool:      "ci-runners",
+						WorkerPod:       "ci-runners-pod-c",
+					},
+				},
+			},
+			// Active actor on a different pool (filtered out).
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-other", Uid: "u4", CreateTime: timestamppb.New(now)},
+				Status: &ateapi.ActorStatus{
+					State: ateapi.ActorState_ACTOR_STATE_RUNNING,
+					WorkerAssignment: &ateapi.WorkerAssignment{
+						WorkerNamespace: "substrate-other",
+						WorkerPool:      "other-pool",
+						WorkerPod:       "other-pod-d",
+					},
+				},
+			},
+		},
+	}
+
+	conn := startFakeControl(t, fake)
+	client, err := NewClient(conn, "http://unused", nil, ClientConfig{
+		Atespace:            "ci-runners",
+		TemplatePref:        "ci-runner-gs-",
+		ActorPrefix:         "ci-runner-",
+		PoolNamespace:       "substrate-ci",
+		PoolName:            "ci-runners",
+		AllowInsecureRouter: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := client.ListActiveRunners(context.Background())
+	if err != nil {
+		t.Fatalf("ListActiveRunners: %v", err)
+	}
+	if len(state.Active) != 2 || len(state.Exited) != 1 || state.ExternalActive != 1 {
+		t.Fatalf("unexpected counts: active=%d exited=%d ext=%d", len(state.Active), len(state.Exited), state.ExternalActive)
+	}
+	if len(state.BusyWorkerPods) != 2 {
+		t.Fatalf("expected 2 busy worker pods, got %+v", state.BusyWorkerPods)
+	}
+	if _, ok := state.BusyWorkerPods["ci-runners-pod-a"]; !ok {
+		t.Fatalf("missing ci-runners-pod-a in %+v", state.BusyWorkerPods)
+	}
+	if _, ok := state.BusyWorkerPods["ci-runners-pod-b"]; !ok {
+		t.Fatalf("missing ci-runners-pod-b in %+v", state.BusyWorkerPods)
+	}
+}

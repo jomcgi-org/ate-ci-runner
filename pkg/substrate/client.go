@@ -60,12 +60,22 @@ type SeedRef struct {
 	SourceTag    string
 }
 
+// ClusterState summarizes active runner actors, exited runner actors, active
+// non-runner actors (e.g. tagRefresh maintenance actors), and the set of WorkerPool
+// pods currently hosting active actors.
+type ClusterState struct {
+	Active         map[string]ActorInfo
+	Exited         []ActorInfo
+	ExternalActive int
+	BusyWorkerPods map[string]struct{}
+}
+
 // Runtime is the subset of Agent Substrate control + router operations used by the controller.
 type Runtime interface {
 	ActiveSeed(ctx context.Context) (SeedRef, error)
 	SpawnRunner(ctx context.Context, actorName string, seed SeedRef, bootstrap provider.Bootstrap) (SpawnResult, error)
 	DeleteRunner(ctx context.Context, actorName, uid string) error
-	ListActiveRunners(ctx context.Context) (active map[string]ActorInfo, exited []ActorInfo, externalActive int, err error)
+	ListActiveRunners(ctx context.Context) (ClusterState, error)
 }
 
 // ClientConfig configures Client.
@@ -74,6 +84,8 @@ type ClientConfig struct {
 	TemplatePref        string
 	TagPrefix           string
 	ActorPrefix         string
+	PoolNamespace       string
+	PoolName            string
 	DispatchMode        DispatchMode
 	HTTPEgress          []HTTPEgressRule
 	HTTPSEgress         []HTTPSEgressRule
@@ -511,18 +523,36 @@ func (c *Client) DeleteRunner(ctx context.Context, actorName, uid string) error 
 }
 
 // ListActiveRunners returns runner actors matching ActorPrefix split into active
-// (RESUMING/RUNNING) and exited (CRASHED/SUSPENDED), plus a count of active non-runner
-// actors in the same atespace (such as tagRefresh maintenance or golden-snapshot actors)
-// so WorkerPool autoscalers account for maintenance capacity and do not scale down pods
-// out from under active maintenance actors.
-func (c *Client) ListActiveRunners(ctx context.Context) (map[string]ActorInfo, []ActorInfo, int, error) {
+// (RESUMING/RUNNING/SUSPENDING) and exited (CRASHED/SUSPENDED), a count of active
+// non-runner actors in the same atespace (such as tagRefresh maintenance or
+// golden-snapshot actors), and the set of WorkerPool pod names currently assigned
+// to active actors so scale-downs prefer idle worker pods.
+func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 	actors, err := c.listAllActors(ctx)
 	if err != nil {
-		return nil, nil, 0, err
+		return ClusterState{}, err
 	}
-	active := make(map[string]ActorInfo)
-	var exited []ActorInfo
-	var externalActive int
+	res := ClusterState{
+		Active:         make(map[string]ActorInfo),
+		BusyWorkerPods: make(map[string]struct{}),
+	}
+	recordBusyPod := func(actor *ateapi.Actor) {
+		wa := actor.GetStatus().GetWorkerAssignment()
+		if wa == nil {
+			return
+		}
+		pod := strings.TrimSpace(wa.GetWorkerPod())
+		if pod == "" {
+			return
+		}
+		if c.cfg.PoolNamespace != "" && wa.GetWorkerNamespace() != "" && wa.GetWorkerNamespace() != c.cfg.PoolNamespace {
+			return
+		}
+		if c.cfg.PoolName != "" && wa.GetWorkerPool() != "" && wa.GetWorkerPool() != c.cfg.PoolName {
+			return
+		}
+		res.BusyWorkerPods[pod] = struct{}{}
+	}
 	now := time.Now()
 	for _, actor := range actors {
 		meta := actor.GetMetadata()
@@ -543,10 +573,12 @@ func (c *Client) ListActiveRunners(ctx context.Context) (map[string]ActorInfo, [
 			case ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_UNSPECIFIED:
 				created := meta.GetCreateTime().AsTime()
 				if !created.IsZero() && now.Sub(created) < 10*time.Minute {
-					externalActive++
+					res.ExternalActive++
+					recordBusyPod(actor)
 				}
 			default:
-				externalActive++
+				res.ExternalActive++
+				recordBusyPod(actor)
 			}
 			continue
 		}
@@ -557,12 +589,13 @@ func (c *Client) ListActiveRunners(ctx context.Context) (map[string]ActorInfo, [
 		}
 		if state == ateapi.ActorState_ACTOR_STATE_CRASHED ||
 			state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
-			exited = append(exited, info)
+			res.Exited = append(res.Exited, info)
 			continue
 		}
-		active[name] = info
+		res.Active[name] = info
+		recordBusyPod(actor)
 	}
-	return active, exited, externalActive, nil
+	return res, nil
 }
 
 var _ Runtime = (*Client)(nil)

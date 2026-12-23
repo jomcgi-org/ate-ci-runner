@@ -17,6 +17,12 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 )
 
+// PodProtector marks WorkerPool pods hosting active actors with a higher Kubernetes
+// pod-deletion-cost annotation so HPA/KEDA scale-downs evict idle workers first.
+type PodProtector interface {
+	ProtectBusyWorkers(ctx context.Context, busyPods map[string]struct{}) error
+}
+
 // Config configures the provider-agnostic runner controller.
 type Config struct {
 	MinRunners       int
@@ -30,6 +36,8 @@ type Config struct {
 	// SuspendedGracePeriod prevents reaping an untracked SUSPENDED actor that may have been
 	// created seconds ago before ResumeActor completed.
 	SuspendedGracePeriod time.Duration
+	// PodProtector optionally annotates busy WorkerPool pods with controller.kubernetes.io/pod-deletion-cost.
+	PodProtector PodProtector
 }
 
 type runnerState int
@@ -64,6 +72,7 @@ type Controller struct {
 	suspendedGracePeriod time.Duration
 	provider             provider.Provider
 	runtime              substrate.Runtime
+	podProtector         PodProtector
 	metrics              *Metrics
 	logger               *slog.Logger
 }
@@ -102,6 +111,7 @@ func New(
 		suspendedGracePeriod: cfg.SuspendedGracePeriod,
 		provider:             prov,
 		runtime:              rt,
+		podProtector:         cfg.PodProtector,
 		metrics:              metrics,
 		logger:               logger,
 	}
@@ -411,10 +421,19 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 // created before the sweep began, and retries unsatisfied level-triggered demand.
 func (c *Controller) Reap(ctx context.Context) {
 	sweepStart := time.Now()
-	activeOnCluster, exited, externalActive, err := c.runtime.ListActiveRunners(ctx)
+	clusterState, err := c.runtime.ListActiveRunners(ctx)
 	if err != nil {
 		c.logger.Warn("reap list actors failed", slog.String("error", err.Error()))
 		return
+	}
+	activeOnCluster := clusterState.Active
+	exited := clusterState.Exited
+	externalActive := clusterState.ExternalActive
+
+	if c.podProtector != nil {
+		if err := c.podProtector.ProtectBusyWorkers(ctx, clusterState.BusyWorkerPods); err != nil {
+			c.logger.Warn("protect busy worker pods failed", slog.String("error", err.Error()))
+		}
 	}
 
 	// Retry any pending stateDeleting records first.
