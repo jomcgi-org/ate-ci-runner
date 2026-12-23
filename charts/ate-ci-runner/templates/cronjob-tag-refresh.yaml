@@ -19,7 +19,7 @@ automountServiceAccountToken: {{ .Values.tagRefresh.automountServiceAccountToken
 ---
 {{- end }}
 # Incremental Substrate Tag refresher: maintains warm same-template snapshot tags
-# via an isolated maintenance actor (POST /warm -> SuspendActor(SYNC) -> CreateTag -> verify).
+# via an isolated maintenance actor (POST /warm -> SuspendActor(ASYNC) -> CreateTag -> verify).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -131,6 +131,15 @@ spec:
                 {{- end }}
                 {{- if .Values.tagRefresh.skipVerify }}
                 - --skip-verify=true
+                {{- end }}
+                {{- if and .Values.tagRefresh.preflight .Values.tagRefresh.preflight.prometheusUrl }}
+                - {{ printf "--preflight-prom-url=%s" .Values.tagRefresh.preflight.prometheusUrl | quote }}
+                {{- if .Values.tagRefresh.preflight.timeout }}
+                - {{ printf "--preflight-timeout=%s" .Values.tagRefresh.preflight.timeout | quote }}
+                {{- end }}
+                {{- range .Values.tagRefresh.preflight.checks }}
+                - {{ printf "--preflight-check=%s=%v:%s" .name .minValue .query | quote }}
+                {{- end }}
                 {{- end }}
               resources:
                 requests:

@@ -245,6 +245,9 @@ spec:
         - port: 443
           protocol: TCP
     {{- end }}
+    {{- with .Values.networkPolicy.kubernetes.tagRefreshExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 {{- end }}
 {{- if .Values.seedBuilder.enabled }}
 ---
@@ -271,65 +274,6 @@ spec:
         - port: 53
           protocol: UDP
         - port: 53
-          protocol: TCP
-    {{- with .Values.networkPolicy.kubernetes.egressHttpsCIDRs }}
-    - to:
-        {{- range . }}
-        - ipBlock:
-            {{- toYaml . | nindent 12 }}
-        {{- end }}
-      ports:
-        - port: 443
-          protocol: TCP
-    {{- end }}
-{{- end }}
-{{- if .Values.tagRefresh.enabled }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ include "ate-ci-runner.fullname" . }}-tag-refresh
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "ate-ci-runner.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: tag-refresh
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              {{- toYaml .Values.networkPolicy.kubernetes.dnsNamespaceLabels | nindent 14 }}
-      ports:
-        - port: 53
-          protocol: UDP
-        - port: 53
-          protocol: TCP
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ $substrateNS | quote }}
-          podSelector:
-            matchLabels:
-              app: ate-api-server
-      ports:
-        - port: 443
-          protocol: TCP
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ $substrateNS | quote }}
-          podSelector:
-            matchLabels:
-              app: atenet-router
-      ports:
-        - port: 443
-          protocol: TCP
-        - port: 8443
           protocol: TCP
     {{- with .Values.networkPolicy.kubernetes.egressHttpsCIDRs }}
     - to:
@@ -658,6 +602,9 @@ spec:
         - ports:
             - port: "443"
               protocol: TCP
+    {{- with .Values.networkPolicy.cilium.tagRefreshExtraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 {{- end }}
 {{- if .Values.seedBuilder.enabled }}
 ---

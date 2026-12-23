@@ -93,6 +93,9 @@ type Config struct {
 	ScheduleTimeout  time.Duration
 	PollInterval     time.Duration
 	StalePendingAge  time.Duration
+	PreflightPromURL string
+	PreflightTimeout time.Duration
+	PreflightChecks  []PreflightCheck
 	AllowInsecure    bool // only for local httptest unit tests
 }
 
@@ -114,6 +117,7 @@ func DefaultConfig() Config {
 		ScheduleTimeout:  5 * time.Minute,
 		PollInterval:     3 * time.Second,
 		StalePendingAge:  30 * time.Minute,
+		PreflightTimeout: 10 * time.Second,
 	}
 }
 
@@ -138,14 +142,15 @@ type RevisionResolver func(ctx context.Context) (string, error)
 
 // Reconciler drives incremental Substrate Tag snapshots on an immutable ActorTemplate.
 type Reconciler struct {
-	cfg             Config
-	control         ateapi.ControlClient
-	routerBaseURL   string
-	warmHTTPClient  *http.Client
-	checkHTTPClient *http.Client
-	resolveRevision RevisionResolver
-	nowFn           func() time.Time
-	logger          *slog.Logger
+	cfg                 Config
+	control             ateapi.ControlClient
+	routerBaseURL       string
+	warmHTTPClient      *http.Client
+	checkHTTPClient     *http.Client
+	preflightHTTPClient *http.Client
+	resolveRevision     RevisionResolver
+	nowFn               func() time.Time
+	logger              *slog.Logger
 }
 
 // New constructs a Reconciler from a gRPC ControlClient connection and mTLS router config.
@@ -207,6 +212,12 @@ func New(
 	if cfg.StalePendingAge <= 0 {
 		cfg.StalePendingAge = 30 * time.Minute
 	}
+	if cfg.PreflightTimeout <= 0 {
+		cfg.PreflightTimeout = 10 * time.Second
+	}
+	if len(cfg.PreflightChecks) > 0 && strings.TrimSpace(cfg.PreflightPromURL) == "" {
+		return nil, errors.New("--preflight-prom-url is required when --preflight-check is set")
+	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
@@ -235,6 +246,12 @@ func New(
 		checkHTTPClient: &http.Client{
 			Transport: transport,
 			Timeout:   30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		preflightHTTPClient: &http.Client{
+			Timeout: cfg.PreflightTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -503,6 +520,22 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 			Revision:     rev,
 			TotalElapsed: time.Since(totalStart),
 			PrunedTags:   pruned,
+		}, nil
+	}
+
+	if ok, reason := r.checkPreflight(ctx); !ok {
+		r.logger.Warn("preflight check failed; skipping tag refresh without starting actor",
+			slog.String("reason", reason),
+			slog.String("template", tplName),
+			slog.String("revision", rev12),
+		)
+		return Result{
+			Skipped:      true,
+			SkipReason:   reason,
+			TemplateName: tplName,
+			TemplateUID:  tplUID,
+			Revision:     rev,
+			TotalElapsed: time.Since(totalStart),
 		}, nil
 	}
 

@@ -538,6 +538,7 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 		egressHostsCSV   string
 		rbeService       string
 		extraEnvPairs    envSliceFlag
+		preflightSpecs   envSliceFlag
 	)
 	fs := flag.NewFlagSet("refresh-tag", flag.ContinueOnError)
 	fs.StringVar(&ateEndpoint, "ate-api-endpoint", "api.ate-system.svc:443", "Substrate ate-api-server host:port")
@@ -573,9 +574,12 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	fs.BoolVar(&cfg.ForceRebase, "force-rebase", false, "Force a clean rebase from the base template golden snapshot")
 	fs.BoolVar(&cfg.SkipVerify, "skip-verify", false, "Skip restore verification actor check after tag creation")
 	fs.DurationVar(&cfg.WarmTimeout, "warm-timeout", cfg.WarmTimeout, "Timeout for POST /warm execution inside maintenance actor")
-	fs.DurationVar(&cfg.SuspendTimeout, "suspend-timeout", cfg.SuspendTimeout, "Timeout for synchronous SuspendActor durable upload")
+	fs.DurationVar(&cfg.SuspendTimeout, "suspend-timeout", cfg.SuspendTimeout, "Timeout for SuspendActor checkpoint and CreateTag upload RPCs")
 	fs.DurationVar(&cfg.TagWait, "tag-wait", cfg.TagWait, "Timeout waiting for Tag durable snapshot to reach COMPLETED")
 	fs.DurationVar(&cfg.ScheduleTimeout, "schedule-timeout", cfg.ScheduleTimeout, "Timeout retrying ResumeActor while waiting for worker pool capacity")
+	fs.StringVar(&cfg.PreflightPromURL, "preflight-prom-url", "", "Optional Prometheus HTTP base URL queried by --preflight-check before starting a maintenance actor")
+	fs.DurationVar(&cfg.PreflightTimeout, "preflight-timeout", cfg.PreflightTimeout, "Timeout for Prometheus pre-flight headroom checks")
+	fs.Var(&preflightSpecs, "preflight-check", "Optional Prometheus pre-flight guard formatted as NAME=MIN_VALUE:PROMQL (repeatable); fails closed without starting an actor")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -585,6 +589,14 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 		return err
 	}
 	cfg.ExtraEnv = extraEnv
+
+	for _, spec := range preflightSpecs {
+		chk, err := tagrefresh.ParsePreflightCheck(spec)
+		if err != nil {
+			return err
+		}
+		cfg.PreflightChecks = append(cfg.PreflightChecks, chk)
+	}
 
 	egressCfg, err := loadEgressConfig(egressConfigFile, splitCSV(egressPresetsCSV), splitCSV(egressHostsCSV), rbeService)
 	if err != nil {
