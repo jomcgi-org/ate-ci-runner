@@ -611,7 +611,8 @@ func TestListActiveRunnersSurfacesDeletingRunnersForReap(t *testing.T) {
 				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-deltime", Uid: "u-del-2", CreateTime: timestamppb.New(now), DeleteTime: timestamppb.New(now)},
 				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_RUNNING},
 			},
-			// External actor in DELETING must not be reaped or counted as ExternalActive.
+			// Maintenance actor stuck in DELETING after a timed-out cleanup must
+			// also be retried by the reaper without counting as ExternalActive.
 			{
 				Metadata: &ateapi.ResourceMetadata{Name: "tag-refresh-deleting", Uid: "u-ext-del", CreateTime: timestamppb.New(now)},
 				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING},
@@ -637,12 +638,12 @@ func TestListActiveRunnersSurfacesDeletingRunnersForReap(t *testing.T) {
 	if len(state.Active) != 0 || state.ExternalActive != 0 {
 		t.Fatalf("expected no active/external actors, got active=%d ext=%d", len(state.Active), state.ExternalActive)
 	}
-	if len(state.Exited) != 2 {
-		t.Fatalf("expected 2 deleting runners in Exited, got %+v", state.Exited)
+	if len(state.Exited) != 3 {
+		t.Fatalf("expected 3 deleting actors in Exited, got %+v", state.Exited)
 	}
 	for _, info := range state.Exited {
 		if !info.CreateTime.IsZero() {
-			t.Fatalf("deleting runner %s must have zero CreateTime to bypass suspended grace period", info.Name)
+			t.Fatalf("deleting actor %s must have zero CreateTime to bypass suspended grace period", info.Name)
 		}
 	}
 }
