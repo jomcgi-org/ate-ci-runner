@@ -159,11 +159,38 @@ func TestControllerReapAdoptsExistingActorsAndRetriesResourceExhausted(t *testin
 		spawnErr:   status.Error(codes.ResourceExhausted, "pool full"),
 		activeList: map[string]substrate.ActorInfo{"ci-runner-adopted": {Name: "ci-runner-adopted", UID: "uid-adopted"}},
 	}
-	ctrl := New(Config{MaxRunners: 4, RunnersPerWorker: 2, ActorPrefix: "ci-runner-"}, prov, rt, nil, nil)
+	metrics := NewMetrics("ns", "pool")
+	ctrl := New(Config{MaxRunners: 4, RunnersPerWorker: 2, ActorPrefix: "ci-runner-"}, prov, rt, metrics, nil)
 
 	assigned := 2
 	if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err != nil {
 		t.Fatalf("ResourceExhausted should return nil, got %v", err)
+	}
+
+	mfs, err := metrics.registry.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	var atCap, spawnErr float64
+	for _, mf := range mfs {
+		if mf.GetName() != "ate_ci_runner_spawns_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "result" {
+					switch lp.GetValue() {
+					case "at_capacity":
+						atCap = m.GetCounter().GetValue()
+					case "spawn_error":
+						spawnErr = m.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+	}
+	if atCap != 1 || spawnErr != 0 {
+		t.Fatalf("ResourceExhausted should record at_capacity=1 spawn_error=0, got at_capacity=%v spawn_error=%v", atCap, spawnErr)
 	}
 
 	// Clear ResourceExhausted and run Reap: should adopt existing actor AND spawn the remaining 1 (H6 + H12).

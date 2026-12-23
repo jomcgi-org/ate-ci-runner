@@ -388,7 +388,11 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 
 	res, err := c.runtime.SpawnRunner(spawnCtx, name, seed, bootstrap)
 	if err != nil {
-		c.metrics.spawnsTotal.WithLabelValues("spawn_error").Inc()
+		if isResourceExhausted(err) {
+			c.metrics.spawnsTotal.WithLabelValues("at_capacity").Inc()
+		} else {
+			c.metrics.spawnsTotal.WithLabelValues("spawn_error").Inc()
+		}
 		return fmt.Errorf("spawn runner %s from %s: %w", name, seed.TemplateName, err)
 	}
 
