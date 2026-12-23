@@ -351,6 +351,37 @@ func TestEgressPolicyActorJWTAndExtraEnv(t *testing.T) {
 	}
 }
 
+func TestBuildEgressPolicyExcludesHTTPS443HostsFromTLSPassthrough(t *testing.T) {
+	pol := BuildEgressPolicy(
+		"bazel-rbe",
+		nil,
+		[]HTTPSEgressRule{
+			{
+				Hostnames: []string{"ghcr.io"},
+				Effects: &HTTPEgressEffects{
+					ReplaceHeaders: []CredentialHeaderConfig{
+						{
+							Header:        "Authorization",
+							Prefix:        "Basic ",
+							CredentialURI: "ate-secret://k8s.io/default/bazel-rbe/ghcr-ro/auth",
+						},
+					},
+				},
+			},
+		},
+		[]string{"ghcr.io", "github.com"},
+	)
+	if len(pol.Rules) != 2 {
+		t.Fatalf("expected 2 rules (https + tls passthrough), got %d", len(pol.Rules))
+	}
+	if got := pol.Rules[0].GetHttps().GetHostnames(); len(got) != 1 || got[0] != "ghcr.io" {
+		t.Fatalf("unexpected https hostnames: %v", got)
+	}
+	if got := pol.Rules[1].GetTlsPassthrough().GetHostnames(); len(got) != 1 || got[0] != "github.com" {
+		t.Fatalf("expected ghcr.io to be stripped from tls passthrough, got %v", got)
+	}
+}
+
 func TestActiveSeedTemplateFallsBackToNonGoldenTemplate(t *testing.T) {
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	fake := &fakeControl{

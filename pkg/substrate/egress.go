@@ -252,9 +252,13 @@ func qualifyHosts(hosts []string, clusterDomain string) []string {
 }
 
 // BuildEgressPolicy constructs the per-actor Substrate EgressPolicy from resolved HTTP,
-// intercepted HTTPS, and TLS-passthrough rules.
+// intercepted HTTPS, and TLS-passthrough rules. Any hostname intercepted by an HTTPS rule
+// on port 443 is automatically omitted from the TLS-passthrough list so presets such as
+// oci-registries can be combined with an HTTPS credential-injection rule for ghcr.io
+// without emitting conflicting rules on port 443.
 func BuildEgressPolicy(atespace string, httpRules []HTTPEgressRule, httpsRules []HTTPSEgressRule, tlsHosts []string) *ateapi.EgressPolicy {
 	rules := make([]*ateapi.EgressRule, 0, len(httpRules)+len(httpsRules)+1)
+	https443 := make(map[string]struct{})
 	for _, hr := range httpRules {
 		if len(hr.Hostnames) == 0 || len(hr.Ports) == 0 {
 			continue
@@ -275,6 +279,11 @@ func BuildEgressPolicy(atespace string, httpRules []HTTPEgressRule, httpsRules [
 		if len(ports) == 0 {
 			ports = []int32{443}
 		}
+		if slices.Contains(ports, 443) {
+			for _, h := range sr.Hostnames {
+				https443[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
+			}
+		}
 		rules = append(rules, &ateapi.EgressRule{
 			Https: &ateapi.HttpsRule{
 				Hostnames: append([]string(nil), sr.Hostnames...),
@@ -284,12 +293,21 @@ func BuildEgressPolicy(atespace string, httpRules []HTTPEgressRule, httpsRules [
 		})
 	}
 	if len(tlsHosts) > 0 {
-		rules = append(rules, &ateapi.EgressRule{
-			TlsPassthrough: &ateapi.TlsPassthroughRule{
-				Hostnames: append([]string(nil), tlsHosts...),
-				Ports:     &ateapi.Ports{Numbers: []int32{443}},
-			},
-		})
+		filtered := make([]string, 0, len(tlsHosts))
+		for _, h := range tlsHosts {
+			if _, intercepted := https443[strings.ToLower(strings.TrimSpace(h))]; intercepted {
+				continue
+			}
+			filtered = append(filtered, h)
+		}
+		if len(filtered) > 0 {
+			rules = append(rules, &ateapi.EgressRule{
+				TlsPassthrough: &ateapi.TlsPassthroughRule{
+					Hostnames: filtered,
+					Ports:     &ateapi.Ports{Numbers: []int32{443}},
+				},
+			})
+		}
 	}
 	return &ateapi.EgressPolicy{
 		Metadata: &ateapi.ResourceMetadata{
