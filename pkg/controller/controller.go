@@ -245,7 +245,7 @@ func (c *Controller) reconcileLevelDemand(ctx context.Context, assignedJobs int)
 	c.mu.Lock()
 	c.hasLevelDemand = true
 	c.levelAssignedJobs = max(0, assignedJobs)
-	desired := min(c.maxRunners, c.minRunners+c.levelAssignedJobs)
+	desired := min(c.effectiveMaxRunnersLocked(), c.minRunners+c.levelAssignedJobs)
 	current := c.nonDeletingCountLocked()
 	c.publishMetricsLocked()
 	c.mu.Unlock()
@@ -298,10 +298,14 @@ func (c *Controller) nonDeletingCountLocked() int {
 	return n
 }
 
+func (c *Controller) effectiveMaxRunnersLocked() int {
+	return max(0, c.maxRunners-c.externalActive)
+}
+
 func (c *Controller) desiredCountLocked() int {
 	active := c.nonDeletingCountLocked()
 	if c.hasLevelDemand {
-		return max(active, min(c.maxRunners, c.minRunners+c.levelAssignedJobs))
+		return max(active, min(c.effectiveMaxRunnersLocked(), c.minRunners+c.levelAssignedJobs))
 	}
 	return active
 }
@@ -345,7 +349,7 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 
 	// Reserve capacity & runner name BEFORE any remote calls (fixes H5 & H6 races).
 	c.mu.Lock()
-	if c.nonDeletingCountLocked() >= c.maxRunners {
+	if c.nonDeletingCountLocked() >= c.effectiveMaxRunnersLocked() {
 		c.mu.Unlock()
 		return provider.ErrAtCapacity
 	}

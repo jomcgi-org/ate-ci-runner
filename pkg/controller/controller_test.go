@@ -322,3 +322,46 @@ func TestControllerWarmTagTimestampMetric(t *testing.T) {
 		t.Fatalf("expected warm_tag_timestamp_seconds=%d, got %v", ts.Unix(), got)
 	}
 }
+
+func TestControllerYieldsCapacityToExternalActiveActor(t *testing.T) {
+	prov := &fakeProvider{}
+	rt := &fakeRuntime{
+		seed:      "ci-runner-gs-1",
+		extActive: 1,
+	}
+	metrics := NewMetrics("ns", "pool")
+	ctrl := New(Config{
+		MinRunners:       0,
+		MaxRunners:       2,
+		RunnersPerWorker: 1,
+		ActorPrefix:      "ci-runner-",
+	}, prov, rt, metrics, nil)
+
+	// Reap discovers 1 active external actor (e.g. tag-refresh).
+	ctrl.Reap(context.Background())
+
+	// Even with 2 queued jobs, controller yields 1 slot to the external actor
+	// so tag-refresh is not starved behind a continuous PR backlog.
+	assigned := 2
+	if err := ctrl.HandleEvent(context.Background(), provider.Event{
+		AssignedJobs: &assigned,
+	}); err != nil {
+		t.Fatalf("HandleEvent level demand: %v", err)
+	}
+	if len(rt.spawned) != 1 {
+		t.Fatalf("expected 1 spawned runner while 1 external actor is active, got %d", len(rt.spawned))
+	}
+
+	// Once the external actor completes, Reap retries demand and spawns the 2nd runner.
+	rt.mu.Lock()
+	rt.extActive = 0
+	rt.activeList = map[string]substrate.ActorInfo{
+		rt.spawned[0]: {Name: rt.spawned[0], UID: "uid-" + rt.spawned[0]},
+	}
+	rt.mu.Unlock()
+	ctrl.Reap(context.Background())
+
+	if len(rt.spawned) != 2 {
+		t.Fatalf("expected 2 spawned runners after external actor cleared, got %d", len(rt.spawned))
+	}
+}

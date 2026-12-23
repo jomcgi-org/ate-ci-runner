@@ -1163,8 +1163,8 @@ func (r *Reconciler) cleanupBrokenTag(ctx context.Context, name, uid string) {
 func (r *Reconciler) resumeActorWithRetry(ctx context.Context, actorRef *ateapi.ObjectRef) error {
 	deadline := time.Now().Add(r.cfg.ScheduleTimeout)
 	retryInterval := r.cfg.PollInterval
-	if retryInterval < 10*time.Second && retryInterval >= time.Second {
-		retryInterval = 10 * time.Second
+	if retryInterval <= 0 || retryInterval > 2*time.Second {
+		retryInterval = 2 * time.Second
 	}
 	loggedWait := false
 	for {

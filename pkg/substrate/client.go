@@ -598,7 +598,7 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 				continue
 			case ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_UNSPECIFIED:
 				created := meta.GetCreateTime().AsTime()
-				if !created.IsZero() && now.Sub(created) < 10*time.Minute {
+				if !created.IsZero() && now.Sub(created) < 20*time.Minute {
 					res.ExternalActive++
 					recordBusyPod(actor)
 				}
