@@ -453,6 +453,10 @@ spec:
     {{- if .Values.workerPool.protectBusyPods }}
     - toEntities:
         - kube-apiserver
+      toPorts:
+        - ports:
+            - port: {{ default "6443" .Values.networkPolicy.cilium.kubeApiserverPort | quote }}
+              protocol: TCP
     {{- end }}
     {{- with .Values.networkPolicy.cilium.extraEgress }}
     {{- toYaml . | nindent 4 }}
