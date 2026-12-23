@@ -596,3 +596,53 @@ func TestListActiveRunnersTracksBusyWorkerPods(t *testing.T) {
 		t.Fatalf("missing ci-runners-pod-b in %+v", state.BusyWorkerPods)
 	}
 }
+
+func TestListActiveRunnersSurfacesDeletingRunnersForReap(t *testing.T) {
+	now := time.Now()
+	fake := &fakeControl{
+		actors: []*ateapi.Actor{
+			// Runner actor stuck in ACTOR_STATE_DELETING after timed-out rollback.
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-deleting", Uid: "u-del-1", CreateTime: timestamppb.New(now)},
+				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING},
+			},
+			// Runner actor with DeleteTime set while still listed.
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-deltime", Uid: "u-del-2", CreateTime: timestamppb.New(now), DeleteTime: timestamppb.New(now)},
+				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_RUNNING},
+			},
+			// External actor in DELETING must not be reaped or counted as ExternalActive.
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "tag-refresh-deleting", Uid: "u-ext-del", CreateTime: timestamppb.New(now)},
+				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING},
+			},
+		},
+	}
+
+	conn := startFakeControl(t, fake)
+	client, err := NewClient(conn, "http://unused", nil, ClientConfig{
+		Atespace:            "ci-runners",
+		TemplatePref:        "ci-runner-gs-",
+		ActorPrefix:         "ci-runner-",
+		AllowInsecureRouter: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := client.ListActiveRunners(context.Background())
+	if err != nil {
+		t.Fatalf("ListActiveRunners: %v", err)
+	}
+	if len(state.Active) != 0 || state.ExternalActive != 0 {
+		t.Fatalf("expected no active/external actors, got active=%d ext=%d", len(state.Active), state.ExternalActive)
+	}
+	if len(state.Exited) != 2 {
+		t.Fatalf("expected 2 deleting runners in Exited, got %+v", state.Exited)
+	}
+	for _, info := range state.Exited {
+		if !info.CreateTime.IsZero() {
+			t.Fatalf("deleting runner %s must have zero CreateTime to bypass suspended grace period", info.Name)
+		}
+	}
+}

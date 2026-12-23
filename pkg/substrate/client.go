@@ -549,10 +549,14 @@ func (c *Client) DeleteRunner(ctx context.Context, actorName, uid string) error 
 }
 
 // ListActiveRunners returns runner actors matching ActorPrefix split into active
-// (RESUMING/RUNNING/SUSPENDING) and exited (CRASHED/SUSPENDED), a count of active
-// non-runner actors in the same atespace (such as tagRefresh maintenance or
-// golden-snapshot actors), and the set of WorkerPool pod names currently assigned
-// to active actors so scale-downs prefer idle worker pods.
+// (RESUMING/RUNNING/SUSPENDING) and exited (CRASHED/SUSPENDED/DELETING), a count
+// of active non-runner actors in the same atespace (such as tagRefresh
+// maintenance or golden-snapshot actors), and the set of WorkerPool pod names
+// currently assigned to active actors so scale-downs prefer idle worker pods.
+//
+// Runner actors stuck in ACTOR_STATE_DELETING (or carrying a DeleteTime) are
+// returned in Exited with a zero CreateTime so the controller reaper retries
+// DeleteActor until Substrate releases the worker slot (HOME-2594).
 func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 	actors, err := c.listAllActors(ctx)
 	if err != nil {
@@ -583,11 +587,18 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 	for _, actor := range actors {
 		meta := actor.GetMetadata()
 		name := meta.GetName()
-		if meta.GetDeleteTime() != nil {
-			continue
-		}
 		state := actor.GetStatus().GetState()
-		if state == ateapi.ActorState_ACTOR_STATE_DELETING {
+		deleting := meta.GetDeleteTime() != nil || state == ateapi.ActorState_ACTOR_STATE_DELETING
+		if deleting {
+			if strings.HasPrefix(name, c.cfg.ActorPrefix) {
+				// Retry stuck DeleteActor RPCs (e.g. timed-out spawn rollback
+				// while atelet was unpacking a snapshot) without waiting for
+				// suspendedGracePeriod (HOME-2594).
+				res.Exited = append(res.Exited, ActorInfo{
+					Name: name,
+					UID:  meta.GetUid(),
+				})
+			}
 			continue
 		}
 		if !strings.HasPrefix(name, c.cfg.ActorPrefix) {
