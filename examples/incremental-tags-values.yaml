@@ -111,6 +111,14 @@ tagRefresh:
   maxBaseAge: "24h"
   warmTimeout: "20m"
   suspendTimeout: "10m"
+  # Optional fail-closed Prometheus pre-flight guard before starting an actor:
+  # preflight:
+  #   prometheusUrl: http://prometheus.monitoring.svc:9090
+  #   timeout: "10s"
+  #   checks:
+  #     - name: ate-free-bytes
+  #       minValue: 21474836480
+  #       query: min(ate_filesystem_available_bytes)
 
 networkPolicy:
   mode: cilium
