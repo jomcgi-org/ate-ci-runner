@@ -44,6 +44,7 @@ type fakeRuntime struct {
 	deleteErr  error
 	activeList map[string]substrate.ActorInfo
 	exitedList []substrate.ActorInfo
+	extActive  int
 	onSpawn    func(name string)
 }
 
@@ -74,10 +75,10 @@ func (r *fakeRuntime) DeleteRunner(_ context.Context, actorName, _ string) error
 	return nil
 }
 
-func (r *fakeRuntime) ListActiveRunners(context.Context) (map[string]substrate.ActorInfo, []substrate.ActorInfo, error) {
+func (r *fakeRuntime) ListActiveRunners(context.Context) (map[string]substrate.ActorInfo, []substrate.ActorInfo, int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.activeList, r.exitedList, nil
+	return r.activeList, r.exitedList, r.extActive, nil
 }
 
 func TestControllerScaleUpCompletionAndDeleteRetry(t *testing.T) {
@@ -164,5 +165,45 @@ func TestControllerReapAdoptsExistingActorsAndRetriesResourceExhausted(t *testin
 	ctrl.Reap(context.Background())
 	if ctrl.activeCount() != 2 {
 		t.Fatalf("expected 2 active (1 adopted + 1 retried spawn), got %d", ctrl.activeCount())
+	}
+}
+
+func TestControllerPoolDemandIncludesExternalMaintenanceActors(t *testing.T) {
+	prov := &fakeProvider{}
+	rt := &fakeRuntime{
+		seed:      "ci-runner-gs-1",
+		extActive: 1,
+	}
+	metrics := NewMetrics("ns", "pool")
+	ctrl := New(Config{
+		MinRunners:       0,
+		MaxRunners:       4,
+		RunnersPerWorker: 1,
+		ActorPrefix:      "ci-runner-",
+	}, prov, rt, metrics, nil)
+
+	// With 0 PR runners and 1 active external actor (e.g. tagRefresh), pool demand must be 1
+	// so HPA/KEDA scales up from 0 and never evicts the worker running maintenance.
+	ctrl.Reap(context.Background())
+
+	mfs, err := metrics.registry.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	gotActors := -1.0
+	for _, mf := range mfs {
+		if mf.GetName() != "ate_ci_runner_worker_pool_demand" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "source" && lp.GetValue() == "actors" {
+					gotActors = m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	if gotActors != 1 {
+		t.Fatalf("expected worker_pool_demand{source=actors}=1 for active external maintenance actor, got %v", gotActors)
 	}
 }

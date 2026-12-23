@@ -65,7 +65,7 @@ type Runtime interface {
 	ActiveSeed(ctx context.Context) (SeedRef, error)
 	SpawnRunner(ctx context.Context, actorName string, seed SeedRef, bootstrap provider.Bootstrap) (SpawnResult, error)
 	DeleteRunner(ctx context.Context, actorName, uid string) error
-	ListActiveRunners(ctx context.Context) (active map[string]ActorInfo, exited []ActorInfo, err error)
+	ListActiveRunners(ctx context.Context) (active map[string]ActorInfo, exited []ActorInfo, externalActive int, err error)
 }
 
 // ClientConfig configures Client.
@@ -511,26 +511,43 @@ func (c *Client) DeleteRunner(ctx context.Context, actorName, uid string) error 
 }
 
 // ListActiveRunners returns runner actors matching ActorPrefix split into active
-// (RESUMING/RUNNING) and exited (CRASHED/SUSPENDED). Callers must exclude newly-created
-// actors still between CreateActor and ResumeActor from reaping.
-func (c *Client) ListActiveRunners(ctx context.Context) (map[string]ActorInfo, []ActorInfo, error) {
+// (RESUMING/RUNNING) and exited (CRASHED/SUSPENDED), plus a count of active non-runner
+// actors in the same atespace (such as tagRefresh maintenance or golden-snapshot actors)
+// so WorkerPool autoscalers account for maintenance capacity and do not scale down pods
+// out from under active maintenance actors.
+func (c *Client) ListActiveRunners(ctx context.Context) (map[string]ActorInfo, []ActorInfo, int, error) {
 	actors, err := c.listAllActors(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	active := make(map[string]ActorInfo)
 	var exited []ActorInfo
+	var externalActive int
+	now := time.Now()
 	for _, actor := range actors {
 		meta := actor.GetMetadata()
 		name := meta.GetName()
-		if !strings.HasPrefix(name, c.cfg.ActorPrefix) {
-			continue
-		}
 		if meta.GetDeleteTime() != nil {
 			continue
 		}
 		state := actor.GetStatus().GetState()
 		if state == ateapi.ActorState_ACTOR_STATE_DELETING {
+			continue
+		}
+		if !strings.HasPrefix(name, c.cfg.ActorPrefix) {
+			// Count active external actors (e.g. tagRefresh maintenance or golden-snapshot
+			// actors) as well as freshly created ones waiting on ResumeActor capacity.
+			switch state {
+			case ateapi.ActorState_ACTOR_STATE_CRASHED:
+				continue
+			case ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_UNSPECIFIED:
+				created := meta.GetCreateTime().AsTime()
+				if !created.IsZero() && now.Sub(created) < 10*time.Minute {
+					externalActive++
+				}
+			default:
+				externalActive++
+			}
 			continue
 		}
 		info := ActorInfo{
@@ -545,7 +562,7 @@ func (c *Client) ListActiveRunners(ctx context.Context) (map[string]ActorInfo, [
 		}
 		active[name] = info
 	}
-	return active, exited, nil
+	return active, exited, externalActive, nil
 }
 
 var _ Runtime = (*Client)(nil)

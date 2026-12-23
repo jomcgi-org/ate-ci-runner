@@ -33,8 +33,8 @@ func (s *stubRuntime) DeleteRunner(_ context.Context, name, _ string) error {
 	s.deleted = append(s.deleted, name)
 	return nil
 }
-func (s *stubRuntime) ListActiveRunners(context.Context) (map[string]substrate.ActorInfo, []substrate.ActorInfo, error) {
-	return map[string]substrate.ActorInfo{}, nil, nil
+func (s *stubRuntime) ListActiveRunners(context.Context) (map[string]substrate.ActorInfo, []substrate.ActorInfo, int, error) {
+	return map[string]substrate.ActorInfo{}, nil, 0, nil
 }
 
 func signReq(req *http.Request, secret, ts, deliveryID string, body []byte) {

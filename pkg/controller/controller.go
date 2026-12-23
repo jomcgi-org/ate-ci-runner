@@ -52,6 +52,7 @@ type runnerRecord struct {
 type Controller struct {
 	mu                   sync.Mutex
 	runners              map[string]*runnerRecord
+	externalActive       int
 	levelAssignedJobs    int
 	hasLevelDemand       bool
 	minRunners           int
@@ -306,8 +307,8 @@ func (c *Controller) publishMetricsLocked() {
 	active := c.nonDeletingCountLocked()
 	desired := c.desiredCountLocked()
 	c.metrics.SetActorCounts(active, desired)
-	actorWorkers := c.workersForRunners(active)
-	desiredWorkers := c.workersForRunners(desired)
+	actorWorkers := c.workersForRunners(active + c.externalActive)
+	desiredWorkers := c.workersForRunners(desired + c.externalActive)
 	pendingWorkers := max(0, desiredWorkers-actorWorkers)
 	c.metrics.SetPoolDemand(actorWorkers, pendingWorkers)
 }
@@ -410,7 +411,7 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 // created before the sweep began, and retries unsatisfied level-triggered demand.
 func (c *Controller) Reap(ctx context.Context) {
 	sweepStart := time.Now()
-	activeOnCluster, exited, err := c.runtime.ListActiveRunners(ctx)
+	activeOnCluster, exited, externalActive, err := c.runtime.ListActiveRunners(ctx)
 	if err != nil {
 		c.logger.Warn("reap list actors failed", slog.String("error", err.Error()))
 		return
@@ -493,6 +494,7 @@ func (c *Controller) Reap(ctx context.Context) {
 			delete(c.runners, name)
 		}
 	}
+	c.externalActive = externalActive
 	c.publishMetricsLocked()
 	c.mu.Unlock()
 
