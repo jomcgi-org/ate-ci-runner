@@ -111,6 +111,9 @@ spec:
                 - {{ printf "--pool-name=%s" .Values.workerPool.name | quote }}
                 - {{ printf "--workload=%s" .Values.workerPool.workloadLabel | quote }}
                 - {{ printf "--golden-template-prefix=%s" (include "ate-ci-runner.goldenTemplatePrefix" .) | quote }}
+                {{- if or .Values.substrate.tagPrefix .Values.tagRefresh.enabled }}
+                - {{ printf "--tag-prefix=%s" (include "ate-ci-runner.tagPrefix" .) | quote }}
+                {{- end }}
                 - {{ printf "--bridge-editor=user:system:serviceaccount:%s:%s" .Release.Namespace (include "ate-ci-runner.serviceAccountName" .) | quote }}
                 {{- if .Values.seedRefresh.containerCommand }}
                 - {{ printf "--command=%s" (join "," .Values.seedRefresh.containerCommand) | quote }}

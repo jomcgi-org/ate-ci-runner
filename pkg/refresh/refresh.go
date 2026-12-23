@@ -48,6 +48,7 @@ type Config struct {
 	PoolName             string
 	WorkloadLabel        string
 	GoldenTemplatePrefix string
+	TagPrefix            string
 	BridgeEditor         string
 	ContainerName        string
 	ContainerCommand     []string
@@ -507,10 +508,37 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 
 	pruneNow, retireAfter := SelectStaleForRollover(byName, stale)
+
+	// Guard retirement of templates that still serve active actors (e.g. an
+	// in-flight tagRefresh or PR runner) or carry the only ready incremental
+	// tag while the replacement template has not yet produced a ready tag.
+	activeTpls, err := r.activeTemplateNames(ctx)
+	if err != nil {
+		return err
+	}
+	var taggedUIDs map[string]bool
+	if strings.TrimSpace(r.cfg.TagPrefix) != "" {
+		taggedUIDs, err = r.templatesWithCompletedTag(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	var prunedCount int
 	for _, old := range pruneNow {
+		if activeTpls[old] {
+			r.logger.Info("deferring excess template prune while actors are active", slog.String("template", old))
+			continue
+		}
+		if oldTpl := byName[old]; oldTpl != nil && taggedUIDs[oldTpl.GetMetadata().GetUid()] {
+			// Keep tagged templates in retireAfter so we never drop the last warm tag early.
+			retireAfter = append(retireAfter, old)
+			continue
+		}
 		if err := r.deleteTemplate(ctx, old); err != nil {
 			return err
 		}
+		prunedCount++
 		r.logger.Info("pruned excess stale template", slog.String("template", old))
 	}
 
@@ -521,6 +549,11 @@ func (r *Reconciler) Run(ctx context.Context) error {
 			return fmt.Errorf("create actor template %s: %w", desiredName, err)
 		}
 		r.logger.Info("created actor template", slog.String("template", desiredName), slog.Bool("golden", goldenEnabled))
+	}
+
+	var desiredUID string
+	if existing := byName[desiredName]; existing != nil {
+		desiredUID = existing.GetMetadata().GetUid()
 	}
 
 	if goldenEnabled {
@@ -553,19 +586,55 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		if tag, errMsg := GoldenStatus(got); tag == "" || errMsg != "" || got.GetMetadata().GetDeleteTime() != nil {
 			return fmt.Errorf("replacement template %s not ready before retirement", desiredName)
 		}
+		desiredUID = got.GetMetadata().GetUid()
 	}
 
+	if len(retireAfter) > 0 {
+		// Re-check active actors and completed tags right before retirement.
+		activeTpls, err = r.activeTemplateNames(ctx)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(r.cfg.TagPrefix) != "" {
+			taggedUIDs, err = r.templatesWithCompletedTag(ctx)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	desiredHasTag := desiredUID != "" && taggedUIDs[desiredUID]
+	var retiredCount int
 	for _, old := range retireAfter {
+		if activeTpls[old] {
+			r.logger.Info("deferring template retirement while actors are active", slog.String("template", old))
+			continue
+		}
+		if strings.TrimSpace(r.cfg.TagPrefix) != "" {
+			oldUID := ""
+			if oldTpl := byName[old]; oldTpl != nil {
+				oldUID = oldTpl.GetMetadata().GetUid()
+			}
+			if oldUID != "" && taggedUIDs[oldUID] && !desiredHasTag {
+				r.logger.Info("deferring template retirement until replacement template has a ready tag",
+					slog.String("old_template", old),
+					slog.String("replacement_template", desiredName),
+					slog.String("tag_prefix", r.cfg.TagPrefix),
+				)
+				continue
+			}
+		}
 		if err := r.deleteTemplate(ctx, old); err != nil {
 			return err
 		}
+		retiredCount++
 		r.logger.Info("retired previous template", slog.String("template", old))
 	}
 
 	r.logger.Info("seed refresh complete",
 		slog.String("template", desiredName),
-		slog.Int("pruned", len(pruneNow)),
-		slog.Int("retired", len(retireAfter)),
+		slog.Int("pruned", prunedCount),
+		slog.Int("retired", retiredCount),
 		slog.Duration("elapsed", time.Since(start)),
 	)
 	return nil
@@ -666,6 +735,67 @@ func (r *Reconciler) listTemplates(ctx context.Context) ([]*ateapi.ActorTemplate
 		pageToken = resp.GetNextPageToken()
 		if pageToken == "" {
 			return all, nil
+		}
+	}
+}
+
+func (r *Reconciler) activeTemplateNames(ctx context.Context) (map[string]bool, error) {
+	active := make(map[string]bool)
+	var pageToken string
+	for {
+		resp, err := r.control.ListActors(ctx, &ateapi.ListActorsRequest{
+			Atespace: r.cfg.Atespace,
+			Options:  &ateapi.ListOptions{PageSize: 200, PageToken: pageToken},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list actors in %s: %w", r.cfg.Atespace, err)
+		}
+		for _, a := range resp.GetActors() {
+			if a.GetMetadata().GetDeleteTime() != nil {
+				continue
+			}
+			if tplName := a.GetActorTemplate().GetName(); tplName != "" {
+				active[tplName] = true
+			}
+		}
+		pageToken = resp.GetNextPageToken()
+		if pageToken == "" {
+			return active, nil
+		}
+	}
+}
+
+func (r *Reconciler) templatesWithCompletedTag(ctx context.Context) (map[string]bool, error) {
+	tagged := make(map[string]bool)
+	prefix := strings.TrimSpace(r.cfg.TagPrefix)
+	if prefix == "" {
+		return tagged, nil
+	}
+	var pageToken string
+	for {
+		resp, err := r.control.ListTags(ctx, &ateapi.ListTagsRequest{
+			Atespace: r.cfg.Atespace,
+			Options:  &ateapi.ListOptions{PageSize: 200, PageToken: pageToken},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list tags in %s: %w", r.cfg.Atespace, err)
+		}
+		for _, tag := range resp.GetTags() {
+			meta := tag.GetMetadata()
+			if meta.GetDeleteTime() != nil || !strings.HasPrefix(meta.GetName(), prefix) {
+				continue
+			}
+			st := tag.GetStatus()
+			if st.GetSnapshot().GetDurableSnapshot().GetState() != ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED {
+				continue
+			}
+			if uid := st.GetActorTemplateUid(); uid != "" {
+				tagged[uid] = true
+			}
+		}
+		pageToken = resp.GetNextPageToken()
+		if pageToken == "" {
+			return tagged, nil
 		}
 	}
 }

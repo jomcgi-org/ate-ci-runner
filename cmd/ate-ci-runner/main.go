@@ -460,6 +460,7 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	fs.StringVar(&cfg.PoolName, "pool-name", cfg.PoolName, "Substrate WorkerPool name")
 	fs.StringVar(&cfg.WorkloadLabel, "workload", cfg.WorkloadLabel, "WorkerPool workload label")
 	fs.StringVar(&cfg.GoldenTemplatePrefix, "golden-template-prefix", cfg.GoldenTemplatePrefix, "Prefix for managed golden-snapshot ActorTemplates")
+	fs.StringVar(&cfg.TagPrefix, "tag-prefix", "", "Optional Substrate Tag prefix; when set, keeps a previous tagged template alive until the replacement template has a ready tag")
 	fs.StringVar(&cfg.BridgeEditor, "bridge-editor", cfg.BridgeEditor, "Principal granted editor access on atespace (optional)")
 	fs.StringVar(&commandCSV, "command", "", "Comma-separated container command override")
 	fs.Var(&envPairs, "env", "Container environment variable KEY=VALUE passed into the golden-snapshot ActorTemplate (repeatable)")

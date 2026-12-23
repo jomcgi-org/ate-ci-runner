@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -258,10 +259,8 @@ func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 	if err != nil {
 		return SeedRef{}, err
 	}
-	var bestGolden *ateapi.ActorTemplate
-	var bestGoldenTime time.Time
-	var bestPlain *ateapi.ActorTemplate
-	var bestPlainTime time.Time
+	var goldenTemplates []*ateapi.ActorTemplate
+	var plainTemplates []*ateapi.ActorTemplate
 	for _, tpl := range templates {
 		meta := tpl.GetMetadata()
 		name := meta.GetName()
@@ -276,71 +275,96 @@ func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 		if gs.GetErrorMessage() != "" {
 			continue
 		}
-		created := meta.GetCreateTime().AsTime()
 		if gs.GetGoldenTag().GetName() != "" {
-			if bestGolden == nil || created.After(bestGoldenTime) {
-				bestGolden = tpl
-				bestGoldenTime = created
-			}
+			goldenTemplates = append(goldenTemplates, tpl)
 			continue
 		}
 		if tpl.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() == ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
-			if bestPlain == nil || created.After(bestPlainTime) {
-				bestPlain = tpl
-				bestPlainTime = created
-			}
+			plainTemplates = append(plainTemplates, tpl)
 		}
 	}
 
-	chosen := bestGolden
-	if chosen == nil {
-		chosen = bestPlain
+	sortDesc := func(list []*ateapi.ActorTemplate) {
+		sort.Slice(list, func(i, j int) bool {
+			ti := list[i].GetMetadata().GetCreateTime().AsTime()
+			tj := list[j].GetMetadata().GetCreateTime().AsTime()
+			if ti.Equal(tj) {
+				return list[i].GetMetadata().GetName() > list[j].GetMetadata().GetName()
+			}
+			return ti.After(tj)
+		})
 	}
-	if chosen == nil {
+	sortDesc(goldenTemplates)
+	sortDesc(plainTemplates)
+
+	candidates := goldenTemplates
+	if len(candidates) == 0 {
+		candidates = plainTemplates
+	}
+	if len(candidates) == 0 {
 		return SeedRef{}, fmt.Errorf("no ready actor template with prefix %q in atespace %q", c.cfg.TemplatePref, c.cfg.Atespace)
 	}
 
-	seed := SeedRef{
-		TemplateName: chosen.GetMetadata().GetName(),
-		TemplateUID:  chosen.GetMetadata().GetUid(),
-	}
-
-	if c.cfg.TagPrefix != "" && seed.TemplateUID != "" {
+	// When TagPrefix is configured, prefer the newest ready template that
+	// already has a COMPLETED tag so blue/green seed rollovers keep serving
+	// warm runners from the previous template until tagRefresh warms the new
+	// template (zero cold window).
+	if c.cfg.TagPrefix != "" {
 		tags, err := c.listAllTags(ctx)
 		if err != nil {
 			c.logger.Warn("list tags failed; falling back to base golden snapshot",
-				slog.String("template", seed.TemplateName),
+				slog.String("template", candidates[0].GetMetadata().GetName()),
 				slog.String("error", err.Error()),
 			)
-			return seed, nil
+		} else {
+			bestTagByUID := make(map[string]struct {
+				name    string
+				created time.Time
+			})
+			for _, tag := range tags {
+				meta := tag.GetMetadata()
+				name := meta.GetName()
+				if !strings.HasPrefix(name, c.cfg.TagPrefix) {
+					continue
+				}
+				if meta.GetDeleteTime() != nil {
+					continue
+				}
+				st := tag.GetStatus()
+				if st.GetSnapshot().GetDurableSnapshot().GetState() != ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED {
+					continue
+				}
+				uid := st.GetActorTemplateUid()
+				if uid == "" {
+					continue
+				}
+				created := meta.GetCreateTime().AsTime()
+				cur, ok := bestTagByUID[uid]
+				if !ok || created.After(cur.created) || (created.Equal(cur.created) && name > cur.name) {
+					bestTagByUID[uid] = struct {
+						name    string
+						created time.Time
+					}{name: name, created: created}
+				}
+			}
+			for _, tpl := range candidates {
+				uid := tpl.GetMetadata().GetUid()
+				if best, ok := bestTagByUID[uid]; ok {
+					return SeedRef{
+						TemplateName: tpl.GetMetadata().GetName(),
+						TemplateUID:  uid,
+						SourceTag:    best.name,
+					}, nil
+				}
+			}
 		}
-		var bestTag string
-		var bestTagTime time.Time
-		for _, tag := range tags {
-			meta := tag.GetMetadata()
-			name := meta.GetName()
-			if !strings.HasPrefix(name, c.cfg.TagPrefix) {
-				continue
-			}
-			if meta.GetDeleteTime() != nil {
-				continue
-			}
-			st := tag.GetStatus()
-			if st.GetActorTemplateUid() != seed.TemplateUID {
-				continue
-			}
-			if st.GetSnapshot().GetDurableSnapshot().GetState() != ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED {
-				continue
-			}
-			created := meta.GetCreateTime().AsTime()
-			if bestTag == "" || created.After(bestTagTime) || (created.Equal(bestTagTime) && name > bestTag) {
-				bestTag = name
-				bestTagTime = created
-			}
-		}
-		seed.SourceTag = bestTag
 	}
-	return seed, nil
+
+	chosen := candidates[0]
+	return SeedRef{
+		TemplateName: chosen.GetMetadata().GetName(),
+		TemplateUID:  chosen.GetMetadata().GetUid(),
+	}, nil
 }
 
 // ActiveSeedTemplate returns the active template name (convenience wrapper over ActiveSeed).
