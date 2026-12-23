@@ -304,8 +304,8 @@ func TestReconcilerColdIncrementalNoopRebaseAndSafePrune(t *testing.T) {
 	if warmCalls != 1 || lastWarmRev != currentRev || lastWarmEnv["RBE_ENDPOINT"] != cfg.RBEEndpoint {
 		t.Fatalf("unexpected warm call: calls=%d rev=%q env=%+v", warmCalls, lastWarmRev, lastWarmEnv)
 	}
-	if len(fake.suspendedActors) != 1 || fake.suspendedActors[0].GetOptions().GetMode() != ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS {
-		t.Fatalf("expected synchronous suspend, got %+v", fake.suspendedActors)
+	if len(fake.suspendedActors) != 1 || fake.suspendedActors[0].GetOptions().GetMode() != ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS {
+		t.Fatalf("expected asynchronous suspend, got %+v", fake.suspendedActors)
 	}
 	if len(fake.actors) != 0 {
 		t.Fatalf("expected maintenance and verify actors deleted, remaining: %+v", fake.actors)

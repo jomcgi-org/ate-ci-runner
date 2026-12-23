@@ -13,7 +13,9 @@
 //     periodic rebase), attach the maintenance EgressPolicy, and resume it.
 //  5. Invoke POST /warm over the mTLS atenet-router. On failure, delete the
 //     maintenance actor and abort without suspending or tagging.
-//  6. Call SuspendActor(DURABILITY_MODE_SYNCHRONOUS) -> CreateTag(ATESPACE)
+//  6. Call SuspendActor(DURABILITY_MODE_ASYNCHRONOUS) -> CreateTag(ATESPACE)
+//     (separates local checkpoint from remote S3 upload so large DurableDir
+//     snapshots do not exceed the per-RPC atelet suspend deadline)
 //     and wait for SNAPSHOT_STORAGE_STATE_COMPLETED.
 //  7. Verify restore by spawning a temporary verify actor from the new tag and
 //     checking GET /healthz (ok=true, runner_started=false); delete the tag on
@@ -571,7 +573,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		return Result{}, fmt.Errorf("warm maintenance actor %s at %s: %w", maintActor, rev12, err)
 	}
 	warmDur := time.Since(warmStart)
-	r.logger.Info("maintenance actor warm succeeded; suspending synchronously",
+	r.logger.Info("maintenance actor warm succeeded; suspending asynchronously",
 		slog.String("actor", maintActor),
 		slog.Duration("warm_duration", warmDur),
 	)
@@ -580,7 +582,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 	_, err = r.control.SuspendActor(suspCtx, &ateapi.SuspendActorRequest{
 		Actor: maintRef,
 		Options: &ateapi.SuspendOptions{
-			Mode: ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS,
+			Mode: ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS,
 		},
 	})
 	suspCancel()
@@ -588,7 +590,8 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		return Result{}, fmt.Errorf("suspend maintenance actor %s: %w", maintActor, err)
 	}
 
-	tagObj, err := r.control.CreateTag(ctx, &ateapi.CreateTagRequest{
+	tagCtx, tagCancel := context.WithTimeout(ctx, r.cfg.SuspendTimeout)
+	tagObj, err := r.control.CreateTag(tagCtx, &ateapi.CreateTagRequest{
 		Tag: &ateapi.Tag{
 			Metadata: &ateapi.ResourceMetadata{
 				Atespace: r.cfg.Atespace,
@@ -598,6 +601,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 			SourceActor: maintRef,
 		},
 	})
+	tagCancel()
 	if err != nil {
 		return Result{}, fmt.Errorf("create tag %s: %w", newTagName, err)
 	}
