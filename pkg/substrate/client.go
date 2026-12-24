@@ -44,6 +44,7 @@ const (
 type ActorInfo struct {
 	Name       string
 	UID        string
+	SourceTag  string
 	CreateTime time.Time
 }
 
@@ -621,6 +622,7 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 		info := ActorInfo{
 			Name:       name,
 			UID:        meta.GetUid(),
+			SourceTag:  actor.GetSourceTag().GetName(),
 			CreateTime: meta.GetCreateTime().AsTime(),
 		}
 		if state == ateapi.ActorState_ACTOR_STATE_CRASHED ||

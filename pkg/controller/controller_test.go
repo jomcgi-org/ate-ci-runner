@@ -38,25 +38,36 @@ func (f *fakeProvider) MintBootstrap(_ context.Context, runnerName string) (prov
 type fakeRuntime struct {
 	mu            sync.Mutex
 	seed          string
+	sourceTag     string
+	seedErr       error
 	tagCreateTime time.Time
 	spawned       []string
-	deleted    []string
-	spawnErr   error
-	deleteErr  error
-	activeList map[string]substrate.ActorInfo
-	exitedList []substrate.ActorInfo
-	extActive  int
-	busyPods   map[string]struct{}
-	onSpawn    func(name string)
+	spawnedTags   map[string]string
+	deleted       []string
+	spawnErr      error
+	deleteErr     error
+	activeList    map[string]substrate.ActorInfo
+	exitedList    []substrate.ActorInfo
+	extActive     int
+	busyPods      map[string]struct{}
+	onSpawn       func(name string)
+	trackActive   bool // when true, SpawnRunner adds to activeList and DeleteRunner removes from activeList
 }
 
 func (r *fakeRuntime) ActiveSeed(context.Context) (substrate.SeedRef, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return substrate.SeedRef{TemplateName: r.seed, TagCreateTime: r.tagCreateTime}, nil
+	if r.seedErr != nil {
+		return substrate.SeedRef{}, r.seedErr
+	}
+	return substrate.SeedRef{
+		TemplateName:  r.seed,
+		SourceTag:     r.sourceTag,
+		TagCreateTime: r.tagCreateTime,
+	}, nil
 }
 
-func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName string, _ substrate.SeedRef, _ provider.Bootstrap) (substrate.SpawnResult, error) {
+func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName string, seed substrate.SeedRef, _ provider.Bootstrap) (substrate.SpawnResult, error) {
 	if r.onSpawn != nil {
 		r.onSpawn(actorName)
 	}
@@ -66,7 +77,23 @@ func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName string, _ substra
 		return substrate.SpawnResult{}, r.spawnErr
 	}
 	r.spawned = append(r.spawned, actorName)
-	return substrate.SpawnResult{UID: "uid-" + actorName, Duration: 150 * time.Millisecond}, nil
+	if r.spawnedTags == nil {
+		r.spawnedTags = make(map[string]string)
+	}
+	r.spawnedTags[actorName] = seed.SourceTag
+	uid := "uid-" + actorName
+	if r.trackActive {
+		if r.activeList == nil {
+			r.activeList = make(map[string]substrate.ActorInfo)
+		}
+		r.activeList[actorName] = substrate.ActorInfo{
+			Name:       actorName,
+			UID:        uid,
+			SourceTag:  seed.SourceTag,
+			CreateTime: time.Now(),
+		}
+	}
+	return substrate.SpawnResult{UID: uid, Duration: 150 * time.Millisecond}, nil
 }
 
 func (r *fakeRuntime) DeleteRunner(_ context.Context, actorName, _ string) error {
@@ -76,15 +103,22 @@ func (r *fakeRuntime) DeleteRunner(_ context.Context, actorName, _ string) error
 		return r.deleteErr
 	}
 	r.deleted = append(r.deleted, actorName)
+	if r.trackActive {
+		delete(r.activeList, actorName)
+	}
 	return nil
 }
 
 func (r *fakeRuntime) ListActiveRunners(context.Context) (substrate.ClusterState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	activeCopy := make(map[string]substrate.ActorInfo, len(r.activeList))
+	for k, v := range r.activeList {
+		activeCopy[k] = v
+	}
 	return substrate.ClusterState{
-		Active:         r.activeList,
-		Exited:         r.exitedList,
+		Active:         activeCopy,
+		Exited:         append([]substrate.ActorInfo(nil), r.exitedList...),
 		ExternalActive: r.extActive,
 		BusyWorkerPods: r.busyPods,
 	}, nil
@@ -364,4 +398,489 @@ func TestControllerYieldsCapacityToExternalActiveActor(t *testing.T) {
 	if len(rt.spawned) != 2 {
 		t.Fatalf("expected 2 spawned runners after external actor cleared, got %d", len(rt.spawned))
 	}
+}
+
+func gatherCounter(t *testing.T, metrics *Metrics, name string) float64 {
+	t.Helper()
+	mfs, err := metrics.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather metrics: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			return m.GetCounter().GetValue()
+		}
+	}
+	return 0
+}
+
+func TestControllerTransientSpawnRPCErrorsKeepSessionAliveAndRetryOnReap(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "grpc_deadline_exceeded", err: status.Error(codes.DeadlineExceeded, "resume actor timed out")},
+		{name: "grpc_aborted", err: status.Error(codes.Aborted, "worker preempted")},
+		{name: "local_context_deadline_exceeded", err: context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &fakeProvider{}
+			var failedActor string
+			rt := &fakeRuntime{
+				seed:        "ci-runner-gs-1",
+				spawnErr:    tc.err,
+				trackActive: true,
+				onSpawn: func(name string) {
+					if failedActor == "" {
+						failedActor = name
+					}
+				},
+			}
+			metrics := NewMetrics("ns", "pool")
+			ctrl := New(Config{
+				MinRunners:       0,
+				MaxRunners:       4,
+				RunnersPerWorker: 1,
+				ActorPrefix:      "ci-runner-",
+			}, prov, rt, metrics, nil)
+
+			assigned := 2
+			if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err != nil {
+				t.Fatalf("transient spawn error %v should keep session alive (return nil), got %v", tc.err, err)
+			}
+			if ctrl.activeCount() != 0 {
+				t.Fatalf("expected 0 active runners after failed spawn, got %d", ctrl.activeCount())
+			}
+			if failedActor == "" {
+				t.Fatal("expected SpawnRunner to be attempted")
+			}
+
+			// Simulate rollback delete timing out so the failed actor is still visible on cluster.
+			// Reap must delete it (never adopt it as busy) and retry level demand to spawn 2 healthy runners.
+			rt.mu.Lock()
+			rt.activeList = map[string]substrate.ActorInfo{
+				failedActor: {Name: failedActor, UID: "uid-" + failedActor},
+			}
+			rt.spawnErr = nil
+			rt.mu.Unlock()
+
+			ctrl.Reap(context.Background())
+
+			if len(rt.deleted) != 1 || rt.deleted[0] != failedActor {
+				t.Fatalf("expected failed spawn actor %s cleaned up on Reap, deleted=%v", failedActor, rt.deleted)
+			}
+			if len(rt.spawned) != 2 || ctrl.activeCount() != 2 {
+				t.Fatalf("expected 2 healthy runners spawned on Reap retry, spawned=%d active=%d", len(rt.spawned), ctrl.activeCount())
+			}
+		})
+	}
+}
+
+func TestControllerTransientDeleteRPCErrorsKeepSessionAliveAndRetryOnReap(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "grpc_deadline_exceeded", err: status.Error(codes.DeadlineExceeded, "delete actor timed out")},
+		{name: "grpc_aborted", err: status.Error(codes.Aborted, "delete conflict")},
+		{name: "grpc_resource_exhausted", err: status.Error(codes.ResourceExhausted, "rate limited")},
+		{name: "local_context_deadline_exceeded", err: context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &fakeProvider{}
+			rt := &fakeRuntime{
+				seed:        "ci-runner-gs-1",
+				trackActive: true,
+			}
+			ctrl := New(Config{
+				MinRunners:       1,
+				MaxRunners:       4,
+				RunnersPerWorker: 1,
+				ActorPrefix:      "ci-runner-",
+			}, prov, rt, NewMetrics("ns", "pool"), nil)
+
+			assigned := 1
+			if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err != nil {
+				t.Fatalf("initial scale up: %v", err)
+			}
+			trackedDone := rt.spawned[0]
+			unadoptedDone := "ci-runner-unadopted"
+
+			rt.mu.Lock()
+			rt.deleteErr = tc.err
+			rt.mu.Unlock()
+
+			assignedAfter := 0
+			err := ctrl.HandleEvent(context.Background(), provider.Event{
+				Completed: []provider.JobCompleted{
+					{RunnerName: trackedDone, JobID: "j1", Result: "succeeded"},
+					{RunnerName: unadoptedDone, JobID: "j2", Result: "succeeded"},
+				},
+				AssignedJobs: &assignedAfter,
+			})
+			if err != nil {
+				t.Fatalf("transient delete error %v should keep session alive (return nil), got %v", tc.err, err)
+			}
+
+			// Clear deleteErr and verify Reap retries deletion of both tracked and unadopted actors.
+			rt.mu.Lock()
+			rt.deleteErr = nil
+			rt.mu.Unlock()
+			ctrl.Reap(context.Background())
+
+			deletedSet := make(map[string]bool, len(rt.deleted))
+			for _, name := range rt.deleted {
+				deletedSet[name] = true
+			}
+			if !deletedSet[trackedDone] || !deletedSet[unadoptedDone] {
+				t.Fatalf("expected both %s and %s retried on Reap, deleted=%v", trackedDone, unadoptedDone, rt.deleted)
+			}
+		})
+	}
+}
+
+func TestControllerFatalErrorsStillBubbleUp(t *testing.T) {
+	t.Run("spawn_auth_and_config_errors", func(t *testing.T) {
+		for _, fatalErr := range []error{
+			status.Error(codes.PermissionDenied, "forbidden"),
+			status.Error(codes.Unauthenticated, "invalid token"),
+			status.Error(codes.InvalidArgument, "bad actor spec"),
+		} {
+			ctrl := New(Config{MaxRunners: 2, ActorPrefix: "ci-runner-"}, &fakeProvider{}, &fakeRuntime{
+				seed:     "ci-runner-gs-1",
+				spawnErr: fatalErr,
+			}, nil, nil)
+			assigned := 1
+			if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err == nil {
+				t.Fatalf("expected fatal spawn error %v to bubble up", fatalErr)
+			}
+		}
+	})
+
+	t.Run("delete_permission_denied", func(t *testing.T) {
+		rt := &fakeRuntime{seed: "ci-runner-gs-1"}
+		ctrl := New(Config{MaxRunners: 2, ActorPrefix: "ci-runner-"}, &fakeProvider{}, rt, nil, nil)
+		assigned := 1
+		if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err != nil {
+			t.Fatal(err)
+		}
+		rt.deleteErr = status.Error(codes.PermissionDenied, "denied")
+		zero := 0
+		if err := ctrl.HandleEvent(context.Background(), provider.Event{
+			Completed:    []provider.JobCompleted{{RunnerName: rt.spawned[0], JobID: "j1", Result: "succeeded"}},
+			AssignedJobs: &zero,
+		}); err == nil {
+			t.Fatal("expected PermissionDenied on delete to bubble up")
+		}
+	})
+
+	t.Run("active_seed_and_bootstrap_errors", func(t *testing.T) {
+		assigned := 1
+		ctrlNoSeed := New(Config{MaxRunners: 2, ActorPrefix: "ci-runner-"}, &fakeProvider{}, &fakeRuntime{
+			seedErr: errors.New("no ready actor template"),
+		}, nil, nil)
+		if err := ctrlNoSeed.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err == nil {
+			t.Fatal("expected ActiveSeed error to bubble up")
+		}
+
+		ctrlAuthErr := New(Config{MaxRunners: 2, ActorPrefix: "ci-runner-"}, &fakeProvider{
+			mintErr: errors.New("401 Unauthorized"),
+		}, &fakeRuntime{seed: "ci-runner-gs-1"}, nil, nil)
+		if err := ctrlAuthErr.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err == nil {
+			t.Fatal("expected MintBootstrap auth error to bubble up")
+		}
+	})
+
+	t.Run("parent_context_canceled_not_swallowed", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		ctrl := New(Config{MaxRunners: 2, ActorPrefix: "ci-runner-"}, &fakeProvider{}, &fakeRuntime{
+			seed:     "ci-runner-gs-1",
+			spawnErr: status.Error(codes.DeadlineExceeded, "canceled"),
+		}, nil, nil)
+		assigned := 1
+		if err := ctrl.HandleEvent(ctx, provider.Event{AssignedJobs: &assigned}); err == nil {
+			t.Fatal("expected error when parent context is already canceled")
+		}
+	})
+
+	t.Run("edge_spawn_still_returns_timeout_error", func(t *testing.T) {
+		ctrl := New(Config{MaxRunners: 2, ActorPrefix: "ci-runner-"}, &fakeProvider{}, &fakeRuntime{
+			seed:     "ci-runner-gs-1",
+			spawnErr: status.Error(codes.DeadlineExceeded, "resume timeout"),
+		}, nil, nil)
+		if err := ctrl.HandleEvent(context.Background(), provider.Event{SpawnRequests: 1}); err == nil {
+			t.Fatal("expected edge-triggered spawn to return DeadlineExceeded to caller")
+		}
+	})
+}
+
+func TestControllerLazilyRecyclesStaleIdleWarmRunnersOneAtATime(t *testing.T) {
+	prov := &fakeProvider{}
+	rt := &fakeRuntime{
+		seed:        "bazel-rbe-gs-1",
+		sourceTag:   "bazel-rbe-t-4-aaaa-1",
+		trackActive: true,
+	}
+	metrics := NewMetrics("ns", "pool")
+	ctrl := New(Config{
+		MinRunners:       2,
+		MaxRunners:       7,
+		RunnersPerWorker: 1,
+		ActorPrefix:      "gh-bazel-",
+	}, prov, rt, metrics, nil)
+
+	// Start with 2 pre-warmed idle standby runners on gen=4.
+	zero := 0
+	if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &zero}); err != nil {
+		t.Fatalf("initial warm standby spawn: %v", err)
+	}
+	if len(rt.spawned) != 2 {
+		t.Fatalf("expected 2 initial warm runners, got %d", len(rt.spawned))
+	}
+	r1, r2 := rt.spawned[0], rt.spawned[1]
+	// Give deterministic creation ordering so r1 is strictly older than r2.
+	ctrl.mu.Lock()
+	ctrl.runners[r1].createdAt = time.Now().Add(-2 * time.Minute)
+	ctrl.runners[r2].createdAt = time.Now().Add(-1 * time.Minute)
+	ctrl.mu.Unlock()
+
+	// Promote gen=5 warm tag.
+	rt.mu.Lock()
+	rt.sourceTag = "bazel-rbe-t-5-bbbb-2"
+	rt.mu.Unlock()
+
+	// Sweep 1: recycle ONLY the oldest stale idle runner (r1) and immediately replenish on gen=5.
+	ctrl.Reap(context.Background())
+
+	if len(rt.deleted) != 1 || rt.deleted[0] != r1 {
+		t.Fatalf("sweep 1: expected only oldest stale runner %s deleted, got %v", r1, rt.deleted)
+	}
+	if ctrl.activeCount() != 2 || len(rt.spawned) != 3 {
+		t.Fatalf("sweep 1: expected warm capacity preserved at 2 (3 total spawns), active=%d spawned=%d", ctrl.activeCount(), len(rt.spawned))
+	}
+	r3 := rt.spawned[2]
+	if rt.spawnedTags[r3] != "bazel-rbe-t-5-bbbb-2" {
+		t.Fatalf("sweep 1: expected replacement %s on gen=5, got %q", r3, rt.spawnedTags[r3])
+	}
+	if got := gatherCounter(t, metrics, "ate_ci_runner_recycled_actors_total"); got != 1 {
+		t.Fatalf("sweep 1: expected recycled_actors_total=1, got %v", got)
+	}
+
+	// Sweep 2: recycle the second stale idle runner (r2) and replenish on gen=5.
+	ctrl.Reap(context.Background())
+
+	if len(rt.deleted) != 2 || rt.deleted[1] != r2 {
+		t.Fatalf("sweep 2: expected second stale runner %s deleted, got %v", r2, rt.deleted)
+	}
+	if ctrl.activeCount() != 2 || len(rt.spawned) != 4 {
+		t.Fatalf("sweep 2: expected warm capacity preserved at 2 (4 total spawns), active=%d spawned=%d", ctrl.activeCount(), len(rt.spawned))
+	}
+	r4 := rt.spawned[3]
+	if rt.spawnedTags[r4] != "bazel-rbe-t-5-bbbb-2" {
+		t.Fatalf("sweep 2: expected replacement %s on gen=5, got %q", r4, rt.spawnedTags[r4])
+	}
+	if got := gatherCounter(t, metrics, "ate_ci_runner_recycled_actors_total"); got != 2 {
+		t.Fatalf("sweep 2: expected recycled_actors_total=2, got %v", got)
+	}
+
+	// Sweep 3: both idle runners are on gen=5 — no further churn.
+	ctrl.Reap(context.Background())
+	if len(rt.deleted) != 2 || len(rt.spawned) != 4 {
+		t.Fatalf("sweep 3: expected no churn once all idle runners match gen=5, deleted=%v spawned=%v", rt.deleted, rt.spawned)
+	}
+}
+
+func TestControllerRecycleProtectsBusyPendingBindAndAdoptedRunners(t *testing.T) {
+	prov := &fakeProvider{}
+	rt := &fakeRuntime{
+		seed:        "bazel-rbe-gs-1",
+		sourceTag:   "bazel-rbe-t-4-aaaa-1",
+		trackActive: true,
+	}
+	ctrl := New(Config{
+		MinRunners:       2,
+		MaxRunners:       6,
+		RunnersPerWorker: 1,
+		ActorPrefix:      "gh-bazel-",
+	}, prov, rt, NewMetrics("ns", "pool"), nil)
+
+	// Start with 2 idle warm runners on gen=4 and 1 adopted runner (from prior controller pod).
+	zero := 0
+	if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	r1, r2 := rt.spawned[0], rt.spawned[1]
+	rt.mu.Lock()
+	rt.activeList["gh-bazel-adopted"] = substrate.ActorInfo{
+		Name:       "gh-bazel-adopted",
+		UID:        "uid-adopted",
+		SourceTag:  "bazel-rbe-t-3-old",
+		CreateTime: time.Now().Add(-5 * time.Minute),
+	}
+	rt.mu.Unlock()
+	// Adopt gh-bazel-adopted before promoting gen=5.
+	ctrl.Reap(context.Background())
+
+	// Promote gen=5.
+	rt.mu.Lock()
+	rt.sourceTag = "bazel-rbe-t-5-bbbb-2"
+	rt.mu.Unlock()
+
+	// 1. Acquire 2 jobs before JobStarted arrives (only 1 adopted runner is stateBusy < 2 assigned).
+	// Must NOT recycle idle standbys while jobs are waiting to bind.
+	assigned := 2
+	if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Reap(context.Background())
+	if len(rt.deleted) != 0 {
+		t.Fatalf("expected no recycling while acquired jobs await JobStarted, deleted=%v", rt.deleted)
+	}
+
+	// 2. Both jobs start on r1 and r2 (both busy), while the newer runners are on gen=5.
+	// Neither r1, r2, nor gh-bazel-adopted may be killed!
+	if err := ctrl.HandleEvent(context.Background(), provider.Event{
+		Started: []provider.JobStarted{
+			{RunnerName: r1, JobID: "j1"},
+			{RunnerName: r2, JobID: "j2"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Reap(context.Background())
+	if len(rt.deleted) != 0 {
+		t.Fatalf("expected busy and adopted runners never recycled, deleted=%v", rt.deleted)
+	}
+}
+
+func TestControllerRecycleRespectsCapacityAndDeleteFailures(t *testing.T) {
+	t.Run("skips_when_demand_unsatisfied", func(t *testing.T) {
+		rt := &fakeRuntime{
+			seed:        "bazel-rbe-gs-1",
+			sourceTag:   "bazel-rbe-t-4-aaaa-1",
+			trackActive: true,
+		}
+		ctrl := New(Config{MinRunners: 2, MaxRunners: 4, ActorPrefix: "gh-bazel-"}, &fakeProvider{}, rt, nil, nil)
+		// Spawn 1 runner, then simulate 2nd runner hitting ResourceExhausted so current(1) < desired(2).
+		calls := 0
+		rt.onSpawn = func(string) {
+			calls++
+			if calls == 2 {
+				rt.mu.Lock()
+				rt.spawnErr = status.Error(codes.ResourceExhausted, "pool full")
+				rt.mu.Unlock()
+			}
+		}
+		zero := 0
+		if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &zero}); err != nil {
+			t.Fatal(err)
+		}
+		if ctrl.activeCount() != 1 {
+			t.Fatalf("expected 1 active runner, got %d", ctrl.activeCount())
+		}
+		staleRunner := rt.spawned[0]
+
+		// Promote gen=5 and clear ResourceExhausted.
+		// Sweep 1 must replenish the missing slot on gen=5 WITHOUT deleting the sole warm runner first.
+		rt.mu.Lock()
+		rt.onSpawn = nil
+		rt.spawnErr = nil
+		rt.sourceTag = "bazel-rbe-t-5-bbbb-2"
+		rt.mu.Unlock()
+
+		ctrl.Reap(context.Background())
+		if len(rt.deleted) != 0 {
+			t.Fatalf("sweep 1 must not delete sole warm runner while capacity is below minRunners, deleted=%v", rt.deleted)
+		}
+		if ctrl.activeCount() != 2 {
+			t.Fatalf("sweep 1 should replenish missing runner to 2, got %d", ctrl.activeCount())
+		}
+
+		// Sweep 2: now at full capacity (2), recycle staleRunner and replenish on gen=5.
+		ctrl.Reap(context.Background())
+		if len(rt.deleted) != 1 || rt.deleted[0] != staleRunner {
+			t.Fatalf("sweep 2 expected %s recycled, deleted=%v", staleRunner, rt.deleted)
+		}
+		if ctrl.activeCount() != 2 {
+			t.Fatalf("sweep 2 expected active=2, got %d", ctrl.activeCount())
+		}
+	})
+
+	t.Run("skips_when_external_actor_blocks_replenishment", func(t *testing.T) {
+		rt := &fakeRuntime{
+			seed:        "bazel-rbe-gs-1",
+			sourceTag:   "bazel-rbe-t-4-aaaa-1",
+			trackActive: true,
+		}
+		ctrl := New(Config{MinRunners: 1, MaxRunners: 1, ActorPrefix: "gh-bazel-"}, &fakeProvider{}, rt, nil, nil)
+		zero := 0
+		if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &zero}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Maintenance actor occupies the only slot while gen=5 is promoted.
+		rt.mu.Lock()
+		rt.extActive = 1
+		rt.sourceTag = "bazel-rbe-t-5-bbbb-2"
+		rt.mu.Unlock()
+
+		ctrl.Reap(context.Background())
+		if len(rt.deleted) != 0 {
+			t.Fatalf("must not recycle sole warm runner while external actor prevents replenishment, deleted=%v", rt.deleted)
+		}
+	})
+
+	t.Run("delete_failure_retries_and_blocks_second_recycle", func(t *testing.T) {
+		rt := &fakeRuntime{
+			seed:        "bazel-rbe-gs-1",
+			sourceTag:   "bazel-rbe-t-4-aaaa-1",
+			trackActive: true,
+		}
+		ctrl := New(Config{MinRunners: 2, MaxRunners: 4, ActorPrefix: "gh-bazel-"}, &fakeProvider{}, rt, nil, nil)
+		zero := 0
+		if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &zero}); err != nil {
+			t.Fatal(err)
+		}
+		r1, r2 := rt.spawned[0], rt.spawned[1]
+		ctrl.mu.Lock()
+		ctrl.runners[r1].createdAt = time.Now().Add(-2 * time.Minute)
+		ctrl.runners[r2].createdAt = time.Now().Add(-1 * time.Minute)
+		ctrl.mu.Unlock()
+
+		rt.mu.Lock()
+		rt.sourceTag = "bazel-rbe-t-5-bbbb-2"
+		rt.deleteErr = status.Error(codes.DeadlineExceeded, "delete timeout")
+		rt.mu.Unlock()
+
+		// Sweep 1: marks r1 stateDeleting; delete fails; replenishes r3 on gen=5.
+		ctrl.Reap(context.Background())
+		if len(rt.deleted) != 0 {
+			t.Fatalf("expected 0 completed deletes on timeout, got %v", rt.deleted)
+		}
+		// Sweep 2: delete still failing — r2 must NOT be touched while r1 is still stateDeleting.
+		ctrl.Reap(context.Background())
+		ctrl.mu.Lock()
+		r2State := ctrl.runners[r2].state
+		ctrl.mu.Unlock()
+		if r2State != stateIdle {
+			t.Fatalf("expected r2 to stay stateIdle while r1 delete is still pending, got state=%v", r2State)
+		}
+
+		// Sweep 3: delete succeeds for r1, then r2 is recycled on the same sweep.
+		rt.mu.Lock()
+		rt.deleteErr = nil
+		rt.mu.Unlock()
+		ctrl.Reap(context.Background())
+		if len(rt.deleted) != 2 || rt.deleted[0] != r1 || rt.deleted[1] != r2 {
+			t.Fatalf("expected r1 retried then r2 recycled, got %v", rt.deleted)
+		}
+	})
 }
