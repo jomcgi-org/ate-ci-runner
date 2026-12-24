@@ -517,7 +517,8 @@ func TestListActiveRunnersTracksBusyWorkerPods(t *testing.T) {
 		actors: []*ateapi.Actor{
 			// Active runner on target pool.
 			{
-				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-1", Uid: "u1", CreateTime: timestamppb.New(now)},
+				Metadata:  &ateapi.ResourceMetadata{Name: "ci-runner-1", Uid: "u1", CreateTime: timestamppb.New(now)},
+				SourceTag: &ateapi.ObjectRef{Atespace: "ci-runners", Name: "ci-runner-t-2-bbbb-2"},
 				Status: &ateapi.ActorStatus{
 					State: ateapi.ActorState_ACTOR_STATE_RUNNING,
 					WorkerAssignment: &ateapi.WorkerAssignment{
@@ -585,6 +586,9 @@ func TestListActiveRunnersTracksBusyWorkerPods(t *testing.T) {
 	}
 	if len(state.Active) != 2 || len(state.Exited) != 1 || state.ExternalActive != 1 {
 		t.Fatalf("unexpected counts: active=%d exited=%d ext=%d", len(state.Active), len(state.Exited), state.ExternalActive)
+	}
+	if state.Active["ci-runner-1"].SourceTag != "ci-runner-t-2-bbbb-2" {
+		t.Fatalf("expected SourceTag populated on Active ActorInfo, got %q", state.Active["ci-runner-1"].SourceTag)
 	}
 	if len(state.BusyWorkerPods) != 2 {
 		t.Fatalf("expected 2 busy worker pods, got %+v", state.BusyWorkerPods)

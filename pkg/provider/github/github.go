@@ -330,12 +330,16 @@ func (p *Provider) Run(ctx context.Context, maxRunners int, handler provider.Han
 		if ctx.Err() != nil {
 			return nil
 		}
+		sessionStart := time.Now()
 		err := p.runSession(ctx, hostname, maxRunners, handler)
 		if p.onReady != nil {
 			p.onReady(false)
 		}
 		if err == nil || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			return nil
+		}
+		if time.Since(sessionStart) >= time.Minute {
+			backoff = 2 * time.Second
 		}
 		p.logger.Warn("scaleset session ended; reconnecting",
 			slog.String("error", err.Error()),

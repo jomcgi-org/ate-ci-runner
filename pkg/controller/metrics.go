@@ -12,15 +12,16 @@ import (
 
 // Metrics holds Prometheus metrics and readiness state for ate-ci-runner.
 type Metrics struct {
-	registry       *prometheus.Registry
-	poolNamespace  string
-	poolName       string
-	runnersActive  *prometheus.GaugeVec
-	runnersDesired *prometheus.GaugeVec
-	spawnsTotal    *prometheus.CounterVec
-	jobsCompleted  *prometheus.CounterVec
-	reapedTotal    prometheus.Counter
-	spawnDuration  prometheus.Histogram
+	registry         *prometheus.Registry
+	poolNamespace    string
+	poolName         string
+	runnersActive    *prometheus.GaugeVec
+	runnersDesired   *prometheus.GaugeVec
+	spawnsTotal      *prometheus.CounterVec
+	jobsCompleted    *prometheus.CounterVec
+	reapedTotal      prometheus.Counter
+	recycledTotal    prometheus.Counter
+	spawnDuration    prometheus.Histogram
 	poolDemand       *prometheus.GaugeVec
 	poolSpare        *prometheus.GaugeVec
 	warmTagTimestamp *prometheus.GaugeVec
@@ -60,6 +61,10 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 			Name: "ate_ci_runner_reaped_actors_total",
 			Help: "Total exited or crashed runner actors reaped in background sweeps.",
 		}),
+		recycledTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "ate_ci_runner_recycled_actors_total",
+			Help: "Total stale idle runner actors recycled onto a newer warm snapshot tag.",
+		}),
 		spawnDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "ate_ci_runner_spawn_duration_seconds",
 			Help:    "End-to-end duration from CreateActor through dispatch acceptance.",
@@ -84,6 +89,7 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 		m.spawnsTotal,
 		m.jobsCompleted,
 		m.reapedTotal,
+		m.recycledTotal,
 		m.spawnDuration,
 		m.poolDemand,
 		m.poolSpare,

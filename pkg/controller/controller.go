@@ -52,6 +52,7 @@ const (
 type runnerRecord struct {
 	state      runnerState
 	uid        string
+	sourceTag  string
 	createdAt  time.Time
 	edgeDriven bool // true for webhook/edge spawns; false for level-triggered scale sets
 }
@@ -193,7 +194,12 @@ func (c *Controller) handleJobCompleted(ctx context.Context, job provider.JobCom
 		}
 		shouldDelete = true
 	} else if strings.HasPrefix(job.RunnerName, c.actorPrefix) {
-		// Unadopted actor from before restart; still delete when provider reports completion.
+		// Unadopted actor from before restart; track in stateDeleting so Reap
+		// retries deletion if DeleteRunner fails transiently.
+		c.runners[job.RunnerName] = &runnerRecord{
+			state:     stateDeleting,
+			createdAt: time.Now(),
+		}
 		shouldDelete = true
 	}
 	c.publishMetricsLocked()
@@ -222,6 +228,9 @@ func (c *Controller) handleJobCompleted(ctx context.Context, job provider.JobCom
 			slog.String("runner", job.RunnerName),
 			slog.String("error", err.Error()),
 		)
+		if isTransientActorRPCError(ctx, err) {
+			return nil
+		}
 		return err
 	}
 
@@ -265,6 +274,14 @@ func (c *Controller) reconcileLevelDemand(ctx context.Context, assignedJobs int)
 		if err := c.reserveAndStartRunner(ctx, false); err != nil {
 			if errors.Is(err, provider.ErrAtCapacity) || isResourceExhausted(err) {
 				c.logger.Warn("worker pool at capacity; keeping active runners and retrying later",
+					slog.Int("active_runners", c.activeCount()),
+					slog.Int("desired", desired),
+					slog.String("error", err.Error()),
+				)
+				return nil
+			}
+			if isTransientActorRPCError(ctx, err) {
+				c.logger.Warn("transient runner spawn failure; keeping session alive and retrying on reap",
 					slog.Int("active_runners", c.activeCount()),
 					slog.Int("desired", desired),
 					slog.String("error", err.Error()),
@@ -333,15 +350,43 @@ func (c *Controller) activeCount() int {
 	return c.nonDeletingCountLocked()
 }
 
-func isResourceExhausted(err error) bool {
+func grpcCode(err error) (codes.Code, bool) {
 	type grpcStatus interface {
 		GRPCStatus() *status.Status
 	}
 	var gs grpcStatus
 	if errors.As(err, &gs) {
-		return gs.GRPCStatus().Code() == codes.ResourceExhausted
+		return gs.GRPCStatus().Code(), true
 	}
-	return false
+	return codes.OK, false
+}
+
+func isResourceExhausted(err error) bool {
+	code, ok := grpcCode(err)
+	return ok && code == codes.ResourceExhausted
+}
+
+// isTransientActorRPCError reports whether err is a transient per-actor RPC
+// timeout or contention error (DeadlineExceeded, Aborted, ResourceExhausted, or
+// a local context.DeadlineExceeded while parentCtx is still live) that should
+// be logged and retried asynchronously rather than tearing down the provider
+// listener session.
+func isTransientActorRPCError(parentCtx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return false
+	}
+	if code, ok := grpcCode(err); ok {
+		switch code {
+		case codes.DeadlineExceeded, codes.Aborted, codes.ResourceExhausted:
+			return true
+		default:
+			return false
+		}
+	}
+	return errors.Is(err, context.DeadlineExceeded)
 }
 
 func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool) error {
@@ -398,6 +443,19 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 		} else {
 			c.metrics.spawnsTotal.WithLabelValues("spawn_error").Inc()
 		}
+		// If SpawnRunner failed with a transient RPC timeout or abort,
+		// CreateActor may have succeeded and the inline rollback delete may
+		// also have timed out. Keep the actor tracked in stateDeleting so Reap
+		// confirms cleanup asynchronously and never mistakenly adopts it.
+		if isTransientActorRPCError(ctx, err) && !isResourceExhausted(err) {
+			c.mu.Lock()
+			if rec, ok := c.runners[name]; ok {
+				rec.state = stateDeleting
+			}
+			c.publishMetricsLocked()
+			c.mu.Unlock()
+			releaseReservation = false
+		}
 		return fmt.Errorf("spawn runner %s from %s: %w", name, seed.TemplateName, err)
 	}
 
@@ -405,6 +463,7 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 	if rec, ok := c.runners[name]; ok {
 		rec.state = stateIdle
 		rec.uid = res.UID
+		rec.sourceTag = seed.SourceTag
 	}
 	active := c.nonDeletingCountLocked()
 	c.publishMetricsLocked()
@@ -457,7 +516,9 @@ func (c *Controller) Reap(ctx context.Context) {
 	}
 	c.mu.Unlock()
 
+	handledDeletes := make(map[string]struct{}, len(retryDeletes))
 	for _, info := range retryDeletes {
+		handledDeletes[info.Name] = struct{}{}
 		if err := c.runtime.DeleteRunner(reapCtx, info.Name, info.UID); err != nil {
 			c.logger.Warn("reap retry delete failed", slog.String("runner", info.Name), slog.String("error", err.Error()))
 		} else {
@@ -468,8 +529,12 @@ func (c *Controller) Reap(ctx context.Context) {
 		}
 	}
 
-	// Delete exited/crashed/old-suspended actors, skipping anything currently being created.
+	// Delete exited/crashed/old-suspended actors, skipping anything currently being created
+	// or already handled by retryDeletes in this sweep.
 	for _, info := range exited {
+		if _, handled := handledDeletes[info.Name]; handled {
+			continue
+		}
 		c.mu.Lock()
 		rec, tracked := c.runners[info.Name]
 		isCreating := tracked && rec.state == stateCreating
@@ -497,8 +562,12 @@ func (c *Controller) Reap(ctx context.Context) {
 	}
 
 	c.mu.Lock()
-	// Adopt running actors left over from a previous controller pod instance (H6).
+	// Adopt running actors left over from a previous controller pod instance (H6),
+	// skipping any actor already handled by retryDeletes in this sweep.
 	for name, info := range activeOnCluster {
+		if _, handled := handledDeletes[name]; handled {
+			continue
+		}
 		if _, exists := c.runners[name]; !exists {
 			createdAt := info.CreateTime
 			if createdAt.IsZero() {
@@ -507,6 +576,7 @@ func (c *Controller) Reap(ctx context.Context) {
 			c.runners[name] = &runnerRecord{
 				state:     stateBusy,
 				uid:       info.UID,
+				sourceTag: info.SourceTag,
 				createdAt: createdAt,
 			}
 			c.logger.Info("adopted running runner actor", slog.String("runner", name))
@@ -530,12 +600,100 @@ func (c *Controller) Reap(ctx context.Context) {
 
 	if seed, err := c.runtime.ActiveSeed(reapCtx); err == nil {
 		c.metrics.SetWarmTagTimestamp(seed.TagCreateTime)
+		c.recycleStaleIdleRunner(reapCtx, seed.SourceTag)
 	}
 
-	// Retry unsatisfied level-triggered demand in case HPA added worker capacity (H12).
+	// Retry unsatisfied level-triggered demand in case HPA added worker capacity
+	// or a stale idle runner was just recycled onto a newer warm tag (H12).
 	if err := c.retryLevelDemand(ctx); err != nil {
 		c.logger.Warn("reap retry demand failed", slog.String("error", err.Error()))
 	}
+}
+
+// recycleStaleIdleRunner lazily recycles at most one idle level-triggered runner
+// whose sourceTag lags latestTag. Busy runners, adopted runners, and edge-driven
+// runners are never touched, and recycling is skipped when a spawn or delete is
+// already in flight, when acquired jobs have not yet reported JobStarted, or
+// when current capacity is unsatisfied. Callers invoke retryLevelDemand
+// immediately afterward to replenish the recycled slot on the new warm tag.
+func (c *Controller) recycleStaleIdleRunner(ctx context.Context, latestTag string) {
+	if latestTag == "" {
+		return
+	}
+
+	c.mu.Lock()
+	if !c.hasLevelDemand {
+		c.mu.Unlock()
+		return
+	}
+	busyCount := 0
+	var candidateName string
+	var candidate *runnerRecord
+	for name, rec := range c.runners {
+		switch rec.state {
+		case stateCreating, stateDeleting:
+			c.mu.Unlock()
+			return
+		case stateBusy:
+			busyCount++
+		case stateIdle:
+			if rec.edgeDriven || rec.sourceTag == latestTag {
+				continue
+			}
+			if candidate == nil || rec.createdAt.Before(candidate.createdAt) ||
+				(rec.createdAt.Equal(candidate.createdAt) && name < candidateName) {
+				candidateName = name
+				candidate = rec
+			}
+		}
+	}
+	if candidate == nil {
+		c.mu.Unlock()
+		return
+	}
+	if busyCount < c.levelAssignedJobs {
+		c.mu.Unlock()
+		return
+	}
+	current := c.nonDeletingCountLocked()
+	targetDemand := c.minRunners + c.levelAssignedJobs
+	desired := min(c.effectiveMaxRunnersLocked(), targetDemand)
+	if current < desired {
+		c.mu.Unlock()
+		return
+	}
+	if c.minRunners > 0 && c.effectiveMaxRunnersLocked() < min(current, targetDemand) {
+		c.mu.Unlock()
+		return
+	}
+
+	oldTag := candidate.sourceTag
+	uid := candidate.uid
+	candidate.state = stateDeleting
+	c.publishMetricsLocked()
+	c.mu.Unlock()
+
+	c.logger.Info("recycling stale idle runner for new warm tag",
+		slog.String("runner", candidateName),
+		slog.String("old_source_tag", oldTag),
+		slog.String("new_source_tag", latestTag),
+	)
+
+	if err := c.runtime.DeleteRunner(ctx, candidateName, uid); err != nil {
+		c.logger.Warn("recycle stale idle runner delete failed; will retry on reap",
+			slog.String("runner", candidateName),
+			slog.String("old_source_tag", oldTag),
+			slog.String("new_source_tag", latestTag),
+			slog.String("error", err.Error()),
+		)
+		return
+	}
+
+	c.mu.Lock()
+	delete(c.runners, candidateName)
+	c.publishMetricsLocked()
+	c.mu.Unlock()
+	c.metrics.recycledTotal.Inc()
 }
 
 // Shutdown optionally deletes tracked actors when the controller terminates.
