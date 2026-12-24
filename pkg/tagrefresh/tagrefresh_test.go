@@ -3,6 +3,7 @@ package tagrefresh
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,7 @@ type fakeControl struct {
 	createTagBeforeReady  bool
 	resumeFailCount       int
 	resumeCalls           int
+	resumeErrFn           func(actorName string, call int) error
 }
 
 func newFakeControl() *fakeControl {
@@ -165,10 +167,16 @@ func (f *fakeControl) CreateActorEgressPolicy(_ context.Context, req *ateapi.Cre
 	return req.GetEgressPolicy(), nil
 }
 
-func (f *fakeControl) ResumeActor(_ context.Context, _ *ateapi.ResumeActorRequest) (*ateapi.ResumeActorResponse, error) {
+func (f *fakeControl) ResumeActor(_ context.Context, req *ateapi.ResumeActorRequest) (*ateapi.ResumeActorResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.resumeCalls++
+	if f.resumeErrFn != nil {
+		if err := f.resumeErrFn(req.GetActor().GetName(), f.resumeCalls); err != nil {
+			return nil, err
+		}
+		return &ateapi.ResumeActorResponse{Resumed: true}, nil
+	}
 	if f.resumeFailCount > 0 {
 		f.resumeFailCount--
 		return nil, status.Error(codes.ResourceExhausted, "no worker has room for the actor")
@@ -586,5 +594,249 @@ func TestReconcileWaitsForAsyncDurableUploadBeforeCreateTag(t *testing.T) {
 	}
 	if len(fake.createdActors) == 0 || fake.getActorCalls[fake.createdActors[0].GetMetadata().GetName()] != 3 {
 		t.Fatalf("expected 3 GetActor polls before CreateTag, got %+v", fake.getActorCalls)
+	}
+}
+
+func TestVerifyTagRestoreRetriesOnceOnTransientRestoreTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "grpc_deadline_exceeded",
+			err:  status.Error(codes.DeadlineExceeded, "CallAteletRestore: context deadline exceeded"),
+		},
+		{
+			name: "grpc_internal_wrapped_deadline",
+			err:  status.Error(codes.Internal, "CallAteletRestore: context deadline exceeded"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+			fake := newFakeControl()
+			fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", baseTime)}
+			verifyAttempts := 0
+			fake.resumeErrFn = func(actorName string, _ int) error {
+				if strings.HasPrefix(actorName, "tag-refresh-v-") {
+					verifyAttempts++
+					if verifyAttempts == 1 {
+						return tc.err
+					}
+				}
+				return nil
+			}
+
+			router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/warm":
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true,"status":"succeeded"}`))
+				case "/healthz":
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true,"runner_started":false}`))
+				}
+			}))
+			defer router.Close()
+
+			conn := startFakeControl(t, fake)
+			cfg := DefaultConfig()
+			cfg.Atespace = "ci-runners"
+			cfg.TemplatePrefix = "ci-runner-gs-"
+			cfg.TagPrefix = "ci-runner-t-"
+			cfg.Revision = "abcdef0123456789"
+			cfg.PollInterval = time.Millisecond
+			cfg.AllowInsecure = true
+
+			rec, err := New(cfg, conn, router.URL, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := rec.Run(context.Background())
+			if err != nil {
+				t.Fatalf("expected verify retry to succeed and preserve tag: %v", err)
+			}
+			if res.Generation != 1 || res.TagName == "" {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			if verifyAttempts != 2 {
+				t.Fatalf("expected 2 verify restore attempts, got %d", verifyAttempts)
+			}
+			if len(fake.deletedTags) != 0 || len(fake.tags) != 1 {
+				t.Fatalf("expected verified tag preserved, tags=%d deletedTags=%v", len(fake.tags), fake.deletedTags)
+			}
+			if len(fake.actors) != 0 || len(fake.deletedActors) != 3 {
+				// 1 maint actor + 2 verify actors (timed-out attempt 1 + succeeding attempt 2)
+				t.Fatalf("expected all actors cleaned up, remaining=%d deleted=%v", len(fake.actors), fake.deletedActors)
+			}
+		})
+	}
+}
+
+func TestVerifyTagRestoreCleansUpTagAfterExhaustedRestoreTimeouts(t *testing.T) {
+	baseTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	fake := newFakeControl()
+	fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", baseTime)}
+	verifyAttempts := 0
+	fake.resumeErrFn = func(actorName string, _ int) error {
+		if strings.HasPrefix(actorName, "tag-refresh-v-") {
+			verifyAttempts++
+			return status.Error(codes.DeadlineExceeded, "CallAteletRestore: context deadline exceeded")
+		}
+		return nil
+	}
+
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/warm":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"status":"succeeded"}`))
+		}
+	}))
+	defer router.Close()
+
+	conn := startFakeControl(t, fake)
+	cfg := DefaultConfig()
+	cfg.Atespace = "ci-runners"
+	cfg.TemplatePrefix = "ci-runner-gs-"
+	cfg.TagPrefix = "ci-runner-t-"
+	cfg.Revision = "abcdef0123456789"
+	cfg.PollInterval = time.Millisecond
+	cfg.AllowInsecure = true
+
+	rec, err := New(cfg, conn, router.URL, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Run(context.Background()); err == nil {
+		t.Fatal("expected error when both verify restore attempts time out")
+	}
+	if verifyAttempts != maxRestoreAttempts {
+		t.Fatalf("expected %d verify attempts, got %d", maxRestoreAttempts, verifyAttempts)
+	}
+	if len(fake.tags) != 0 || len(fake.deletedTags) != 1 {
+		t.Fatalf("expected tag cleaned up after exhausted verify retries, tags=%d deleted=%v", len(fake.tags), fake.deletedTags)
+	}
+	if len(fake.actors) != 0 {
+		t.Fatalf("expected all actors deleted, remaining=%+v", fake.actors)
+	}
+}
+
+func TestMaintenanceActorRetriesOnceOnTransientRestoreTimeout(t *testing.T) {
+	baseTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	fake := newFakeControl()
+	fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", baseTime)}
+	maintAttempts := 0
+	fake.resumeErrFn = func(actorName string, _ int) error {
+		if !strings.HasPrefix(actorName, "tag-refresh-v-") {
+			maintAttempts++
+			if maintAttempts == 1 {
+				return status.Error(codes.DeadlineExceeded, "CallAteletRestore: context deadline exceeded")
+			}
+		}
+		return nil
+	}
+
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/warm":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"status":"succeeded"}`))
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"runner_started":false}`))
+		}
+	}))
+	defer router.Close()
+
+	conn := startFakeControl(t, fake)
+	cfg := DefaultConfig()
+	cfg.Atespace = "ci-runners"
+	cfg.TemplatePrefix = "ci-runner-gs-"
+	cfg.TagPrefix = "ci-runner-t-"
+	cfg.Revision = "abcdef0123456789"
+	cfg.PollInterval = time.Millisecond
+	cfg.AllowInsecure = true
+
+	rec, err := New(cfg, conn, router.URL, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := rec.Run(context.Background())
+	if err != nil {
+		t.Fatalf("expected maintenance actor retry to succeed: %v", err)
+	}
+	if res.Generation != 1 || maintAttempts != 2 {
+		t.Fatalf("unexpected res=%+v maintAttempts=%d", res, maintAttempts)
+	}
+	if len(fake.egressPolicies) != 2 {
+		t.Fatalf("expected egress policy attached to both maintenance actor attempts, got %d", len(fake.egressPolicies))
+	}
+	if len(fake.actors) != 0 || len(fake.deletedActors) != 3 {
+		// 2 maint actors + 1 verify actor
+		t.Fatalf("expected all actors deleted, remaining=%d deleted=%v", len(fake.actors), fake.deletedActors)
+	}
+}
+
+func TestNonTransientRestoreErrorDoesNotRetry(t *testing.T) {
+	baseTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	fake := newFakeControl()
+	fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", baseTime)}
+	fake.resumeErrFn = func(string, int) error {
+		return status.Error(codes.PermissionDenied, "forbidden")
+	}
+
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer router.Close()
+
+	conn := startFakeControl(t, fake)
+	cfg := DefaultConfig()
+	cfg.Atespace = "ci-runners"
+	cfg.TemplatePrefix = "ci-runner-gs-"
+	cfg.TagPrefix = "ci-runner-t-"
+	cfg.Revision = "abcdef0123456789"
+	cfg.PollInterval = time.Millisecond
+	cfg.AllowInsecure = true
+
+	rec, err := New(cfg, conn, router.URL, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Run(context.Background()); err == nil {
+		t.Fatal("expected PermissionDenied error")
+	}
+	if fake.resumeCalls != 1 || len(fake.createdActors) != 1 || len(fake.actors) != 0 {
+		t.Fatalf("expected single attempt without retry, resumeCalls=%d created=%d remaining=%d",
+			fake.resumeCalls, len(fake.createdActors), len(fake.actors))
+	}
+}
+
+func TestIsTransientRestoreTimeout(t *testing.T) {
+	liveCtx := context.Background()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cases := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{"nil", liveCtx, nil, false},
+		{"deadline_exceeded", liveCtx, status.Error(codes.DeadlineExceeded, "CallAteletRestore: context deadline exceeded"), true},
+		{"aborted", liveCtx, status.Error(codes.Aborted, "conflict"), true},
+		{"wrapped_deadline", liveCtx, fmt.Errorf("resume: %w", status.Error(codes.DeadlineExceeded, "timeout")), true},
+		{"internal_deadline_msg", liveCtx, status.Error(codes.Internal, "CallAteletRestore: context deadline exceeded"), true},
+		{"unknown_deadline_msg", liveCtx, status.Error(codes.Unknown, "CallAteletRestore: context deadline exceeded"), true},
+		{"internal_other", liveCtx, status.Error(codes.Internal, "boom"), false},
+		{"permission_denied", liveCtx, status.Error(codes.PermissionDenied, "denied"), false},
+		{"local_deadline_live_parent", liveCtx, context.DeadlineExceeded, true},
+		{"canceled_parent", canceledCtx, status.Error(codes.DeadlineExceeded, "CallAteletRestore: context deadline exceeded"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTransientRestoreTimeout(tc.ctx, tc.err); got != tc.want {
+				t.Fatalf("isTransientRestoreTimeout(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }

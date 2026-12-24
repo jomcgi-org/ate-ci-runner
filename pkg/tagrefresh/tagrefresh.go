@@ -53,8 +53,9 @@ import (
 )
 
 const (
-	targetActorHeader = "ate-target-actor"
-	maxTagNameLen     = 63
+	targetActorHeader  = "ate-target-actor"
+	maxTagNameLen      = 63
+	maxRestoreAttempts = 2
 )
 
 var (
@@ -550,9 +551,6 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		return Result{}, err
 	}
 
-	maintActor := r.cfg.MaintActorPrefix + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
-	maintRef := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: maintActor}
-
 	r.logger.Info("starting incremental snapshot tag refresh",
 		slog.String("template", tplName),
 		slog.String("template_uid", tplUID),
@@ -561,41 +559,15 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		slog.Int("generation", nextGen),
 		slog.Bool("rebased", rebased),
 		slog.String("revision", rev12),
-		slog.String("maintenance_actor", maintActor),
 	)
 
-	actorSpec := &ateapi.Actor{
-		Metadata:      &ateapi.ResourceMetadata{Atespace: r.cfg.Atespace, Name: maintActor},
-		ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: tplName},
-	}
-	if parentTag != "" {
-		actorSpec.SourceTag = &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: parentTag}
-	}
-
-	created, err := r.control.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: actorSpec})
-	if err != nil {
-		return Result{}, fmt.Errorf("create maintenance actor %s: %w", maintActor, err)
-	}
-	maintUID := created.GetMetadata().GetUid()
-	defer func() {
-		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		if err := r.deleteActor(delCtx, maintActor, maintUID); err != nil {
-			r.logger.Warn("delete maintenance actor failed", slog.String("actor", maintActor), slog.String("error", err.Error()))
-		}
-	}()
-
 	egressPol := substrate.BuildEgressPolicy(r.cfg.Atespace, r.cfg.HTTPEgress, r.cfg.HTTPSEgress, r.cfg.TLSHosts)
-	if _, err := r.control.CreateActorEgressPolicy(ctx, &ateapi.CreateActorEgressPolicyRequest{
-		Actor:        maintRef,
-		EgressPolicy: egressPol,
-	}); err != nil {
-		return Result{}, fmt.Errorf("create maintenance egress policy for %s: %w", maintActor, err)
+	maintActor, maintUID, err := r.startMaintenanceActor(ctx, tplName, parentTag, egressPol)
+	if err != nil {
+		return Result{}, err
 	}
-
-	if err := r.resumeActorWithRetry(ctx, maintRef); err != nil {
-		return Result{}, fmt.Errorf("resume maintenance actor %s: %w", maintActor, err)
-	}
+	maintRef := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: maintActor}
+	defer r.cleanupActor(ctx, "maintenance", maintActor, maintUID)
 
 	warmStart := time.Now()
 	warmCtx, warmCancel := context.WithTimeout(ctx, r.cfg.WarmTimeout)
@@ -1008,7 +980,94 @@ func (r *Reconciler) waitForTagReady(ctx context.Context, tagName string) error 
 	}
 }
 
+func (r *Reconciler) startMaintenanceActor(
+	ctx context.Context,
+	tplName, parentTag string,
+	egressPol *ateapi.EgressPolicy,
+) (string, string, error) {
+	retryDelay := r.restoreRetryDelay()
+	for attempt := 1; attempt <= maxRestoreAttempts; attempt++ {
+		maintActor := r.cfg.MaintActorPrefix + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+		maintRef := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: maintActor}
+
+		actorSpec := &ateapi.Actor{
+			Metadata:      &ateapi.ResourceMetadata{Atespace: r.cfg.Atespace, Name: maintActor},
+			ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: tplName},
+		}
+		if parentTag != "" {
+			actorSpec.SourceTag = &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: parentTag}
+		}
+
+		created, err := r.control.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: actorSpec})
+		if err != nil {
+			return "", "", fmt.Errorf("create maintenance actor %s: %w", maintActor, err)
+		}
+		maintUID := created.GetMetadata().GetUid()
+
+		if _, err := r.control.CreateActorEgressPolicy(ctx, &ateapi.CreateActorEgressPolicyRequest{
+			Actor:        maintRef,
+			EgressPolicy: egressPol,
+		}); err != nil {
+			r.cleanupActor(ctx, "maintenance", maintActor, maintUID)
+			return "", "", fmt.Errorf("create maintenance egress policy for %s: %w", maintActor, err)
+		}
+
+		err = r.resumeActorWithRetry(ctx, maintRef)
+		if err == nil {
+			r.logger.Info("maintenance actor resumed",
+				slog.String("actor", maintActor),
+				slog.Int("attempt", attempt),
+			)
+			return maintActor, maintUID, nil
+		}
+
+		r.cleanupActor(ctx, "maintenance", maintActor, maintUID)
+		if attempt < maxRestoreAttempts && isTransientRestoreTimeout(ctx, err) {
+			r.logger.Warn("maintenance actor restore timed out; retrying with a fresh actor",
+				slog.String("actor", maintActor),
+				slog.Int("attempt", attempt),
+				slog.Int("max_attempts", maxRestoreAttempts),
+				slog.String("error", err.Error()),
+			)
+			select {
+			case <-ctx.Done():
+				return "", "", fmt.Errorf("resume maintenance actor %s: %w", maintActor, ctx.Err())
+			case <-time.After(retryDelay):
+			}
+			continue
+		}
+		return "", "", fmt.Errorf("resume maintenance actor %s: %w", maintActor, err)
+	}
+	return "", "", errors.New("resume maintenance actor: exhausted attempts")
+}
+
 func (r *Reconciler) verifyTagRestore(ctx context.Context, tplName, tagName string) error {
+	retryDelay := r.restoreRetryDelay()
+	for attempt := 1; attempt <= maxRestoreAttempts; attempt++ {
+		err, retryable := r.verifyTagRestoreOnce(ctx, tplName, tagName)
+		if err == nil {
+			return nil
+		}
+		if attempt < maxRestoreAttempts && retryable {
+			r.logger.Warn("verify actor restore timed out; retrying with a fresh actor before discarding tag",
+				slog.String("tag", tagName),
+				slog.Int("attempt", attempt),
+				slog.Int("max_attempts", maxRestoreAttempts),
+				slog.String("error", err.Error()),
+			)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(retryDelay):
+			}
+			continue
+		}
+		return err
+	}
+	return errors.New("verify tag restore: exhausted attempts")
+}
+
+func (r *Reconciler) verifyTagRestoreOnce(ctx context.Context, tplName, tagName string) (error, bool) {
 	verifyActor := r.cfg.MaintActorPrefix + "v-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	verifyRef := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: verifyActor}
 
@@ -1020,17 +1079,13 @@ func (r *Reconciler) verifyTagRestore(ctx context.Context, tplName, tagName stri
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("create verify actor %s: %w", verifyActor, err)
+		return fmt.Errorf("create verify actor %s: %w", verifyActor, err), false
 	}
 	verifyUID := created.GetMetadata().GetUid()
-	defer func() {
-		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		_ = r.deleteActor(delCtx, verifyActor, verifyUID)
-	}()
+	defer r.cleanupActor(ctx, "verify", verifyActor, verifyUID)
 
 	if err := r.resumeActorWithRetry(ctx, verifyRef); err != nil {
-		return fmt.Errorf("resume verify actor %s: %w", verifyActor, err)
+		return fmt.Errorf("resume verify actor %s: %w", verifyActor, err), isTransientRestoreTimeout(ctx, err)
 	}
 
 	target := r.cfg.Atespace + "/" + verifyActor
@@ -1040,13 +1095,13 @@ func (r *Reconciler) verifyTagRestore(ctx context.Context, tplName, tagName stri
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return ctx.Err(), false
 			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
 			}
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
-			return err
+			return err, false
 		}
 		req.Header.Set(targetActorHeader, target)
 		req.Header.Set("User-Agent", "ate-ci-runner")
@@ -1068,20 +1123,20 @@ func (r *Reconciler) verifyTagRestore(ctx context.Context, tplName, tagName stri
 			RunnerStarted bool `json:"runner_started"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			return fmt.Errorf("parse verify /healthz JSON: %w", err)
+			return fmt.Errorf("parse verify /healthz JSON: %w", err), false
 		}
 		if !parsed.OK {
-			return fmt.Errorf("verify /healthz returned ok=false: %s", strings.TrimSpace(string(body)))
+			return fmt.Errorf("verify /healthz returned ok=false: %s", strings.TrimSpace(string(body))), false
 		}
 		if parsed.RunnerStarted {
-			return errors.New("verify /healthz reported runner_started=true (tainted snapshot)")
+			return errors.New("verify /healthz reported runner_started=true (tainted snapshot)"), false
 		}
-		return nil
+		return nil, false
 	}
 	if lastErr == nil {
 		lastErr = errors.New("verify /healthz failed")
 	}
-	return lastErr
+	return lastErr, false
 }
 
 func (r *Reconciler) pruneTags(ctx context.Context, readyDesc []*ateapi.Tag, stalePending []*ateapi.Tag, protectTag string) ([]string, error) {
@@ -1193,6 +1248,53 @@ func (r *Reconciler) resumeActorWithRetry(ctx context.Context, actorRef *ateapi.
 		case <-time.After(retryInterval):
 		}
 	}
+}
+
+func (r *Reconciler) restoreRetryDelay() time.Duration {
+	delay := r.cfg.PollInterval
+	if delay <= 0 || delay > 2*time.Second {
+		return 2 * time.Second
+	}
+	return delay
+}
+
+func (r *Reconciler) cleanupActor(ctx context.Context, role, name, uid string) {
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := r.deleteActor(delCtx, name, uid); err != nil {
+		r.logger.Warn("delete "+role+" actor failed",
+			slog.String("actor", name),
+			slog.String("error", err.Error()),
+		)
+	}
+}
+
+// isTransientRestoreTimeout reports whether err is a transient server-side
+// restore timeout or contention abort (such as ate-api-server's 5m
+// CallAteletRestore deadline on a cold node) while parentCtx is still live.
+func isTransientRestoreTimeout(parentCtx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return false
+	}
+	type grpcStatus interface {
+		GRPCStatus() *status.Status
+	}
+	var gs grpcStatus
+	if errors.As(err, &gs) {
+		st := gs.GRPCStatus()
+		switch st.Code() {
+		case codes.DeadlineExceeded, codes.Aborted:
+			return true
+		case codes.Internal, codes.Unknown:
+			return strings.Contains(strings.ToLower(st.Message()), "context deadline exceeded")
+		default:
+			return false
+		}
+	}
+	return errors.Is(err, context.DeadlineExceeded)
 }
 
 func (r *Reconciler) deleteActor(ctx context.Context, name, uid string) error {
