@@ -50,6 +50,61 @@ jobs:
           KO_DOCKER_REPO: ko.local
         run: ko build --local --bare --sbom=none ./cmd/ate-ci-runner
 
+  base-image:
+    name: Seed base image build smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - uses: ko-build/setup-ko@61b4d1d396f5b2e7d6bb6fefdce3dc38d1a13445 # v0.10
+
+      - name: Build local agent image
+        id: ko
+        env:
+          VERSION: ci-smoke
+          KO_DOCKER_REPO: ko.local
+        run: |
+          set -euo pipefail
+          ref="$(ko build --local --bare --sbom=none -t ci-smoke ./cmd/ate-ci-runner)"
+          echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build base image for linux/amd64
+        env:
+          ATE_CI_RUNNER_IMAGE: ${{ steps.ko.outputs.ref }}
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 \
+            --build-arg "ATE_CI_RUNNER_IMAGE=${ATE_CI_RUNNER_IMAGE}" \
+            -t ate-ci-runner-base:ci-smoke -f seed/base.Dockerfile seed
+
+      - name: Verify the arm64 runner download and checksum
+        env:
+          ATE_CI_RUNNER_IMAGE: ${{ steps.ko.outputs.ref }}
+        run: |
+          set -euo pipefail
+          docker build --platform linux/arm64 --target actions-runner \
+            --build-arg "ATE_CI_RUNNER_IMAGE=${ATE_CI_RUNNER_IMAGE}" \
+            -f seed/base.Dockerfile seed
+
+      - name: Start the agent and check /healthz
+        run: |
+          set -euo pipefail
+          docker run -d --name base-smoke -p 127.0.0.1:18080:80 ate-ci-runner-base:ci-smoke
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/healthz; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs base-smoke
+          exit 1
+
   apko:
     name: Validate seed/apko.yaml against Wolfi
     runs-on: ubuntu-24.04
@@ -225,6 +280,70 @@ jobs:
             --set trigger.enabled=true --set tagRefresh.enabled=false --set seedRefresh.enabled=false
           expect_fail 'already used by' --set trigger.enabled=true --set trigger.addr=127.0.0.1:9090
           expect_fail 'already used by' --set trigger.enabled=true --set provider.type=webhook
+
+      - name: Verify shared-pool, egress preset, cleanup, and doctor rendering
+        run: |
+          set -euo pipefail
+          render() {
+            helm template ate-ci-runner charts/ate-ci-runner --namespace ate-system "$@"
+          }
+          has() { grep -qF -- "$1" "$2" || { echo "Missing in $2: $1" >&2; exit 1; }; }
+          lacks() { if grep -qF -- "$1" "$2"; then echo "Unexpected in $2: $1" >&2; exit 1; fi; }
+
+          # Everything is off by default.
+          render -f examples/bazel-values.yaml > /tmp/shared-off.yaml
+          for s in helm.sh/hook extraPresets cleanup-scaleset doctor; do
+            lacks "$s" /tmp/shared-off.yaml
+          done
+
+          # The default KEDA query packs the actors of all releases that share the pool.
+          render -f examples/generated-bazel-values.yaml > /tmp/shared-keda.yaml
+          has 'max by (atespace, scale_set) ({__name__=~\"ate_ci_runner_actors_(active|desired)\",pool_namespace=\"substrate-bazel-pr\",pool=\"bazel-pr\"})' /tmp/shared-keda.yaml
+          has 'max by (atespace, scale_set) (ate_ci_runner_external_actors_active{pool_namespace=\"substrate-bazel-pr\",pool=\"bazel-pr\"})' /tmp/shared-keda.yaml
+          render -f examples/generated-bazel-values.yaml --set-string 'keda.prometheus.query=vector(1)' > /tmp/shared-keda-custom.yaml
+          has 'query: "vector(1)"' /tmp/shared-keda-custom.yaml
+          lacks 'max by (atespace, scale_set)' /tmp/shared-keda-custom.yaml
+
+          # tagRefresh identifies the pool, so coldQueue can count the runners of all releases.
+          tag_refresh() {
+            render -f examples/incremental-tags-values.yaml \
+              --show-only templates/cronjob-tag-refresh.yaml "$@"
+          }
+          tag_refresh --set tagRefresh.coldQueue.enabled=true > /tmp/shared-cold-queue.yaml
+          has '--pool-namespace=substrate-ci-incremental' /tmp/shared-cold-queue.yaml
+          has '--pool-name=ci-incremental' /tmp/shared-cold-queue.yaml
+          lacks '--cold-queue-prom-url' /tmp/shared-cold-queue.yaml
+          tag_refresh --set tagRefresh.coldQueue.enabled=true \
+            --set tagRefresh.coldQueue.prometheusUrl=http://prometheus.example:9090 > /tmp/shared-cold-queue-prom.yaml
+          has '--cold-queue-prom-url=http://prometheus.example:9090' /tmp/shared-cold-queue-prom.yaml
+
+          # Custom egress presets reach the runner policy and the separate maintenance policy.
+          render -f examples/incremental-tags-values.yaml \
+            --set 'egress.presets={corp-artifacts}' \
+            --set 'egress.extraPresets.corp-artifacts={artifacts.example.com}' \
+            --show-only templates/configmap-egress.yaml > /tmp/shared-egress.yaml
+          has 'extraPresets:' /tmp/shared-egress.yaml
+          has '- artifacts.example.com' /tmp/shared-egress.yaml
+          render -f examples/incremental-tags-values.yaml \
+            --set 'tagRefresh.egress.extraPresets.corp-artifacts={maintenance.example.com}' \
+            --show-only templates/configmap-tag-refresh-egress.yaml > /tmp/shared-tag-egress.yaml
+          has '- maintenance.example.com' /tmp/shared-tag-egress.yaml
+
+          # The hooks are opt-in, and the network policies admit their pods.
+          hooks=(--set provider.github.deleteScaleSetOnUninstall=true --set doctor.testHook.enabled=true)
+          for mode in none kubernetes cilium; do
+            render -f examples/bazel-values.yaml "${hooks[@]}" --set "networkPolicy.mode=${mode}" > "/tmp/shared-hooks-${mode}.yaml"
+            for s in 'helm.sh/hook: pre-delete' '- cleanup-scaleset' 'helm.sh/hook: test' '- doctor'; do
+              has "$s" "/tmp/shared-hooks-${mode}.yaml"
+            done
+          done
+          for mode in kubernetes cilium; do
+            has 'values: ["controller","doctor","cleanup-scaleset"]' "/tmp/shared-hooks-${mode}.yaml"
+          done
+          # Only the github provider has a scale set to delete.
+          render -f examples/webhook-values.yaml "${hooks[@]}" > /tmp/shared-hooks-webhook.yaml
+          lacks cleanup-scaleset /tmp/shared-hooks-webhook.yaml
+          has 'helm.sh/hook: test' /tmp/shared-hooks-webhook.yaml
 
       - name: Verify checked-in rendered manifests are up to date
         run: |

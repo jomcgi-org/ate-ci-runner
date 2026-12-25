@@ -7,4 +7,4 @@ metadata:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 data:
   egress.yaml: |
-    {{- toYaml .Values.egress | nindent 4 }}
+    {{- include "ate-ci-runner.egressYaml" .Values.egress | nindent 4 }}

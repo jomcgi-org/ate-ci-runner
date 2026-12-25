@@ -264,3 +264,120 @@ true
 {{- "" -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Egress config as YAML. An empty extraPresets is omitted to keep the rendered policy short. */}}
+{{- define "ate-ci-runner.egressYaml" -}}
+{{- if .extraPresets -}}
+{{- toYaml . -}}
+{{- else -}}
+{{- toYaml (omit . "extraPresets") -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Volumes that hold the controller's identity and credentials, shared by the Deployment and the
+doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes API token>).
+*/}}
+{{- define "ate-ci-runner.controllerVolumeMounts" -}}
+- name: ci-secret
+  mountPath: /var/run/ci-secret
+  readOnly: true
+- name: egress-config
+  mountPath: /etc/ate-ci-runner
+  readOnly: true
+- name: ate-token
+  mountPath: /var/run/ate
+  readOnly: true
+- name: router-cert
+  mountPath: /var/run/router
+  readOnly: true
+- name: router-ca
+  mountPath: /var/run/router-ca
+  readOnly: true
+{{- if .kubeAPI }}
+- name: k8s-api-token
+  mountPath: /var/run/k8s
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "ate-ci-runner.controllerVolumes" -}}
+- name: ci-secret
+  secret:
+    secretName: {{ required "provider.existingSecret is required" .ctx.Values.provider.existingSecret | quote }}
+    defaultMode: 0440
+- name: egress-config
+  configMap:
+    name: {{ include "ate-ci-runner.fullname" .ctx }}-egress
+- name: ate-token
+  projected:
+    sources:
+      - serviceAccountToken:
+          audience: {{ .ctx.Values.substrate.ateApiTokenAudience | quote }}
+          expirationSeconds: 3600
+          path: token
+- name: router-cert
+  projected:
+    sources:
+      - podCertificate:
+          signerName: podidentity.podcert.ate.dev/identity
+          keyType: ECDSAP384
+          credentialBundlePath: credential-bundle.pem
+- name: router-ca
+  projected:
+    sources:
+      - clusterTrustBundle:
+          signerName: servicedns.podcert.ate.dev/identity
+          labelSelector:
+            matchLabels:
+              podcert.ate.dev/canarying: live
+          path: trust-bundle.pem
+{{- if .kubeAPI }}
+- name: k8s-api-token
+  projected:
+    sources:
+      - serviceAccountToken:
+          expirationSeconds: 3600
+          path: token
+      - configMap:
+          name: kube-root-ca.crt
+          items:
+            - key: ca.crt
+              path: ca.crt
+{{- end }}
+{{- end -}}
+
+{{/* Non-empty when the doctor `helm test` pod is enabled. */}}
+{{- define "ate-ci-runner.doctorEnabled" -}}
+{{- if and .Values.doctor .Values.doctor.testHook .Values.doctor.testHook.enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* Non-empty when uninstalling the release also deletes the GitHub scale set. */}}
+{{- define "ate-ci-runner.cleanupScaleSetEnabled" -}}
+{{- if and (eq .Values.provider.type "github") .Values.provider.github.deleteScaleSetOnUninstall -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* Selects the controller and the enabled hook pods, which need the same network access. */}}
+{{- define "ate-ci-runner.controllerPolicySelector" -}}
+{{- $hooks := list -}}
+{{- if include "ate-ci-runner.doctorEnabled" . -}}
+{{- $hooks = append $hooks "doctor" -}}
+{{- end -}}
+{{- if include "ate-ci-runner.cleanupScaleSetEnabled" . -}}
+{{- $hooks = append $hooks "cleanup-scaleset" -}}
+{{- end -}}
+matchLabels:
+{{- if $hooks }}
+  {{- include "ate-ci-runner.selectorLabels" . | nindent 2 }}
+matchExpressions:
+  - key: app.kubernetes.io/component
+    operator: In
+    values: {{ toJson (prepend $hooks "controller") }}
+{{- else }}
+  {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 2 }}
+{{- end }}
+{{- end -}}

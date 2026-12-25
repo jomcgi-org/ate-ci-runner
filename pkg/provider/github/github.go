@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -62,6 +63,38 @@ func (c Config) Validate() error {
 		return errors.New("github secret dir is required")
 	}
 	return nil
+}
+
+// EgressHosts returns DefaultEgressHosts plus the GitHub Enterprise Server or data residency
+// hostname of RegistrationURL, so runners can reach the server that they register with.
+func (c Config) EgressHosts() []string {
+	hosts := slices.Clone(DefaultEgressHosts)
+	u, err := url.Parse(strings.TrimSpace(c.RegistrationURL))
+	if err != nil {
+		return hosts
+	}
+	if host := strings.ToLower(u.Hostname()); host != "" && !slices.Contains(hosts, host) {
+		hosts = append(hosts, host)
+	}
+	return hosts
+}
+
+// IsOrgRegistrationURL reports whether rawURL registers runners for a whole organization
+// (https://github.com/my-org) and not for one repository (https://github.com/my-org/my-repo).
+func IsOrgRegistrationURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	segments := strings.FieldsFunc(u.Path, func(r rune) bool { return r == '/' })
+	return len(segments) == 1
+}
+
+// UsesOrgDefaultRunnerGroup reports whether the scale set is in the default runner group of
+// an organization, which every repository permitted by that group can target.
+func (c Config) UsesOrgDefaultRunnerGroup() bool {
+	return IsOrgRegistrationURL(c.RegistrationURL) &&
+		(c.RunnerGroup == "" || c.RunnerGroup == scaleset.DefaultRunnerGroup)
 }
 
 // EffectiveLabels returns scaleset.Label entries, defaulting to ScaleSetName.
@@ -155,6 +188,8 @@ type ClientSubset interface {
 	GetRunnerGroupByName(ctx context.Context, runnerGroup string) (*scaleset.RunnerGroup, error)
 	GetRunnerScaleSet(ctx context.Context, runnerGroupID int, name string) (*scaleset.RunnerScaleSet, error)
 	CreateRunnerScaleSet(ctx context.Context, runnerScaleSet *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error)
+	UpdateRunnerScaleSet(ctx context.Context, runnerScaleSetID int, runnerScaleSet *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error)
+	DeleteRunnerScaleSet(ctx context.Context, runnerScaleSetID int) error
 	GenerateJitRunnerConfig(ctx context.Context, jitRunnerSetting *scaleset.RunnerScaleSetJitRunnerSetting, scaleSetID int) (*scaleset.RunnerScaleSetJitRunnerConfig, error)
 	MessageSessionClient(ctx context.Context, runnerScaleSetID int, owner string, options ...scaleset.HTTPOption) (*scaleset.MessageSessionClient, error)
 	SetSystemInfo(info scaleset.SystemInfo)
@@ -233,36 +268,71 @@ func newScalesetClient(cfg Config, creds Credentials) (*scaleset.Client, error) 
 // Name returns "github".
 func (p *Provider) Name() string { return "github" }
 
-// DefaultEgressHosts returns a copy of DefaultEgressHosts.
-func (p *Provider) DefaultEgressHosts() []string {
-	return append([]string(nil), DefaultEgressHosts...)
-}
+// DefaultEgressHosts returns the TLS hostnames that a runner of this scale set needs.
+func (p *Provider) DefaultEgressHosts() []string { return p.cfg.EgressHosts() }
 
-// EnsureScaleSet resolves or creates the configured GitHub Actions Runner Scale Set.
-func (p *Provider) EnsureScaleSet(ctx context.Context) (int, error) {
-	runnerGroupID := 1
+// FindScaleSet looks up the configured runner group and scale set without changing them.
+// The scale set is nil if it does not exist.
+func (p *Provider) FindScaleSet(ctx context.Context) (runnerGroupID int, found *scaleset.RunnerScaleSet, err error) {
+	runnerGroupID = 1
 	if p.cfg.RunnerGroup != "" && p.cfg.RunnerGroup != scaleset.DefaultRunnerGroup {
 		group, err := p.client.GetRunnerGroupByName(ctx, p.cfg.RunnerGroup)
 		if err != nil {
-			return 0, fmt.Errorf("get runner group %q: %w", p.cfg.RunnerGroup, err)
+			return 0, nil, fmt.Errorf("get runner group %q: %w", p.cfg.RunnerGroup, err)
 		}
 		runnerGroupID = group.ID
 	}
-
-	existing, err := p.client.GetRunnerScaleSet(ctx, runnerGroupID, p.cfg.ScaleSetName)
+	found, err = p.client.GetRunnerScaleSet(ctx, runnerGroupID, p.cfg.ScaleSetName)
 	if err != nil {
-		return 0, fmt.Errorf("get runner scale set %q: %w", p.cfg.ScaleSetName, err)
+		return 0, nil, fmt.Errorf("get runner scale set %q: %w", p.cfg.ScaleSetName, err)
+	}
+	return runnerGroupID, found, nil
+}
+
+// LabelsMatch reports whether existing has the configured labels. Order, case, and
+// duplicates do not matter, because GitHub matches runs-on labels case-insensitively.
+func (c Config) LabelsMatch(existing *scaleset.RunnerScaleSet) bool {
+	return slices.Equal(normalizedLabels(existing.Labels), normalizedLabels(c.EffectiveLabels()))
+}
+
+func normalizedLabels(labels []scaleset.Label) []string {
+	names := make([]string, 0, len(labels))
+	for _, l := range labels {
+		if name := strings.ToLower(strings.TrimSpace(l.Name)); name != "" {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// EnsureScaleSet resolves or creates the configured GitHub Actions Runner Scale Set, and
+// updates the labels of an existing one if they differ from the configuration.
+func (p *Provider) EnsureScaleSet(ctx context.Context) (int, error) {
+	runnerGroupID, existing, err := p.FindScaleSet(ctx)
+	if err != nil {
+		return 0, err
 	}
 	if existing != nil {
 		p.logger.Info("reusing existing runner scale set", slog.String("name", existing.Name), slog.Int("id", existing.ID))
-		p.scaleSetID = existing.ID
-		p.client.SetSystemInfo(scaleset.SystemInfo{
-			System:     "ate-ci-runner",
-			Subsystem:  "substrate-golden-snapshot",
-			CommitSHA:  p.cfg.Version,
-			Version:    p.cfg.Version,
-			ScaleSetID: existing.ID,
-		})
+		if !p.cfg.LabelsMatch(existing) {
+			want := p.cfg.EffectiveLabels()
+			if _, err := p.client.UpdateRunnerScaleSet(ctx, existing.ID, &scaleset.RunnerScaleSet{
+				Name:          existing.Name,
+				RunnerGroupID: runnerGroupID,
+				Labels:        want,
+				RunnerSetting: existing.RunnerSetting,
+			}); err != nil {
+				return 0, fmt.Errorf("update labels of runner scale set %q: %w", p.cfg.ScaleSetName, err)
+			}
+			p.logger.Info("reconciled runner scale set labels",
+				slog.String("name", existing.Name),
+				slog.Int("id", existing.ID),
+				slog.Any("old_labels", normalizedLabels(existing.Labels)),
+				slog.Any("new_labels", normalizedLabels(want)),
+			)
+		}
+		p.setScaleSet(existing.ID)
 		return existing.ID, nil
 	}
 
@@ -278,15 +348,37 @@ func (p *Provider) EnsureScaleSet(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("create runner scale set %q: %w", p.cfg.ScaleSetName, err)
 	}
 	p.logger.Info("created runner scale set", slog.String("name", created.Name), slog.Int("id", created.ID))
-	p.scaleSetID = created.ID
+	p.setScaleSet(created.ID)
+	return created.ID, nil
+}
+
+func (p *Provider) setScaleSet(id int) {
+	p.scaleSetID = id
 	p.client.SetSystemInfo(scaleset.SystemInfo{
 		System:     "ate-ci-runner",
 		Subsystem:  "substrate-golden-snapshot",
 		CommitSHA:  p.cfg.Version,
 		Version:    p.cfg.Version,
-		ScaleSetID: created.ID,
+		ScaleSetID: id,
 	})
-	return created.ID, nil
+}
+
+// DeleteScaleSet deletes the configured scale set from GitHub. It succeeds if the scale set
+// does not exist.
+func (p *Provider) DeleteScaleSet(ctx context.Context) error {
+	_, existing, err := p.FindScaleSet(ctx)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
+		p.logger.Info("runner scale set does not exist; nothing to delete", slog.String("name", p.cfg.ScaleSetName))
+		return nil
+	}
+	if err := p.client.DeleteRunnerScaleSet(ctx, existing.ID); err != nil {
+		return fmt.Errorf("delete runner scale set %q (id %d): %w", existing.Name, existing.ID, err)
+	}
+	p.logger.Info("deleted runner scale set", slog.String("name", existing.Name), slog.Int("id", existing.ID))
+	return nil
 }
 
 // MintBootstrap generates a single-use GitHub Actions JIT runner config.

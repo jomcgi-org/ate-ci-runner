@@ -3,13 +3,17 @@ package k8s
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -19,11 +23,28 @@ const (
 
 	// WorkerPoolLabel identifies pods managed by an Agent Substrate WorkerPool.
 	WorkerPoolLabel = "ate.dev/worker-pool"
+
+	// BusyLeaseAnnotationPrefix prefixes the per-owner lease annotations on worker pods.
+	// The value is the Unix time in seconds at which the lease expires.
+	BusyLeaseAnnotationPrefix = "ate-ci-runner.jomcgi.dev/busy-"
+
+	defaultLeaseTTL = 90 * time.Second
+
+	// Kubernetes limits the name part of an annotation key (after "/") to 63 characters.
+	maxLeaseOwnerLen = 63 - len("busy-")
+
+	// patchAttempts bounds the re-reads after another writer changed the pod.
+	patchAttempts = 3
 )
 
-// PodProtectorConfig configures a lightweight in-cluster Kubernetes PodProtector
-// that annotates busy Substrate worker pods with controller.kubernetes.io/pod-deletion-cost="1"
-// and idle worker pods with "0".
+var errConflict = errors.New("pod changed since it was read")
+
+// PodProtectorConfig configures a lightweight in-cluster Kubernetes PodProtector.
+//
+// Several controllers can share one WorkerPool, and each sees only the actors in its own
+// atespace. So each controller records what it knows as its own expiring lease annotation,
+// and derives controller.kubernetes.io/pod-deletion-cost from the leases of all owners:
+// "1" while any lease is live, "0" otherwise.
 type PodProtectorConfig struct {
 	// APIBaseURL defaults to https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT
 	// (or https://kubernetes.default.svc:443 when env vars are absent).
@@ -32,22 +53,33 @@ type PodProtectorConfig struct {
 	Namespace string
 	// PoolName is the WorkerPool name matched via label ate.dev/worker-pool=<PoolName>.
 	PoolName string
+	// Owner identifies this controller among those that share the pool, normally its
+	// Substrate atespace. Defaults to PoolName.
+	Owner string
+	// LeaseTTL is how long a busy lease outlives its last refresh (default 90s). It must be
+	// longer than the interval between ProtectBusyWorkers calls.
+	LeaseTTL time.Duration
 	// TokenFile is the path to a projected ServiceAccount bearer token, re-read on every pass.
 	TokenFile string
 	// CAFile is the path to the Kubernetes API server CA bundle PEM (e.g. kube-root-ca.crt).
 	CAFile string
 	// HTTPClient optionally overrides the HTTP client (primarily for unit tests).
 	HTTPClient *http.Client
+	// Now optionally overrides the clock (primarily for unit tests).
+	Now func() time.Time
 }
 
-// PodProtector updates controller.kubernetes.io/pod-deletion-cost annotations on WorkerPool pods
+// PodProtector updates busy leases and pod-deletion-cost annotations on WorkerPool pods
 // so HPA/KEDA scale-downs evict idle workers before workers hosting active CI or refresh actors.
 type PodProtector struct {
 	apiBaseURL string
 	namespace  string
 	poolName   string
+	leaseKey   string
+	leaseTTL   time.Duration
 	tokenFile  string
 	client     *http.Client
+	now        func() time.Time
 }
 
 // NewPodProtector constructs a PodProtector targeting a single WorkerPool namespace and name.
@@ -56,6 +88,21 @@ func NewPodProtector(cfg PodProtectorConfig) (*PodProtector, error) {
 	pool := strings.TrimSpace(cfg.PoolName)
 	if ns == "" || pool == "" {
 		return nil, errors.New("pod protector requires non-empty namespace and pool name")
+	}
+	owner := sanitizeLeaseOwner(cfg.Owner)
+	if owner == "" {
+		owner = sanitizeLeaseOwner(pool)
+	}
+	if owner == "" {
+		return nil, fmt.Errorf("pod protector owner %q and pool name %q have no valid annotation characters", cfg.Owner, pool)
+	}
+	ttl := cfg.LeaseTTL
+	if ttl <= 0 {
+		ttl = defaultLeaseTTL
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
 	}
 	httpClient, err := newHTTPClient(cfg.HTTPClient, cfg.CAFile)
 	if err != nil {
@@ -66,9 +113,29 @@ func NewPodProtector(cfg PodProtectorConfig) (*PodProtector, error) {
 		apiBaseURL: resolveAPIBaseURL(cfg.APIBaseURL),
 		namespace:  ns,
 		poolName:   pool,
+		leaseKey:   BusyLeaseAnnotationPrefix + owner,
+		leaseTTL:   ttl,
 		tokenFile:  strings.TrimSpace(cfg.TokenFile),
 		client:     httpClient,
+		now:        now,
 	}, nil
+}
+
+// sanitizeLeaseOwner maps owner to a valid annotation key suffix. An owner that is too long
+// keeps a hash of its full name, so two long names with a common prefix stay distinct.
+func sanitizeLeaseOwner(owner string) string {
+	clean := strings.Trim(strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.' {
+			return r
+		}
+		return '-'
+	}, strings.ToLower(strings.TrimSpace(owner))), "-.")
+	if len(clean) <= maxLeaseOwnerLen {
+		return clean
+	}
+	sum := sha256.Sum256([]byte(owner))
+	suffix := "-" + hex.EncodeToString(sum[:4])
+	return strings.TrimRight(clean[:maxLeaseOwnerLen-len(suffix)], "-.") + suffix
 }
 
 type podList struct {
@@ -81,13 +148,14 @@ type podItem struct {
 
 type podMetadata struct {
 	Name              string            `json:"name"`
+	ResourceVersion   string            `json:"resourceVersion"`
 	DeletionTimestamp *string           `json:"deletionTimestamp"`
 	Annotations       map[string]string `json:"annotations"`
 }
 
-// ProtectBusyWorkers lists all non-terminating WorkerPool pods and sets
-// controller.kubernetes.io/pod-deletion-cost to "1" on pods present in busyPods
-// and "0" on idle pods, skipping pods that already carry the desired annotation.
+// ProtectBusyWorkers renews this owner's lease on pods in busyPods, removes it from other
+// pods, drops expired leases of any owner, and updates pod-deletion-cost to match the leases
+// that remain. Terminating pods and pods that need no change are skipped.
 func (p *PodProtector) ProtectBusyWorkers(ctx context.Context, busyPods map[string]struct{}) error {
 	token, err := readToken(p.tokenFile)
 	if err != nil {
@@ -100,23 +168,91 @@ func (p *PodProtector) ProtectBusyWorkers(ctx context.Context, busyPods map[stri
 	}
 
 	var errs []error
-	for i := range pods {
-		pod := &pods[i]
-		if pod.Metadata.DeletionTimestamp != nil {
-			continue
-		}
-		want := "0"
-		if _, busy := busyPods[pod.Metadata.Name]; busy {
-			want = "1"
-		}
-		if pod.Metadata.Annotations[DeletionCostAnnotation] == want {
-			continue
-		}
-		if err := p.patchDeletionCost(ctx, token, pod.Metadata.Name, want); err != nil {
-			errs = append(errs, fmt.Errorf("annotate %s/%s=%s: %w", p.namespace, pod.Metadata.Name, want, err))
+	for _, pod := range pods {
+		_, busy := busyPods[pod.Metadata.Name]
+		if err := p.reconcilePod(ctx, token, pod.Metadata, busy); err != nil {
+			errs = append(errs, fmt.Errorf("annotate %s/%s busy=%t: %w", p.namespace, pod.Metadata.Name, busy, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// CountWorkerPods lists the WorkerPool pods and returns how many exist. It changes nothing.
+func (p *PodProtector) CountWorkerPods(ctx context.Context) (int, error) {
+	token, err := readToken(p.tokenFile)
+	if err != nil {
+		return 0, err
+	}
+	pods, err := p.listWorkerPods(ctx, token)
+	return len(pods), err
+}
+
+// reconcilePod patches one pod if needed. The patch applies only to the pod version it was
+// computed from: a sibling controller that wrote its lease in between causes a re-read
+// instead of a pod-deletion-cost that ignores that lease.
+func (p *PodProtector) reconcilePod(ctx context.Context, token string, meta podMetadata, busy bool) error {
+	name := meta.Name
+	for attempt := 1; ; attempt++ {
+		if meta.DeletionTimestamp != nil {
+			return nil
+		}
+		changes := p.annotationChanges(meta.Annotations, busy)
+		if len(changes) == 0 {
+			return nil
+		}
+		err := p.patchAnnotations(ctx, token, name, meta.ResourceVersion, changes)
+		if !errors.Is(err, errConflict) || attempt == patchAttempts {
+			return err
+		}
+		var found bool
+		if meta, found, err = p.getPod(ctx, token, name); err != nil || !found {
+			return err
+		}
+	}
+}
+
+// annotationChanges returns the JSON merge-patch annotations for one pod; nil values delete.
+func (p *PodProtector) annotationChanges(current map[string]string, busy bool) map[string]any {
+	now := p.now()
+	changes := map[string]any{}
+	protected := busy
+	for key, value := range current {
+		if !strings.HasPrefix(key, BusyLeaseAnnotationPrefix) || key == p.leaseKey {
+			continue
+		}
+		if leaseRemaining(value, now) > 0 {
+			protected = true
+		} else {
+			changes[key] = nil
+		}
+	}
+
+	cost := "0"
+	if protected {
+		cost = "1"
+	}
+	costChanged := current[DeletionCostAnnotation] != cost
+	if costChanged {
+		changes[DeletionCostAnnotation] = cost
+	}
+
+	own, held := current[p.leaseKey]
+	switch {
+	case busy && (costChanged || leaseRemaining(own, now) <= p.leaseTTL/2):
+		changes[p.leaseKey] = strconv.FormatInt(now.Add(p.leaseTTL).Unix(), 10)
+	case !busy && held:
+		changes[p.leaseKey] = nil
+	}
+	return changes
+}
+
+// leaseRemaining returns the time until a lease expires, or 0 if it has expired or is invalid.
+func leaseRemaining(value string, now time.Time) time.Duration {
+	expiry, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return max(0, time.Unix(expiry, 0).Sub(now))
 }
 
 func (p *PodProtector) listWorkerPods(ctx context.Context, token string) ([]podItem, error) {
@@ -155,22 +291,53 @@ func (p *PodProtector) listWorkerPods(ctx context.Context, token string) ([]podI
 	return list.Items, nil
 }
 
-func (p *PodProtector) patchDeletionCost(ctx context.Context, token, podName, cost string) error {
-	endpoint := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s",
-		p.apiBaseURL, url.PathEscape(p.namespace), url.PathEscape(podName))
-	payload := map[string]any{
-		"metadata": map[string]any{
-			"annotations": map[string]string{
-				DeletionCostAnnotation: cost,
-			},
-		},
+func (p *PodProtector) podURL(name string) string {
+	return fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s",
+		p.apiBaseURL, url.PathEscape(p.namespace), url.PathEscape(name))
+}
+
+func (p *PodProtector) getPod(ctx context.Context, token, name string) (meta podMetadata, found bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.podURL(name), nil)
+	if err != nil {
+		return meta, false, fmt.Errorf("build get pod request: %w", err)
 	}
-	raw, err := json.Marshal(payload)
+	req.Header.Set("Accept", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return meta, false, fmt.Errorf("get pod %s: %w", name, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return meta, false, fmt.Errorf("read pod %s: %w", name, err)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return meta, false, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return meta, false, fmt.Errorf("get pod %s: HTTP %d: %s", name, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var pod podItem
+	if err := json.Unmarshal(body, &pod); err != nil {
+		return meta, false, fmt.Errorf("decode pod %s: %w", name, err)
+	}
+	return pod.Metadata, true, nil
+}
+
+func (p *PodProtector) patchAnnotations(ctx context.Context, token, podName, resourceVersion string, annotations map[string]any) error {
+	meta := map[string]any{"annotations": annotations}
+	if resourceVersion != "" {
+		meta["resourceVersion"] = resourceVersion
+	}
+	raw, err := json.Marshal(map[string]any{"metadata": meta})
 	if err != nil {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, p.podURL(podName), bytes.NewReader(raw))
 	if err != nil {
 		return fmt.Errorf("build patch pod request: %w", err)
 	}
@@ -189,6 +356,9 @@ func (p *PodProtector) patchDeletionCost(ctx context.Context, token, podName, co
 	if resp.StatusCode == http.StatusNotFound {
 		// Pod disappeared between list and patch; ignore cleanly.
 		return nil
+	}
+	if resp.StatusCode == http.StatusConflict {
+		return fmt.Errorf("patch pod %s: HTTP 409: %w", podName, errConflict)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

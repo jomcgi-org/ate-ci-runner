@@ -1,0 +1,87 @@
+{{- if include "ate-ci-runner.cleanupScaleSetEnabled" . }}
+# Deletes the GitHub Actions runner scale set before `helm uninstall` removes the release.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "cleanup-scaleset") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cleanup-scaleset
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels:
+        {{- include "ate-ci-runner.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: cleanup-scaleset
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "ate-ci-runner.serviceAccountName" . }}
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cleanup-scaleset
+          image: {{ include "ate-ci-runner.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - cleanup-scaleset
+            - {{ printf "--github-url=%s" .Values.provider.github.registrationUrl | quote }}
+            - {{ printf "--github-name=%s" .Values.provider.github.scaleSetName | quote }}
+            - {{ printf "--github-runner-group=%s" .Values.provider.github.runnerGroup | quote }}
+            - --github-secret-dir=/var/run/ci-secret
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: ci-secret
+              mountPath: /var/run/ci-secret
+              readOnly: true
+      volumes:
+        - name: ci-secret
+          secret:
+            secretName: {{ .Values.provider.existingSecret | quote }}
+            defaultMode: 0440
+{{- end }}

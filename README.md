@@ -27,7 +27,7 @@ Works on **vanilla Agent Substrate** (`v1.0.1+` Systrap gVisor with `GOLDEN_SNAP
                                                        └──────────────────────────────┘
 ```
 
-## Single binary, five subcommands
+## Single binary, seven subcommands
 
 One static distroless Go binary covers the full lifecycle with **zero Docker daemon and zero CI-provider lock-in**:
 
@@ -36,6 +36,8 @@ One static distroless Go binary covers the full lifecycle with **zero Docker dae
 - **`ate-ci-runner refresh-tag`** — Incremental Substrate `Tag` chain reconciler on an immutable `ActorTemplate`: polls a Git ref via pure-Go Smart HTTP, optionally enforces fail-closed Prometheus disk/headroom pre-flight checks before starting an actor, optionally skips while CI runners are active (`--skip-when-busy`, Helm: `tagRefresh.coldQueue`), resumes an isolated maintenance actor from the newest ready tag, runs `POST /warm` with a dedicated maintenance `EgressPolicy`, asynchronously suspends (`SuspendActor`) before `CreateTag` (splitting local checkpointing from remote object-store upload), verifies restore via `/healthz`, and safely prunes old tags without touching tags referenced by existing actors.
 - **`ate-ci-runner seed-build`** — Pure-Go, Docker-free 3-layer OCI warm seed builder (`google/go-containerregistry`). Runs in Kubernetes across **3 credential-isolated containers** (`checkout` -> secret-free `warm` -> `publish`) so repository warmup code never sees git or registry push credentials.
 - **`ate-ci-runner refresh`** — Native gRPC golden-snapshot reconciler: resolves a mutable seed image tag (e.g. `:main`) to its immutable `sha256` digest via `google/go-containerregistry` and performs blue/green `ActorTemplate` rollovers directly over `ate-api-server` (zero `kubectl-ate` binary and zero Kubernetes API RBAC).
+- **`ate-ci-runner doctor`** — Read-only checks of the provider credentials, runner group and labels, egress config, `ate-api-server`, `atenet-router` mTLS, and optional pod RBAC. See [Check an installation](#check-an-installation).
+- **`ate-ci-runner cleanup-scaleset`** — Deletes the GitHub runner scale set of a release. With `provider.github.deleteScaleSetOnUninstall: true`, a pre-delete hook runs it on `helm uninstall`.
 
 ## Prerequisites (vanilla Agent Substrate v1.0.1+)
 
@@ -74,7 +76,55 @@ See:
 - [docs/multi-repo.md](docs/multi-repo.md) — Runner sizing, autoscaling (HPA & KEDA), and multi-repo / GitHub Org topologies.
 - [docs/providers.md](docs/providers.md) — Built-in `github` & `webhook` providers and implementing additional CI/SCM providers.
 - [docs/rendered/](docs/rendered/) — Rendered Kubernetes manifests (CI-checked) for direct security review.
+- [seed/base.Dockerfile](seed/base.Dockerfile) — Published Ubuntu 24.04 seed base image; see [Seed base image](#seed-base-image).
 - [seed/apko.yaml](seed/apko.yaml) — Reproducible Wolfi glibc Layer 1 seed base image definition.
+
+## Seed base image
+
+Each release publishes `ghcr.io/jomcgi-org/ate-ci-runner-base` for `linux/amd64` and `linux/arm64`: Ubuntu 24.04, the GitHub Actions runner, common CI tools (`git`, `curl`, `jq`, `zstd`), and the `ate-ci-runner` agent as the entrypoint. The `vX.Y.Z` tag names a release. `ubuntu-24.04` moves to each new stable release.
+
+Use it as a seed as it is, for jobs that need no warm toolchain:
+
+```yaml
+seedRefresh:
+  enabled: true
+  registryHost: ghcr.io
+  imageRepo: jomcgi-org/ate-ci-runner-base
+  imageTag: ubuntu-24.04
+```
+
+For a warm toolchain, start your own seed from it (`FROM ghcr.io/jomcgi-org/ate-ci-runner-base:vX.Y.Z@sha256:<digest>`), or set it as `seedBuilder.baseImage`.
+
+## Egress presets
+
+Runner sandboxes deny all egress that is not allowed. `egress.presets` enables named host lists such as `go-proxy` or `npm`. Define your own with `egress.extraPresets`, and use the same values file for many releases:
+
+```yaml
+egress:
+  presets: [go-proxy, corp-artifacts]
+  extraPresets:
+    corp-artifacts: [artifacts.example.com, "*.cdn.example.com"]
+```
+
+A custom preset with a built-in name replaces the built-in one, for example to use an internal mirror. The controller refuses to start if a hostname is not valid. `tagRefresh.egress` has its own `extraPresets`.
+
+## Check an installation
+
+With `doctor.testHook.enabled: true`, `helm test` runs the checks as the controller's ServiceAccount, with its credentials and network access:
+
+```bash
+helm test ate-ci-runner --namespace ate-system
+kubectl -n ate-system logs ate-ci-runner-doctor   # report of a failed run; Helm deletes the pod on success
+```
+
+Each check reports `pass`, `warn`, or `fail`; only `fail` makes the exit status non-zero. To always see the report, run the checks in the controller pod with the same flag values as the controller. Add `--format=json` for a machine-readable report:
+
+```bash
+kubectl -n ate-system exec deploy/ate-ci-runner -- /ko-app/ate-ci-runner doctor \
+  --github-url=https://github.com/my-org/my-repo --github-name=ate-ci-runner \
+  --atespace=<atespace> --template-prefix=<template-prefix> \
+  --egress-config=/etc/ate-ci-runner/egress.yaml
+```
 
 ## On-demand refresh
 
@@ -91,7 +141,7 @@ It returns `201` with the Job name, or `409` with the active Job name while an e
 
 - Built with **`ko`** onto digest-pinned distroless static images (`CGO_ENABLED=0`, `-trimpath`) and **`apko`** Wolfi configs validated in CI.
 - Minimal `go.mod` — zero `k8s.io/client-go` dependency, and zero Kubernetes API RBAC on the controller, refresher, or seed-builder pods unless you enable `workerPool.protectBusyPods` or `trigger`.
-- Tagged releases attach **SLSA Build Provenance**, **SPDX SBOM** (controller image), and **Sigstore `cosign` signatures** (both controller image and OCI Helm chart), verified automatically before release completion. See [SECURITY.md](SECURITY.md).
+- Tagged releases attach **SLSA Build Provenance**, **SPDX SBOM** (controller and seed base images), and **Sigstore `cosign` signatures** (both images and the OCI Helm chart), verified automatically before release completion. See [SECURITY.md](SECURITY.md).
 
 ## License
 

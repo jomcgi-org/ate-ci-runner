@@ -2,6 +2,8 @@ package substrate
 
 import (
 	"fmt"
+	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -101,15 +103,54 @@ type HTTPSEgressRule struct {
 
 // EgressConfig configures the per-actor default-deny Substrate EgressPolicy.
 type EgressConfig struct {
-	Presets      []string          `yaml:"presets"`
-	AllowedHosts []string          `yaml:"allowedHosts"`
-	HTTPRules    []HTTPEgressRule  `yaml:"httpRules"`
-	HTTPSRules   []HTTPSEgressRule `yaml:"httpsRules,omitempty"`
+	Presets []string `yaml:"presets"`
+	// ExtraPresets defines presets by name. They can be listed in Presets, where they take
+	// precedence over a built-in preset with the same name.
+	ExtraPresets map[string][]string `yaml:"extraPresets,omitempty"`
+	AllowedHosts []string            `yaml:"allowedHosts"`
+	HTTPRules    []HTTPEgressRule    `yaml:"httpRules"`
+	HTTPSRules   []HTTPSEgressRule   `yaml:"httpsRules,omitempty"`
 }
 
-// ResolveTLSHosts expands preset names, provider defaults, and explicit allowed hosts
-// into a sorted, deduplicated hostname slice.
+const dnsLabelPattern = `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`
+
+var tlsHostRe = regexp.MustCompile(`^(\*\.)?(` + dnsLabelPattern + `\.)*` + dnsLabelPattern + `$`)
+
+// normalizePresetHost lowercases a custom preset entry and rejects anything that is not a
+// DNS hostname with an optional leading "*." wildcard, such as a URL or a host:port pair.
+func normalizePresetHost(host string) (string, error) {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if len(host) > 253 || !tlsHostRe.MatchString(host) {
+		return "", fmt.Errorf("invalid hostname %q (want a DNS name such as cache.example.com or *.example.com)", host)
+	}
+	return host, nil
+}
+
+// normalizeExtraPresets validates every custom preset, also those that no config selects, so
+// a mistake is found when the preset is written.
+func normalizeExtraPresets(extra map[string][]string) (map[string][]string, error) {
+	out := make(map[string][]string, len(extra))
+	for _, name := range slices.Sorted(maps.Keys(extra)) {
+		hosts := make([]string, len(extra[name]))
+		for i, raw := range extra[name] {
+			host, err := normalizePresetHost(raw)
+			if err != nil {
+				return nil, fmt.Errorf("egress extraPresets %q: %w", name, err)
+			}
+			hosts[i] = host
+		}
+		out[name] = hosts
+	}
+	return out, nil
+}
+
+// ResolveTLSHosts expands preset names (custom presets first, then built-in ones), provider
+// defaults, and explicit allowed hosts into a sorted, deduplicated hostname slice.
 func ResolveTLSHosts(cfg EgressConfig, providerDefaults []string) ([]string, error) {
+	extraPresets, err := normalizeExtraPresets(cfg.ExtraPresets)
+	if err != nil {
+		return nil, err
+	}
 	seen := make(map[string]struct{})
 	add := func(h string) {
 		h = strings.TrimSpace(h)
@@ -127,7 +168,10 @@ func ResolveTLSHosts(cfg EgressConfig, providerDefaults []string) ([]string, err
 		if preset == "" {
 			continue
 		}
-		hosts, ok := EgressPresets[preset]
+		hosts, ok := extraPresets[preset]
+		if !ok {
+			hosts, ok = EgressPresets[preset]
+		}
 		if !ok {
 			return nil, fmt.Errorf("unknown egress preset %q", preset)
 		}
@@ -215,8 +259,8 @@ func QualifyClusterEndpoint(rawURL, clusterDomain string) string {
 	return out
 }
 
-// QualifyEgressConfig expands short ".svc" hostnames in HTTP and HTTPS egress rules
-// using clusterDomain so in-sandbox DNS lookups match the Substrate EgressPolicy.
+// QualifyEgressConfig expands short ".svc" hostnames in egress rules, allowed hosts, and
+// custom presets using clusterDomain so in-sandbox DNS lookups match the Substrate EgressPolicy.
 func QualifyEgressConfig(cfg EgressConfig, clusterDomain string) EgressConfig {
 	clusterDomain = strings.Trim(strings.TrimSpace(clusterDomain), ".")
 	if clusterDomain == "" {
@@ -239,6 +283,12 @@ func QualifyEgressConfig(cfg EgressConfig, clusterDomain string) EgressConfig {
 	}
 	if len(cfg.AllowedHosts) > 0 {
 		out.AllowedHosts = qualifyHosts(cfg.AllowedHosts, clusterDomain)
+	}
+	if len(cfg.ExtraPresets) > 0 {
+		out.ExtraPresets = make(map[string][]string, len(cfg.ExtraPresets))
+		for name, hosts := range cfg.ExtraPresets {
+			out.ExtraPresets[name] = qualifyHosts(hosts, clusterDomain)
+		}
 	}
 	return out
 }

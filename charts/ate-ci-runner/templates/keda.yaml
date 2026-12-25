@@ -1,5 +1,9 @@
 {{- if and .Values.workerPool.enabled .Values.keda.enabled }}
-{{- $defaultQuery := printf `sum(max by (source) (ate_ci_runner_worker_pool_demand{pool_namespace=%q,pool=%q,source=~"actors|pending"}))` .Values.workerPool.namespace .Values.workerPool.name -}}
+{{- /* Packs the actors of all releases that share the pool. Grouping by (atespace, scale_set)
+counts a release once when several scrape targets, or an old and a new pod, report it. */ -}}
+{{- $ns := .Values.workerPool.namespace -}}
+{{- $pool := .Values.workerPool.name -}}
+{{- $defaultQuery := printf `ceil(((sum(max by (atespace, scale_set) ({__name__=~"ate_ci_runner_actors_(active|desired)",pool_namespace=%q,pool=%q})) or vector(0)) + (sum(max by (atespace, scale_set) (ate_ci_runner_external_actors_active{pool_namespace=%q,pool=%q})) or vector(0))) / %d)` $ns $pool $ns $pool (max 1 (int .Values.runners.perWorker)) -}}
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:

@@ -139,6 +139,11 @@ spec:
                 {{- if .Values.tagRefresh.coldQueue.maxTagAge }}
                 - {{ printf "--max-tag-age=%s" .Values.tagRefresh.coldQueue.maxTagAge | quote }}
                 {{- end }}
+                - {{ printf "--pool-namespace=%s" .Values.workerPool.namespace | quote }}
+                - {{ printf "--pool-name=%s" .Values.workerPool.name | quote }}
+                {{- if .Values.tagRefresh.coldQueue.prometheusUrl }}
+                - {{ printf "--cold-queue-prom-url=%s" .Values.tagRefresh.coldQueue.prometheusUrl | quote }}
+                {{- end }}
                 {{- end }}
                 {{- if and .Values.tagRefresh.preflight .Values.tagRefresh.preflight.prometheusUrl }}
                 - {{ printf "--preflight-prom-url=%s" .Values.tagRefresh.preflight.prometheusUrl | quote }}

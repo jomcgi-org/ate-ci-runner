@@ -106,6 +106,11 @@ type Config struct {
 	MaxIdleRunners    int
 	RunnerActorPrefix string        // empty counts every active non-maintenance actor
 	MaxTagAge         time.Duration // 0 disables the age bypass
+	// With PoolNamespace, PoolName, and a Prometheus URL, the gate also counts the runners of
+	// other releases that share the WorkerPool. ColdQueuePromURL defaults to PreflightPromURL.
+	PoolNamespace    string
+	PoolName         string
+	ColdQueuePromURL string
 
 	AllowInsecure bool // only for local httptest unit tests
 }
@@ -226,7 +231,12 @@ func New(
 	if cfg.PreflightTimeout <= 0 {
 		cfg.PreflightTimeout = 10 * time.Second
 	}
-	if len(cfg.PreflightChecks) > 0 && strings.TrimSpace(cfg.PreflightPromURL) == "" {
+	cfg.PreflightPromURL = strings.TrimRight(strings.TrimSpace(cfg.PreflightPromURL), "/")
+	cfg.ColdQueuePromURL = strings.TrimRight(strings.TrimSpace(cfg.ColdQueuePromURL), "/")
+	if cfg.ColdQueuePromURL == "" {
+		cfg.ColdQueuePromURL = cfg.PreflightPromURL
+	}
+	if len(cfg.PreflightChecks) > 0 && cfg.PreflightPromURL == "" {
 		return nil, errors.New("--preflight-prom-url is required when --preflight-check is set")
 	}
 	if cfg.MaxIdleRunners < 0 {

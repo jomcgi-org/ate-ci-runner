@@ -1,10 +1,19 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jomcgi-org/ate-ci-runner/pkg/doctor"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 )
 
 func TestParseEnvPairs(t *testing.T) {
@@ -82,5 +91,74 @@ func TestRunServeRejectsUnsafeTriggerConfig(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "--trigger-addr") {
 			t.Errorf("runServe(%v): expected a --trigger-addr error, got %v", args, err)
 		}
+	}
+}
+
+func TestWarnSharedInternalEgress(t *testing.T) {
+	const org, repo = "https://github.com/my-org", "https://github.com/my-org/my-repo"
+	httpRule := substrate.EgressConfig{HTTPRules: []substrate.HTTPEgressRule{{Hostnames: []string{"rbe.svc"}, Ports: []int32{50051}}}}
+	httpsRule := substrate.EgressConfig{HTTPSRules: []substrate.HTTPSEgressRule{{Hostnames: []string{"ghcr.io"}}}}
+	for _, tc := range []struct {
+		name, url, group string
+		egress           substrate.EgressConfig
+		want             bool
+	}{
+		{"org default group with HTTP rule", org, "default", httpRule, true},
+		{"org default group with HTTPS rule", org, "default", httpsRule, true},
+		{"dedicated group", org, "internal-ci", httpRule, false},
+		{"repository URL", repo, "default", httpRule, false},
+		{"no internal rules", org, "default", substrate.EgressConfig{AllowedHosts: []string{"example.com"}}, false},
+	} {
+		var logs bytes.Buffer
+		warnSharedInternalEgress(slog.New(slog.NewJSONHandler(&logs, nil)), github.Config{RegistrationURL: tc.url, RunnerGroup: tc.group}, tc.egress)
+		if got := strings.Contains(logs.String(), `"level":"WARN"`); got != tc.want {
+			t.Errorf("%s: warned = %v, want %v: %s", tc.name, got, tc.want, logs.String())
+		}
+	}
+}
+
+func TestRunDoctorReportsEachCheck(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "token"), []byte("t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	egress := filepath.Join(dir, "egress.yaml")
+	if err := os.WriteFile(egress, []byte("presets: [corp]\nextraPresets: {corp: [a.example.com]}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{
+		"--format=json", "--timeout=1s", "--provider=webhook", "--github-secret-dir=" + dir, "--egress-config=" + egress,
+		"--ate-api-endpoint=127.0.0.1:1", "--router-cert-file=" + dir + "/missing",
+		"--protect-busy-pods", "--k8s-token-file=" + dir + "/token", "--k8s-ca-file=" + dir + "/missing",
+	}
+	var out bytes.Buffer
+	if err := runDoctor(args, &out); !errors.Is(err, errChecksFailed) {
+		t.Fatalf("got %v, want errChecksFailed", err)
+	}
+	var report doctor.Report
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("stdout must be one JSON document: %v\n%s", err, out.String())
+	}
+	got := map[string]doctor.Status{}
+	for _, res := range report.Checks {
+		got[res.Name] = res.Status
+	}
+	want := map[string]doctor.Status{
+		"provider": "pass", "egress": "pass", "substrate-api": "fail", "substrate-router": "fail", "kubernetes-rbac": "fail",
+	}
+	if report.OK || !maps.Equal(got, want) {
+		t.Fatalf("ok=%v checks=%v, want %v", report.OK, got, want)
+	}
+	for _, bad := range []string{"--format=yaml", "--provider=gitlab"} {
+		if err := runDoctor([]string{bad}, &out); err == nil || errors.Is(err, errChecksFailed) {
+			t.Errorf("%s: got %v, want a usage error", bad, err)
+		}
+	}
+}
+
+func TestRunCleanupScaleSetRequiresConfig(t *testing.T) {
+	err := runCleanupScaleSet([]string{"--github-url=https://github.com/my-org"}, slog.New(slog.DiscardHandler))
+	if err == nil || !strings.Contains(err.Error(), "scale set name") {
+		t.Fatalf("got %v, want a missing scale set name error", err)
 	}
 }

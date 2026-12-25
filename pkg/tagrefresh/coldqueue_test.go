@@ -3,9 +3,11 @@ package tagrefresh
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +129,103 @@ func TestReconcilerColdQueueGate(t *testing.T) {
 				entry["active_runners"] != float64(tc.wantActive) || entry["max_idle_runners"] != float64(tc.maxIdle) ||
 				entry["tag_age"] != float64(tc.tagAge) || entry["max_tag_age"] != float64(tc.maxTagAge) {
 				t.Fatalf("unexpected skip log fields: %v", entry)
+			}
+		})
+	}
+}
+
+func TestColdQueueGateCountsWholePool(t *testing.T) {
+	const okBody = `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"%s"]}]}}`
+	now := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name         string
+		local        int
+		status       int    // 0 = Prometheus unreachable
+		body         string // Prometheus response
+		pool         string
+		noProm       bool
+		viaPreflight bool
+		wantActive   int // 0 = gate open
+		wantQuery    bool
+		wantWarn     bool
+	}{
+		{name: "sibling runners make the pool busy", status: 200, body: fmt.Sprintf(okBody, "3"), pool: "pool", wantActive: 3, wantQuery: true},
+		{name: "preflight URL is the default", status: 200, body: fmt.Sprintf(okBody, "3"), pool: "pool", viaPreflight: true, wantActive: 3, wantQuery: true},
+		{name: "fractional count rounds up", status: 200, body: fmt.Sprintf(okBody, "1.2"), pool: "pool", wantActive: 2, wantQuery: true},
+		{name: "scrape lag does not lower the local count", local: 2, status: 200, body: fmt.Sprintf(okBody, "0"), pool: "pool", wantActive: 2, wantQuery: true},
+		{name: "idle pool opens the gate", status: 200, body: fmt.Sprintf(okBody, "1"), pool: "pool", wantQuery: true},
+		{name: "query failure uses the local count", local: 2, status: 503, body: "restarting", pool: "pool", wantActive: 2, wantQuery: true, wantWarn: true},
+		{name: "query failure with idle local runners opens the gate", status: 503, body: "restarting", pool: "pool", wantQuery: true, wantWarn: true},
+		{name: "unreachable prometheus uses the local count", local: 2, pool: "pool", wantActive: 2, wantWarn: true},
+		{name: "empty result uses the local count", local: 2, status: 200, body: `{"status":"success","data":{"resultType":"vector","result":[]}}`, pool: "pool", wantActive: 2, wantQuery: true, wantWarn: true},
+		{name: "negative value uses the local count", local: 2, status: 200, body: fmt.Sprintf(okBody, "-5"), pool: "pool", wantActive: 2, wantQuery: true, wantWarn: true},
+		{name: "non-finite value uses the local count", local: 2, status: 200, body: fmt.Sprintf(okBody, "+Inf"), pool: "pool", wantActive: 2, wantQuery: true, wantWarn: true},
+		{name: "no pool name means local only", local: 2, status: 200, body: fmt.Sprintf(okBody, "9"), wantActive: 2},
+		{name: "no prometheus means local only", local: 2, pool: "pool", noProm: true, wantActive: 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var queries []string
+			prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				queries = append(queries, r.URL.Query().Get("query"))
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer prom.Close()
+			if tc.status == 0 {
+				prom.Close()
+			}
+
+			fake := newFakeControl()
+			for i := range tc.local {
+				name := fmt.Sprintf("gh-%d", i)
+				fake.actors[name] = &ateapi.Actor{
+					Metadata: &ateapi.ResourceMetadata{Name: name},
+					Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_RUNNING},
+				}
+			}
+			cfg := DefaultConfig()
+			cfg.Revision = "bbbbbbbbbbbb"
+			cfg.AllowInsecure = true
+			cfg.RunnerActorPrefix = "gh-"
+			cfg.MaxIdleRunners = 1
+			cfg.PoolNamespace = `n"s`
+			cfg.PoolName = tc.pool
+			switch {
+			case tc.noProm:
+			case tc.viaPreflight:
+				cfg.PreflightPromURL = prom.URL + "/"
+			default:
+				cfg.ColdQueuePromURL = prom.URL
+				cfg.PreflightPromURL = "http://preflight.invalid"
+			}
+			var logs bytes.Buffer
+			rec, err := New(cfg, startFakeControl(t, fake), "http://router", nil, slog.New(slog.NewJSONHandler(&logs, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tag := &ateapi.Tag{Metadata: &ateapi.ResourceMetadata{Name: "t", CreateTime: timestamppb.New(now.Add(-time.Minute))}}
+
+			reason, err := rec.checkColdQueue(t.Context(), tag, now)
+			if err != nil {
+				t.Fatalf("checkColdQueue: %v", err)
+			}
+			if tc.wantActive == 0 && reason != "" {
+				t.Errorf("gate must be open, got %q", reason)
+			}
+			if tc.wantActive > 0 && !strings.Contains(reason, fmt.Sprintf("active=%d ", tc.wantActive)) {
+				t.Errorf("reason = %q, want active=%d", reason, tc.wantActive)
+			}
+			var wantQueries []string
+			if tc.wantQuery {
+				wantQueries = []string{`sum(max by (atespace, scale_set) (ate_ci_runner_actors_active{pool_namespace="n\"s",pool="pool"}))`}
+			}
+			if !slices.Equal(queries, wantQueries) {
+				t.Errorf("queries = %q, want %q", queries, wantQueries)
+			}
+			if got := strings.Contains(logs.String(), `"level":"WARN"`); got != tc.wantWarn {
+				t.Errorf("warning logged = %v, want %v: %s", got, tc.wantWarn, logs.String())
 			}
 		})
 	}

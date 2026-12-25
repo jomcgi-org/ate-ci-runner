@@ -1,0 +1,105 @@
+{{- if include "ate-ci-runner.doctorEnabled" . }}
+# Runs the read-only `ate-ci-runner doctor` checks on `helm test`, with the ServiceAccount,
+# credentials, and network access of the controller.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "doctor") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: doctor
+    {{- with .Values.podLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    {{- with .Values.podAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  serviceAccountName: {{ include "ate-ci-runner.serviceAccountName" . }}
+  restartPolicy: Never
+  activeDeadlineSeconds: 120
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  {{- with .Values.priorityClassName }}
+  priorityClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.nodeSelector }}
+  nodeSelector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.tolerations }}
+  tolerations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: doctor
+      image: {{ include "ate-ci-runner.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      args:
+        - doctor
+        - {{ printf "--provider=%s" .Values.provider.type | quote }}
+        {{- if eq .Values.provider.type "github" }}
+        - {{ printf "--github-url=%s" .Values.provider.github.registrationUrl | quote }}
+        - {{ printf "--github-name=%s" .Values.provider.github.scaleSetName | quote }}
+        - {{ printf "--github-runner-group=%s" .Values.provider.github.runnerGroup | quote }}
+        {{- if .Values.provider.github.labels }}
+        - {{ printf "--github-labels=%s" (join "," .Values.provider.github.labels) | quote }}
+        {{- end }}
+        {{- end }}
+        - --github-secret-dir=/var/run/ci-secret
+        - {{ printf "--ate-api-endpoint=%s" .Values.substrate.ateApiEndpoint | quote }}
+        - {{ printf "--ate-api-server-name=%s" .Values.substrate.ateApiServerName | quote }}
+        - --ate-api-token-file=/var/run/ate/token
+        - {{ printf "--router-url=%s" .Values.substrate.routerUrl | quote }}
+        - {{ printf "--router-server-name=%s" .Values.substrate.routerServerName | quote }}
+        - --ca-file=/var/run/router-ca/trust-bundle.pem
+        - --router-cert-file=/var/run/router/credential-bundle.pem
+        - {{ printf "--atespace=%s" (include "ate-ci-runner.atespace" .) | quote }}
+        - {{ printf "--template-prefix=%s" (include "ate-ci-runner.templatePrefix" .) | quote }}
+        {{- $tagPrefix := include "ate-ci-runner.tagPrefix" . }}
+        {{- if $tagPrefix }}
+        - {{ printf "--tag-prefix=%s" $tagPrefix | quote }}
+        {{- end }}
+        {{- if .Values.substrate.clusterDomain }}
+        - {{ printf "--cluster-domain=%s" .Values.substrate.clusterDomain | quote }}
+        {{- end }}
+        - --egress-config=/etc/ate-ci-runner/egress.yaml
+        {{- if .Values.workerPool.protectBusyPods }}
+        - --protect-busy-pods=true
+        - {{ printf "--pool-namespace=%s" .Values.workerPool.namespace | quote }}
+        - {{ printf "--pool-name=%s" .Values.workerPool.name | quote }}
+        - --k8s-token-file=/var/run/k8s/token
+        - --k8s-ca-file=/var/run/k8s/ca.crt
+        {{- end }}
+      resources:
+        requests:
+          cpu: 25m
+          memory: 32Mi
+        limits:
+          memory: 128Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      volumeMounts:
+        {{- include "ate-ci-runner.controllerVolumeMounts" (dict "ctx" . "kubeAPI" .Values.workerPool.protectBusyPods) | nindent 8 }}
+  volumes:
+    {{- include "ate-ci-runner.controllerVolumes" (dict "ctx" . "kubeAPI" .Values.workerPool.protectBusyPods) | nindent 4 }}
+{{- end }}

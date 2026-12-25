@@ -11,8 +11,7 @@ metadata:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
   podSelector:
-    matchLabels:
-      {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 6 }}
+    {{- include "ate-ci-runner.controllerPolicySelector" . | nindent 4 }}
   policyTypes:
     - Ingress
     - Egress
@@ -135,6 +134,15 @@ spec:
             matchLabels:
               {{- include "ate-ci-runner.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: tag-refresh
+        {{- end }}
+        {{- if include "ate-ci-runner.doctorEnabled" . }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- include "ate-ci-runner.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: doctor
         {{- end }}
       ports:
         - port: 443
@@ -347,8 +355,7 @@ metadata:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
   endpointSelector:
-    matchLabels:
-      {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 6 }}
+    {{- include "ate-ci-runner.controllerPolicySelector" . | nindent 4 }}
   ingress:
     - toPorts:
         - ports:
@@ -490,6 +497,12 @@ spec:
             k8s:io.kubernetes.pod.namespace: {{ .Release.Namespace | quote }}
             {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
             app.kubernetes.io/component: tag-refresh
+        {{- end }}
+        {{- if include "ate-ci-runner.doctorEnabled" . }}
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ .Release.Namespace | quote }}
+            {{- include "ate-ci-runner.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: doctor
         {{- end }}
       toPorts:
         - ports:

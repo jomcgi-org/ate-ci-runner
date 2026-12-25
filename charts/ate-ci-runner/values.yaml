@@ -33,10 +33,19 @@ provider:
   existingSecret: ""
   github:
     # Repository or organization URL, e.g. https://github.com/my-org/my-repo or https://github.com/my-org
+    # The hostname of a GitHub Enterprise Server is added to the runner egress allowlist.
     registrationUrl: ""
     scaleSetName: ate-ci-runner
+    # For an organization URL, use a dedicated runner group limited to trusted repositories if
+    # egress.httpRules or egress.httpsRules reach internal services: every repository that the
+    # group permits can use them (see docs/multi-repo.md).
     runnerGroup: default
+    # Runner labels (defaults to scaleSetName). The controller updates the labels of an existing
+    # scale set to match when it starts.
     labels: []
+    # Delete the scale set from GitHub on `helm uninstall` (pre-delete hook Job). Jobs that are
+    # queued for the scale set then stay queued until another runner matches.
+    deleteScaleSetOnUninstall: false
     runnerBinary: /opt/actions-runner/bin/Runner.Listener
   webhook:
     port: 8080
@@ -92,8 +101,14 @@ substrate:
 # Per-actor default-deny EgressPolicy attached to every spawned sandbox runner.
 # Provider defaults (e.g. github-actions minimal hosts) are added automatically.
 egress:
-  # Named presets: github-actions, bazel-bcr, oci-registries, go-proxy, pypi, npm, alpine, rust
+  # Named presets: github-actions, bazel-bcr, oci-registries, go-proxy, pypi, npm, alpine, rust,
+  # and any name defined in extraPresets.
   presets: []
+  # Your own reusable presets (name -> TLS hostnames, "*." wildcard allowed). List a name in
+  # `presets` to enable it. A built-in name replaces that preset, e.g. with an internal mirror:
+  #   extraPresets:
+  #     corp-artifacts: [artifacts.example.com, "*.cdn.example.com"]
+  extraPresets: {}
   # Additional TLS (port 443) SNI hostnames allowed from inside runner sandboxes.
   allowedHosts: []
   # Optional plaintext HTTP/h2c rules (e.g. in-cluster NativeLink / BuildBuddy / Buildbarn RBE)
@@ -119,7 +134,8 @@ workerPool:
   # When true, the controller annotates WorkerPool pods with
   # controller.kubernetes.io/pod-deletion-cost ("1" busy, "0" idle) on every reap
   # sweep so HPA/KEDA scale-downs evict idle workers before active runners or
-  # tagRefresh maintenance actors. Creates a Role/RoleBinding scoped to
+  # tagRefresh maintenance actors. Each release holds its own expiring busy lease on a pod, so
+  # enable this in every release that shares the pool. Creates a Role/RoleBinding scoped to
   # workerPool.namespace (pods: get, list, patch) and allows kube-apiserver egress.
   protectBusyPods: false
   namespace: substrate-ci-runners
@@ -172,7 +188,8 @@ keda:
   maxReplicaCount: null
   prometheus:
     serverAddress: http://prometheus-operated.monitoring.svc:9090
-    # Leave empty to use the built-in query over ate_ci_runner_worker_pool_demand.
+    # Leave empty for the built-in query: all runner and maintenance actors of every release
+    # that shares the pool, divided by runners.perWorker.
     query: ""
     threshold: "1"
     authModes: ""
@@ -259,6 +276,7 @@ tagRefresh:
   # so trusted maintenance can reach writable RBE/AC endpoints without exposing them to PRs).
   egress:
     presets: []
+    extraPresets: {}
     allowedHosts: []
     httpRules: []
     httpsRules: []
@@ -280,8 +298,13 @@ tagRefresh:
   # counting active runner actors in the atespace directly from Agent Substrate.
   coldQueue:
     enabled: false
+    # Prometheus base URL used to also count the runners of other releases that share the
+    # WorkerPool (defaults to preflight.prometheusUrl; empty in both counts this release only).
+    # If Prometheus is unavailable, the gate uses the count of this release.
+    prometheusUrl: ""
     # Active runners at or below which the pool counts as idle. Include runners.min standbys,
-    # e.g. 5 with 4 standbys and runners.max: 7 keeps at least 2 slots free.
+    # e.g. 5 with 4 standbys and runners.max: 7 keeps at least 2 slots free. With a Prometheus
+    # URL, include the standbys of every release that shares the pool.
     maxIdleRunners: 0
     # Refresh anyway once the newest ready tag is this old (e.g. "45m"), so sustained CI load
     # cannot starve freshness. Empty disables it; a missing ready tag always refreshes.
@@ -406,6 +429,12 @@ networkPolicy:
     extraIngress: []
     extraEgress: []
     tagRefreshExtraEgress: []
+
+# Optional: `helm test <release>` runs the read-only `ate-ci-runner doctor` checks (provider
+# credentials, egress config, ate-api-server, atenet-router mTLS, and pod RBAC) as the controller.
+doctor:
+  testHook:
+    enabled: false
 
 metrics:
   port: 9090
