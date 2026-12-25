@@ -322,8 +322,8 @@ func TestReconcilerColdIncrementalNoopRebaseAndSafePrune(t *testing.T) {
 	cfg.TemplatePrefix = "ci-runner-gs-"
 	cfg.TagPrefix = "ci-runner-t-"
 	cfg.GitURL = "https://github.com/example/repo.git"
-	cfg.RBEEndpoint = "grpc://rbe.svc.cluster.local:50051"
-	cfg.HTTPEgress = []substrate.HTTPEgressRule{{Hostnames: []string{"rbe.svc.cluster.local"}, Ports: []int32{50051}}}
+	cfg.ExtraEnv = map[string]string{"CACHE_URL": "grpc://cache.ci.svc.cluster.local:50051"}
+	cfg.HTTPEgress = []substrate.HTTPEgressRule{{Hostnames: []string{"cache.ci.svc.cluster.local"}, Ports: []int32{50051}}}
 	cfg.KeepTags = 2
 	cfg.MaxChainDepth = 2
 	cfg.PollInterval = time.Millisecond
@@ -346,7 +346,7 @@ func TestReconcilerColdIncrementalNoopRebaseAndSafePrune(t *testing.T) {
 	if res1.Skipped || !res1.Rebased || res1.Generation != 1 || res1.ParentTag != "" {
 		t.Fatalf("unexpected res1: %+v", res1)
 	}
-	if warmCalls != 1 || lastWarmRev != currentRev || lastWarmEnv["RBE_ENDPOINT"] != cfg.RBEEndpoint {
+	if warmCalls != 1 || lastWarmRev != currentRev || lastWarmEnv["CACHE_URL"] != cfg.ExtraEnv["CACHE_URL"] {
 		t.Fatalf("unexpected warm call: calls=%d rev=%q env=%+v", warmCalls, lastWarmRev, lastWarmEnv)
 	}
 	if len(fake.suspendedActors) != 1 || fake.suspendedActors[0].GetOptions().GetMode() != ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS {

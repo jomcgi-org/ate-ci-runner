@@ -31,11 +31,11 @@ runners:
   extraEnv:
     ACTIONS_CACHE_URL: http://gha-cache-proxy.ci.svc.cluster.local:8080/
     CUSTOM_ACTIONS_RESULTS_URL: http://gha-cache-proxy.ci.svc.cluster.local:8080/
+    RBE_ENDPOINT: grpc://nativelink.rbe.svc.cluster.local:50051
+    NATIVELINK_ENDPOINT: grpc://nativelink.rbe.svc.cluster.local:50051
+    RBE_INSTANCE: pr
+    NATIVELINK_INSTANCE: pr
     NATIVELINK_OIDC_AUDIENCE: rbe-pr
-
-rbe:
-  endpoint: grpc://nativelink.rbe.svc.cluster.local:50051
-  instance: pr
 
 egress:
   presets:
@@ -138,10 +138,12 @@ seedBuilder:
       capabilities:
         drop:
           - ALL
-  # Generated-manifest Bazel repo: hash the manifest generator config + native language lockfiles
-  # instead of a checked-in MODULE.bazel, then run the manifest sync tool in preLayer2Cmd/preLayer3Cmd.
+  cacheMount: /bazel-out
+  # Checkout hashes the Bazel files present in git and the inputs to manifest generation.
   lockFiles:
     - .bazelversion
+    - MODULE.bazel
+    - MODULE.bazel.lock
     - bazel.toml
     - Cargo.lock
     - go.sum
@@ -189,6 +191,12 @@ seedRefresh:
 
 networkPolicy:
   mode: kubernetes
+  cilium:
+    seedBuilderDnsHostnames:
+      - github.com
+      - ghcr.io
+      - pkg-containers.githubusercontent.com
+      - bcr.bazel.build
   metricsIngress:
     namespaceSelector:
       matchLabels:

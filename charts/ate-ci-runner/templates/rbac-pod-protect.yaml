@@ -1,6 +1,6 @@
 {{- if .Values.workerPool.protectBusyPods }}
 # Scoped RBAC allowing the controller to annotate WorkerPool pods in workerPool.namespace
-# with its busy lease (ate-ci-runner.jomcgi.dev/busy-<atespace>) and
+# with its busy lease (ate-ci-runner.io/busy-<atespace>) and
 # controller.kubernetes.io/pod-deletion-cost ("1" while any release holds a lease, else "0")
 # so HPA/KEDA scale-downs evict idle workers first.
 apiVersion: rbac.authorization.k8s.io/v1

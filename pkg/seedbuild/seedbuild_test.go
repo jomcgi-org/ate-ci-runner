@@ -32,12 +32,26 @@ func initTestGitRepo(t *testing.T) string {
 	run("init", "-b", "main")
 	run("config", "user.name", "Test")
 	run("config", "user.email", "test@example.com")
-	if err := os.WriteFile(filepath.Join(dir, "MODULE.bazel"), []byte("module(name = \"demo\")\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "deps.lock"), []byte("demo=1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	run("add", "MODULE.bazel")
+	run("add", "deps.lock")
 	run("commit", "-m", "init")
 	return dir
+}
+
+func TestSeedCacheDefaults(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.CacheMount != "/cache" || cfg.LockFiles != nil {
+		t.Fatalf("default cache mount = %q, lockfiles = %v", cfg.CacheMount, cfg.LockFiles)
+	}
+	b, err := New(Config{Phase: PhaseWarm, WorkDir: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.cfg.CacheMount != "/cache" || b.cfg.LockFiles != nil {
+		t.Fatalf("fallback cache mount = %q, lockfiles = %v", b.cfg.CacheMount, b.cfg.LockFiles)
+	}
 }
 
 func TestSeedBuildEndToEndAndBaseDigestInvalidation(t *testing.T) {
@@ -63,7 +77,8 @@ func TestSeedBuildEndToEndAndBaseDigestInvalidation(t *testing.T) {
 	cfg.TargetRepo = regHost + "/demo/seed"
 	cfg.TargetTag = "main"
 	cfg.InsecureRegistry = true
-	cfg.WarmTargets = "//..."
+	cfg.LockFiles = []string{"deps.lock"}
+	cfg.WarmTargets = "all"
 	cfg.WarmCmd = `mkdir -p "$SEED_CACHE_DIR/repo-cache" && echo small > "$SEED_CACHE_DIR/repo-cache/meta.txt" && dd if=/dev/zero of="$SEED_CACHE_DIR/repo-cache/big.bin" bs=1024 count=300 2>/dev/null`
 
 	b, err := New(cfg, nil)
@@ -89,7 +104,7 @@ func TestSeedBuildEndToEndAndBaseDigestInvalidation(t *testing.T) {
 		t.Fatalf("expected revision unchanged skip, got %+v", res2)
 	}
 
-	// 3. Updating Layer 1 base image digest MUST invalidate cache & rebuild even at same git HEAD (H11).
+	// 3. Updating Layer 1 base image digest MUST invalidate cache & rebuild even at same git HEAD.
 	cf, _ := empty.Image.ConfigFile()
 	cf2 := cf.DeepCopy()
 	cf2.Config.Env = []string{"UPDATED_BASE=1"}
@@ -105,7 +120,7 @@ func TestSeedBuildEndToEndAndBaseDigestInvalidation(t *testing.T) {
 		t.Fatalf("expected full rebuild on base digest change, got %+v", resBase)
 	}
 
-	// 4. Split 3-phase execution (checkout -> warm -> publish) works cleanly (C1).
+	// 4. Split 3-phase execution (checkout -> warm -> publish) works cleanly.
 	if err := os.WriteFile(filepath.Join(gitRepo, "README.md"), []byte("split-phase\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

@@ -82,8 +82,6 @@ type Config struct {
 	HTTPSEgress      []substrate.HTTPSEgressRule
 	TLSHosts         []string
 	ExtraEnv         map[string]string
-	RBEEndpoint      string
-	RBEInstance      string
 	KeepTags         int
 	MaxChainDepth    int
 	MaxBaseAge       time.Duration
@@ -840,25 +838,12 @@ func chainOriginTime(readyDesc []*ateapi.Tag, prefix string) time.Time {
 }
 
 func (r *Reconciler) invokeWarm(ctx context.Context, actorName, rev string) error {
-	env := make(map[string]string, len(r.cfg.ExtraEnv)+4)
-	for k, v := range r.cfg.ExtraEnv {
-		env[k] = v
-	}
-	if r.cfg.RBEEndpoint != "" {
-		env["RBE_ENDPOINT"] = r.cfg.RBEEndpoint
-		env["NATIVELINK_ENDPOINT"] = r.cfg.RBEEndpoint
-	}
-	if r.cfg.RBEInstance != "" {
-		env["RBE_INSTANCE"] = r.cfg.RBEInstance
-		env["NATIVELINK_INSTANCE"] = r.cfg.RBEInstance
-	}
-
 	payload, err := json.Marshal(struct {
 		Revision string            `json:"revision"`
 		Env      map[string]string `json:"env,omitempty"`
 	}{
 		Revision: rev,
-		Env:      env,
+		Env:      r.cfg.ExtraEnv,
 	})
 	if err != nil {
 		return err

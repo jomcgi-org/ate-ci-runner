@@ -3,7 +3,7 @@
 //
 // Security isolation (3-phase execution for Kubernetes CronJobs):
 //   - Phase "checkout": runs with git-token Secret ONLY (no registry push Secret, no repo code).
-//   - Phase "warm":     runs repo warmup hooks (e.g. Bazel repository rules) with ZERO secrets mounted.
+//   - Phase "warm":     runs repository warmup hooks with ZERO secrets mounted.
 //   - Phase "publish":  runs with registry-push Secret ONLY (no repo code execution) to append
 //     Layer 2 & Layer 3 via google/go-containerregistry.
 //   - Phase "all":      runs all 3 phases sequentially for local dev or trusted single-container runs.
@@ -86,7 +86,7 @@ type Config struct {
 	// Shared scratch & build hooks
 	WorkDir         string   // Shared directory across phases (required for split phases)
 	WorkspaceMount  string   // In-image workspace path (default "/ws")
-	CacheMount      string   // In-image cache path (default "/bazel-out")
+	CacheMount      string   // In-image toolchain cache path (default "/cache")
 	LockFiles       []string // Relative paths inside workspace hashed for Layer 2 cache key
 	WarmTargets     string   // Recorded in metadata & labels; exposed as WARM_TARGETS env
 	PrefetchTargets string   // Exposed as PREFETCH_TARGETS env
@@ -102,7 +102,7 @@ type Config struct {
 	ForceRebuild    bool
 }
 
-// DefaultConfig returns sensible defaults for K8s-native 3-layer Bazel seed builds.
+// DefaultConfig returns sensible defaults for Kubernetes-native 3-layer seed builds.
 func DefaultConfig() Config {
 	return Config{
 		Phase:          PhaseAll,
@@ -112,8 +112,7 @@ func DefaultConfig() Config {
 		PlatformOS:     "linux",
 		PlatformArch:   runtime.GOARCH,
 		WorkspaceMount: "/ws",
-		CacheMount:     "/bazel-out",
-		LockFiles:      []string{".bazelversion", "MODULE.bazel", "MODULE.bazel.lock"},
+		CacheMount:     "/cache",
 		PruneSubdir:    "repo-cache",
 		PruneMaxBytes:  256 * 1024,
 		Entrypoint:     []string{"/usr/local/bin/ate-ci-runner", "agent"},
@@ -122,7 +121,7 @@ func DefaultConfig() Config {
 	}
 }
 
-// Validate checks required seed build fields and security invariants (H10).
+// Validate checks required seed build fields and security invariants.
 func (c Config) Validate() error {
 	switch c.Phase {
 	case "", PhaseAll, PhaseCheckout, PhaseWarm, PhasePublish:
@@ -238,7 +237,7 @@ func New(cfg Config, logger *slog.Logger) (*Builder, error) {
 		cfg.WorkspaceMount = "/ws"
 	}
 	if cfg.CacheMount == "" {
-		cfg.CacheMount = "/bazel-out"
+		cfg.CacheMount = "/cache"
 	}
 	if len(cfg.Entrypoint) == 0 {
 		cfg.Entrypoint = []string{"/usr/local/bin/ate-ci-runner", "agent"}
@@ -317,7 +316,7 @@ func (b *Builder) runAll(ctx context.Context, workDir string) (Result, error) {
 		}
 	}
 
-	// Fast no-op check requires matching revision AND base digest AND warm targets AND cache schema (H11).
+	// Fast no-op check requires matching revision AND base digest AND warm targets AND cache schema.
 	if !b.cfg.ForceRebuild && pubLabels != nil &&
 		pubLabels[labelRevision] == headSHA &&
 		pubLabels[labelBaseDigest] == baseDigest &&
@@ -356,7 +355,7 @@ func (b *Builder) runAll(ctx context.Context, workDir string) (Result, error) {
 	}
 	fingerprint := b.computeBuildFingerprint(baseDigest, lockHash)
 
-	// Churn throttle bypassed on ForceRebuild, base image change, or build fingerprint change (H11).
+	// Churn throttle bypassed on ForceRebuild, base image change, or build fingerprint change.
 	if !b.cfg.ForceRebuild && b.cfg.MinAge > 0 && pubLabels != nil &&
 		pubLabels[labelFingerprint] == fingerprint &&
 		pubLabels[labelBaseDigest] == baseDigest {
@@ -498,7 +497,7 @@ func (b *Builder) runPublish(ctx context.Context, workDir string) (Result, error
 	}
 	wsDir := filepath.Join(workDir, "ws")
 
-	// Always verify .git/config is readable and credential-free before packing Layer 3 (H10).
+	// Always verify .git/config is readable and credential-free before packing Layer 3.
 	if err := assertCleanGitConfig(wsDir); err != nil {
 		return Result{}, err
 	}
@@ -719,7 +718,7 @@ func readState(workDir string) (phaseState, error) {
 }
 
 func (b *Builder) computeBuildFingerprint(baseDigest, lockHash string) string {
-	// Include ALL material inputs so base image / command / platform / mount changes invalidate Layer 2 (H11).
+	// Include ALL material inputs so base image / command / platform / mount changes invalidate Layer 2.
 	canonical, _ := json.Marshal(struct {
 		BaseDigest   string `json:"base_digest"`
 		LockHash     string `json:"lock_hash"`
@@ -792,7 +791,7 @@ func (b *Builder) readGitToken(ctx context.Context) (string, error) {
 }
 
 // gitAuthEnv passes HTTP Basic auth via GIT_CONFIG_* environment variables rather than
-// process argv (H10), so credentials never appear in ps / /proc/<pid>/cmdline.
+// process argv, so credentials never appear in ps / /proc/<pid>/cmdline.
 func (b *Builder) gitAuthEnv(token string) []string {
 	env := append([]string(nil), os.Environ()...)
 	env = append(env, "GIT_TERMINAL_PROMPT=0")
@@ -919,7 +918,7 @@ func isGitRefRefusal(err error) bool {
 		strings.Contains(msg, "couldn't find remote ref")
 }
 
-// rewriteCleanGitConfig replaces .git/config with a minimal credential-free config (H10).
+// rewriteCleanGitConfig replaces .git/config with a minimal credential-free config.
 func rewriteCleanGitConfig(wsDir, gitURL string) error {
 	cleanURL := sanitizeSourceURL(gitURL)
 	content := fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n", cleanURL)
@@ -967,7 +966,7 @@ func checkGitConfigURLs(text string) error {
 	return nil
 }
 
-// computeLockHash reads lockfiles using os.OpenRoot so symlinks cannot escape wsDir (M5).
+// computeLockHash reads lockfiles using os.OpenRoot so symlinks cannot escape wsDir.
 func (b *Builder) computeLockHash(wsDir string) (string, error) {
 	root, err := os.OpenRoot(wsDir)
 	if err != nil {
@@ -1165,7 +1164,7 @@ type dockerConfigKeychain struct {
 }
 
 // newDockerConfigKeychain fails closed on missing/malformed explicit files and preserves
-// repository-scoped auth entries (M4).
+// repository-scoped auth entries.
 func newDockerConfigKeychain(cfgPath string) (authn.Keychain, error) {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {

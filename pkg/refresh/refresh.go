@@ -157,7 +157,7 @@ func (r *Reconciler) resolveOCIDigest(ctx context.Context) (string, error) {
 }
 
 // TemplateFingerprint computes a deterministic 12-hex-char fingerprint covering the full
-// ActorTemplate specification and immutable image digest (M1).
+// ActorTemplate specification and immutable image digest.
 func TemplateFingerprint(cfg Config, digest string) string {
 	envKeys := make([]string, 0, len(cfg.ContainerEnv))
 	for k := range cfg.ContainerEnv {
@@ -383,7 +383,7 @@ func GoldenStatus(tpl *ateapi.ActorTemplate) (string, string) {
 
 // SelectStaleForRollover splits stale managed templates into (pruneNow, retireAfter),
 // excluding deleting templates and keeping at most one newest ready golden-snapshot template
-// alive during blue/green rollover (M3).
+// alive during blue/green rollover.
 func SelectStaleForRollover(byName map[string]*ateapi.ActorTemplate, stale []string) ([]string, []string) {
 	if len(stale) == 0 {
 		return nil, nil
@@ -470,7 +470,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 	var stale []string
 	for name := range byName {
-		// Manage ONLY templates created under GoldenTemplatePrefix (H4).
+		// Manage ONLY templates created under GoldenTemplatePrefix.
 		if strings.HasPrefix(name, r.cfg.GoldenTemplatePrefix) && name != desiredName {
 			stale = append(stale, name)
 		}
@@ -576,7 +576,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 			return err
 		}
 
-		// Recheck replacement readiness immediately before retiring previous template (M3).
+		// Recheck replacement readiness immediately before retiring previous template.
 		got, err := r.control.GetActorTemplate(ctx, &ateapi.GetActorTemplateRequest{
 			ActorTemplate: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: desiredName},
 		})
@@ -824,7 +824,7 @@ func (r *Reconciler) hasActiveWorker(ctx context.Context) (bool, error) {
 	}
 }
 
-// matchesWorkerPool checks explicit pool namespace, pool name, and workload label (M2).
+// matchesWorkerPool checks explicit pool namespace, pool name, and workload label.
 func matchesWorkerPool(w *ateapi.Worker, cfg Config) bool {
 	if cfg.PoolNamespace != "" && w.GetWorkerNamespace() != cfg.PoolNamespace {
 		return false
@@ -923,7 +923,7 @@ func loadKeychain(dockerConfigPath string) (authn.Keychain, error) {
 }
 
 func (k *explicitKeychain) Resolve(res authn.Resource) (authn.Authenticator, error) {
-	// Match most-specific repository path first, then registry host (M4).
+	// Match most-specific repository path first, then registry host.
 	full := res.String()
 	for len(full) > 0 {
 		if cfg, ok := k.auths[full]; ok {

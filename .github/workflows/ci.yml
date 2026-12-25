@@ -150,6 +150,23 @@ jobs:
               --set "networkPolicy.mode=${mode}" \
               > "/tmp/webhook-${mode}.yaml"
           done
+          # A generic seed build has no implicit lockfiles or ecosystem-specific DNS access.
+          helm template ate-ci-runner charts/ate-ci-runner \
+            --namespace ate-system \
+            --set provider.existingSecret=github-app \
+            --set provider.github.registrationUrl=https://github.com/example/repo \
+            --set networkPolicy.mode=cilium \
+            --set seedBuilder.enabled=true \
+            --set seedBuilder.baseImage=ghcr.io/example/base:main \
+            --set seedBuilder.targetRepo=ghcr.io/example/seed \
+            --set seedBuilder.gitUrl=https://github.com/example/repo.git \
+            > /tmp/generic-seed.yaml
+          grep -qF -- '--cache-mount=/cache' /tmp/generic-seed.yaml
+          if grep -qE -- '--lock-files=|bcr\.bazel\.build' /tmp/generic-seed.yaml; then
+            echo "Unexpected toolchain defaults in seed builder" >&2
+            exit 1
+          fi
+
           # Verify generated-manifest KEDA/ECR and microvm examples render cleanly.
           helm template ate-ci-runner charts/ate-ci-runner \
             --namespace ate-system \
@@ -160,6 +177,9 @@ jobs:
           grep -q 'type: cron' /tmp/generated-bazel.yaml
           grep -q 'git-github-app-dir=/var/run/git-app' /tmp/generated-bazel.yaml
           grep -q 'name: ecr-auth' /tmp/generated-bazel.yaml
+          grep -qF -- '--lock-files=.bazelversion,MODULE.bazel,MODULE.bazel.lock' /tmp/generated-bazel.yaml
+          grep -qF -- '--cache-mount=/bazel-out' /tmp/generated-bazel.yaml
+          grep -qF -- '--extra-env=RBE_INSTANCE=pr' /tmp/generated-bazel.yaml
 
           helm template ate-ci-runner charts/ate-ci-runner \
             --namespace ate-system \
@@ -186,8 +206,13 @@ jobs:
               --set "networkPolicy.mode=${mode}" \
               --set tagRefresh.enabled=true \
               --set tagRefresh.git.url=https://github.com/example/repo.git \
-              --set tagRefresh.rbe.endpoint=grpc://nativelink-rw.nativelink.svc:50052 \
+              --set-string tagRefresh.extraEnv.RBE_ENDPOINT=grpc://nativelink-rw.nativelink.svc.cluster.local:50052 \
+              --set 'tagRefresh.egress.httpRules[0].hostnames[0]=nativelink-rw.nativelink.svc.cluster.local' \
+              --set 'tagRefresh.egress.httpRules[0].ports[0]=50052' \
               > "/tmp/tag-refresh-${mode}.yaml"
+            grep -qF -- '--extra-env=RBE_ENDPOINT=grpc://nativelink-rw.nativelink.svc.cluster.local:50052' "/tmp/tag-refresh-${mode}.yaml"
+            grep -qF -- '- nativelink-rw.nativelink.svc.cluster.local' "/tmp/tag-refresh-${mode}.yaml"
+            grep -qF -- '--extra-env=NATIVELINK_ENDPOINT=grpc://nativelink.nativelink.svc.cluster.local:50051' "/tmp/tag-refresh-${mode}.yaml"
             grep -q -- '--tag-prefix=ate-ci-runner-t-' "/tmp/tag-refresh-${mode}.yaml"
             grep -q -- '- refresh-tag' "/tmp/tag-refresh-${mode}.yaml"
             grep -q 'ate-ci-runner-tag-refresh-egress' "/tmp/tag-refresh-${mode}.yaml"

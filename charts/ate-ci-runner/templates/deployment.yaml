@@ -96,17 +96,10 @@ spec:
             - {{ printf "--tag-prefix=%s" $tagPrefix | quote }}
             {{- end }}
             - {{ printf "--actor-prefix=%s" (include "ate-ci-runner.actorPrefix" .) | quote }}
-            - {{ printf "--dispatch-mode=%s" .Values.substrate.dispatchMode | quote }}
             {{- if .Values.substrate.clusterDomain }}
             - {{ printf "--cluster-domain=%s" .Values.substrate.clusterDomain | quote }}
             {{- end }}
             - --egress-config=/etc/ate-ci-runner/egress.yaml
-            {{- if .Values.rbe.endpoint }}
-            - {{ printf "--rbe-endpoint=%s" .Values.rbe.endpoint | quote }}
-            {{- end }}
-            {{- if .Values.rbe.instance }}
-            - {{ printf "--rbe-instance=%s" .Values.rbe.instance | quote }}
-            {{- end }}
             {{- range $k := keys .Values.runners.extraEnv | sortAlpha }}
             - {{ printf "--extra-env=%s=%s" $k (index $.Values.runners.extraEnv $k) | quote }}
             {{- end }}

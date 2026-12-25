@@ -414,7 +414,7 @@ func (p *Provider) handleCreateJob(w http.ResponseWriter, r *http.Request, handl
 		}
 	}
 
-	// Bounded non-blocking admission queue prevents goroutine pileup (H9).
+	// Bounded non-blocking admission queue prevents goroutine pileup.
 	select {
 	case p.admissionSem <- struct{}{}:
 		defer func() { <-p.admissionSem }()

@@ -2,7 +2,6 @@ package agent
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -84,7 +83,7 @@ func warmEnvTestConfig(t *testing.T) Config {
 	return cfg
 }
 
-func TestWarmEnvParityAcrossWarmDispatchAndRunJIT(t *testing.T) {
+func TestWarmEnvParityAcrossWarmAndDispatch(t *testing.T) {
 	t.Setenv("CONTAINER_ONLY", "leaky")
 	t.Setenv(WarmEnvVar, `{"ignored":"config"}`)
 
@@ -114,13 +113,12 @@ func TestWarmEnvParityAcrossWarmDispatchAndRunJIT(t *testing.T) {
 			return env
 		}
 
-		warm := run("warm", "/warm", map[string]any{"revision": "abcdef123456", "env": map[string]string{"NATIVELINK_ENDPOINT": "grpc://rbe:1"}})
-		dispatch := run("dispatch", "/dispatch", provider.Bootstrap{Command: []string{cfg.RunnerBinary}, Env: map[string]string{"NATIVELINK_ENDPOINT": "grpc://rbe:1"}})
-		jit := run("jit", "/run-jit", map[string]string{"jit_config": base64.StdEncoding.EncodeToString([]byte(`{}`)), "nativelink_endpoint": "grpc://rbe:1"})
+		warm := run("warm", "/warm", map[string]any{"revision": "abcdef123456", "env": map[string]string{"CACHE_URL": "https://cache.example.com"}})
+		dispatch := run("dispatch", "/dispatch", provider.Bootstrap{Command: []string{cfg.RunnerBinary}, Env: map[string]string{"CACHE_URL": "https://cache.example.com"}})
 
-		if warm["TARGET_REVISION"] != "abcdef123456" || warm["NATIVELINK_ENDPOINT"] != "grpc://rbe:1" ||
-			dispatch["NATIVELINK_ENDPOINT"] != "grpc://rbe:1" || jit["RBE_ENDPOINT"] != "grpc://rbe:1" || jit["RUNNER_ALLOW_RUNASROOT"] != "1" {
-			t.Fatalf("sanitize=%v: per-request variables lost:\nwarm=%v\ndispatch=%v\njit=%v", sanitize, warm, dispatch, jit)
+		if warm["TARGET_REVISION"] != "abcdef123456" || warm["CACHE_URL"] != "https://cache.example.com" ||
+			dispatch["CACHE_URL"] != "https://cache.example.com" {
+			t.Fatalf("sanitize=%v: per-request variables lost:\nwarm=%v\ndispatch=%v", sanitize, warm, dispatch)
 		}
 		if warm["HOME"] != "/warm/home" || warm["GOCACHE"] != "/warm/go,cache" || warm["SSL_CERT_FILE"] != cfg.CombinedCABundle ||
 			warm["NODE_EXTRA_CA_CERTS"] != cfg.EgressMITMCA || warm["RUNNER_WORKDIR"] == "" {
@@ -136,11 +134,8 @@ func TestWarmEnvParityAcrossWarmDispatchAndRunJIT(t *testing.T) {
 		for _, k := range []string{"TARGET_REVISION", "ATE_TARGET_REVISION"} {
 			delete(warm, k)
 		}
-		for _, k := range []string{"RUNNER_ALLOW_RUNASROOT", "DOTNET_EnableDiagnostics", "DOTNET_EnableWriteXorExecute", "RBE_ENDPOINT"} {
-			delete(jit, k)
-		}
-		if !maps.Equal(warm, dispatch) || !maps.Equal(warm, jit) {
-			t.Fatalf("sanitize=%v: environments drifted:\nwarm=%v\ndispatch=%v\njit=%v", sanitize, warm, dispatch, jit)
+		if !maps.Equal(warm, dispatch) {
+			t.Fatalf("sanitize=%v: environments drifted:\nwarm=%v\ndispatch=%v", sanitize, warm, dispatch)
 		}
 	}
 }

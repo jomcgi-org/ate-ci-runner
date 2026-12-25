@@ -104,7 +104,6 @@ spec:
             - "--atespace=ate-ci-runner"
             - "--template-prefix=ate-ci-runner-gs-"
             - "--actor-prefix=ate-ci-runner-"
-            - "--dispatch-mode=dispatch"
             - --egress-config=/etc/ate-ci-runner/egress.yaml
             - "--runner-work-dir=/tmp/runner-work"
             - "--metrics-addr=:9090"

@@ -111,12 +111,6 @@ spec:
                 - {{ printf "--cluster-domain=%s" .Values.substrate.clusterDomain | quote }}
                 {{- end }}
                 - --egress-config=/etc/ate-ci-runner/egress.yaml
-                {{- if .Values.tagRefresh.rbe.endpoint }}
-                - {{ printf "--rbe-endpoint=%s" .Values.tagRefresh.rbe.endpoint | quote }}
-                {{- end }}
-                {{- if .Values.tagRefresh.rbe.instance }}
-                - {{ printf "--rbe-instance=%s" .Values.tagRefresh.rbe.instance | quote }}
-                {{- end }}
                 {{- range $k := keys .Values.tagRefresh.extraEnv | sortAlpha }}
                 - {{ printf "--extra-env=%s=%s" $k (index $.Values.tagRefresh.extraEnv $k) | quote }}
                 {{- end }}

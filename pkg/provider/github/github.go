@@ -419,7 +419,6 @@ func (p *Provider) MintBootstrap(ctx context.Context, runnerName string) (provid
 		RunnerName: runnerName,
 		Command:    []string{p.cfg.RunnerBinary, "run", "--jitconfig", jitCfg.EncodedJITConfig},
 		WorkDir:    p.cfg.RunnerWorkDir,
-		JITConfig:  jitCfg.EncodedJITConfig,
 		Env: map[string]string{
 			"RUNNER_ALLOW_RUNASROOT":       "1",
 			"DOTNET_EnableDiagnostics":     "0",

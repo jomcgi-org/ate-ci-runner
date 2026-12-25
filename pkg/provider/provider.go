@@ -14,15 +14,12 @@ var ErrAtCapacity = errors.New("runner pool at max capacity")
 type Bootstrap struct {
 	// RunnerName is the unique ephemeral runner identifier (also used as the Substrate actor name).
 	RunnerName string `json:"runner_name"`
-	// Command is the executable and arguments to run inside the sandbox for generic /dispatch mode.
+	// Command is the executable and arguments to run inside the sandbox via /dispatch.
 	Command []string `json:"command,omitempty"`
 	// WorkDir is the runner working directory inside the sandbox (must remain under /tmp/).
 	WorkDir string `json:"work_dir,omitempty"`
 	// Env holds extra environment variables passed to the ephemeral runner process.
 	Env map[string]string `json:"env,omitempty"`
-	// JITConfig holds an optional GitHub Actions base64-encoded JIT runner configuration
-	// for backwards-compatible /run-jit dispatch mode.
-	JITConfig string `json:"jit_config,omitempty"`
 }
 
 // JobStarted records that a spawned runner picked up a CI job.

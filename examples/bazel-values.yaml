@@ -1,5 +1,5 @@
 # Example Helm values for Bazel + NativeLink RBE on GitHub Actions with
-# Agent Substrate v1.0.1 Systrap golden snapshots.
+# Agent Substrate v1.1.0 Systrap golden snapshots.
 
 provider:
   type: github
@@ -18,6 +18,9 @@ runners:
   max: 8
   perWorker: 2
   warmWorkers: 1
+  extraEnv:
+    RBE_ENDPOINT: grpc://nativelink.nativelink.svc.cluster.local:50051
+    NATIVELINK_ENDPOINT: grpc://nativelink.nativelink.svc.cluster.local:50051
 
 substrate:
   atespace: bazel-rbe
@@ -36,9 +39,6 @@ egress:
         - nativelink.nativelink.svc.cluster.local
       ports:
         - 50051
-
-rbe:
-  endpoint: grpc://nativelink.nativelink.svc.cluster.local:50051
 
 workerPool:
   enabled: true

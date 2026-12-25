@@ -7,17 +7,15 @@
 //  2. HTTP server on :80 (or --listen) serving:
 //     - GET  /healthz   200 JSON (Substrate wakeupProbe)
 //     - POST /warm      Runs the operator-configured warm hook in a trusted maintenance actor
-//     and returns 200 JSON without exiting (for SuspendActor + CreateTag incremental snapshots).
-//     Permanently returns 409 Conflict once /dispatch or /run-jit has started.
+//     and returns 202 Accepted. Poll GET /warm/status before taking a snapshot.
+//     Permanently returns 409 Conflict once /dispatch has started.
 //     - POST /dispatch  Starts one provider-agnostic ephemeral runner command, returns 202 Accepted,
 //     and exits the actor when the runner process finishes.
-//     - POST /run-jit   Backwards-compatible GitHub Actions JIT runner endpoint.
 package agent
 
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,9 +36,8 @@ import (
 )
 
 const (
-	maxBodyBytes      = 128 * 1024
-	maxJITConfigBytes = 65536
-	maxWarmErrBytes   = 4096
+	maxBodyBytes    = 128 * 1024
+	maxWarmErrBytes = 4096
 
 	// WarmEnvVar and SanitizeEnvVar are the environment equivalents of --warm-env
 	// (a JSON object of string values) and --sanitize-env, so an ActorTemplate can
@@ -51,12 +48,11 @@ const (
 
 var (
 	safeRunnerNameRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`)
-	safeEndpointRe   = regexp.MustCompile(`^grpcs?://[0-9A-Za-z._:-]{1,253}$`)
 	safeRevisionRe   = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._/-]{0,127}$`)
 	validEnvKeyRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
-// reservedEnvKeys cannot be overridden by caller-supplied dispatch payloads (M6).
+// reservedEnvKeys cannot be overridden by caller-supplied dispatch payloads.
 var reservedEnvKeys = map[string]bool{
 	"SSL_CERT_FILE":       true,
 	"GIT_SSL_CAINFO":      true,
@@ -146,7 +142,7 @@ func DefaultConfig() Config {
 	}
 }
 
-// Server serves /healthz, /warm, /warm/status, /dispatch, and /run-jit inside a sandbox actor.
+// Server serves /healthz, /warm, /warm/status, and /dispatch inside a sandbox actor.
 type Server struct {
 	cfg    Config
 	logger *slog.Logger
@@ -235,7 +231,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /warm", s.handleWarm)
 	mux.HandleFunc("GET /warm/status", s.handleWarmStatus)
 	mux.HandleFunc("POST /dispatch", s.handleDispatch)
-	mux.HandleFunc("POST /run-jit", s.handleRunJIT)
 	return mux
 }
 
@@ -582,7 +577,7 @@ func (s *Server) buildEnv(extra map[string]string, workDir string) ([]string, er
 	delete(merged, SanitizeEnvVar)
 	maps.Copy(merged, s.cfg.WarmEnv)
 	maps.Copy(merged, extra)
-	// Policy-controlled variables always win after user extras (M6).
+	// Policy-controlled variables always win after user extras.
 	bundle, err := s.buildCombinedCA()
 	if err != nil {
 		return nil, err
@@ -738,64 +733,4 @@ func (s *Server) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		procDir = ""
 	}
 	s.startProcess(w, req.RunnerName, req.Command, req.WorkDir, procDir, req.Env)
-}
-
-type legacyRunJITRequest struct {
-	JITConfig          string `json:"jit_config"`
-	RunnerName         string `json:"runner_name"`
-	NativeLinkEndpoint string `json:"nativelink_endpoint"`
-	WorkDir            string `json:"work_dir"`
-}
-
-func (s *Server) handleRunJIT(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "request body too large"})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	var req legacyRunJITRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
-		return
-	}
-	jit := strings.TrimSpace(req.JITConfig)
-	if jit == "" || len(jit) > maxJITConfigBytes {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "jit_config must be a non-empty string within size limit"})
-		return
-	}
-	decoded, err := base64.StdEncoding.DecodeString(jit)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "jit_config must be valid base64"})
-		return
-	}
-	var parsed map[string]any
-	if err := json.Unmarshal(decoded, &parsed); err != nil || parsed == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "jit_config must decode to a JSON object"})
-		return
-	}
-	if req.RunnerName != "" && !safeRunnerNameRe.MatchString(req.RunnerName) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid runner_name"})
-		return
-	}
-	if req.NativeLinkEndpoint != "" && !safeEndpointRe.MatchString(req.NativeLinkEndpoint) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid nativelink_endpoint"})
-		return
-	}
-	env := map[string]string{
-		"RUNNER_ALLOW_RUNASROOT":       "1",
-		"DOTNET_EnableDiagnostics":     "0",
-		"DOTNET_EnableWriteXorExecute": "0",
-	}
-	if req.NativeLinkEndpoint != "" {
-		env["NATIVELINK_ENDPOINT"] = req.NativeLinkEndpoint
-		env["RBE_ENDPOINT"] = req.NativeLinkEndpoint
-	}
-	argv := []string{s.cfg.RunnerBinary, "run", "--jitconfig", jit}
-	s.startProcess(w, req.RunnerName, argv, req.WorkDir, s.cfg.RunnerDir, env)
 }

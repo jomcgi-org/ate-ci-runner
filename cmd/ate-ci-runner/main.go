@@ -123,14 +123,10 @@ func runServe(args []string, logger *slog.Logger) error {
 		templatePrefix   = fs.String("template-prefix", "ci-runner-", "ActorTemplate name prefix for active warm seeds")
 		tagPrefix        = fs.String("tag-prefix", "", "Optional Substrate Tag name prefix for same-template incremental snapshots")
 		actorPrefix      = fs.String("actor-prefix", "ci-runner-", "Prefix for single-use ephemeral runner actors")
-		dispatchMode     = fs.String("dispatch-mode", string(substrate.DispatchModeGeneric), "Actor dispatch contract: dispatch or run-jit")
-		clusterDomain    = fs.String("cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules and --rbe-endpoint")
-		egressConfigFile = fs.String("egress-config", "", "Optional YAML file defining presets, extraPresets, allowedHosts, and httpRules")
-		egressPresetsCSV = fs.String("egress-presets", "", "Comma-separated egress preset names (e.g. github-actions,bazel-bcr,oci-registries)")
+		clusterDomain    = fs.String("cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules")
+		egressConfigFile = fs.String("egress-config", "", "Optional YAML file defining presets, extraPresets, allowedHosts, httpRules, and httpsRules")
+		egressPresetsCSV = fs.String("egress-presets", "", "Comma-separated egress preset names (e.g. github-actions,go-proxy,oci-registries)")
 		egressHostsCSV   = fs.String("egress-hosts", "", "Comma-separated extra TLS allowed hostnames")
-		rbeEndpoint      = fs.String("rbe-endpoint", "", "Optional RBE gRPC endpoint passed to runners (e.g. grpc://nativelink.nativelink.svc.cluster.local:50051)")
-		rbeInstance      = fs.String("rbe-instance", "", "Optional RBE / NativeLink instance name passed as RBE_INSTANCE and NATIVELINK_INSTANCE")
-		rbeService       = fs.String("rbe-http-host", "", "Optional in-cluster HTTP/h2c host:port added to actor EgressPolicy (e.g. nativelink.nativelink.svc.cluster.local:50051)")
 		runnerWorkDir    = fs.String("runner-work-dir", "/tmp/runner-work", "Runner work directory inside the sandbox")
 		metricsAddr      = fs.String("metrics-addr", ":9090", "Listen address for /healthz, /readyz, and /metrics")
 		reapInterval     = fs.Duration("reap-interval", 30*time.Second, "Interval between background exited-actor sweeps")
@@ -224,12 +220,11 @@ func runServe(args []string, logger *slog.Logger) error {
 		return fmt.Errorf("unsupported provider %q (supported: github, webhook)", *providerName)
 	}
 
-	egressCfg, err := loadEgressConfig(*egressConfigFile, splitCSV(*egressPresetsCSV), splitCSV(*egressHostsCSV), *rbeService)
+	egressCfg, err := loadEgressConfig(*egressConfigFile, splitCSV(*egressPresetsCSV), splitCSV(*egressHostsCSV))
 	if err != nil {
 		return err
 	}
 	egressCfg = substrate.QualifyEgressConfig(egressCfg, *clusterDomain)
-	qualifiedRBE := substrate.QualifyClusterEndpoint(*rbeEndpoint, *clusterDomain)
 	tlsHosts, err := substrate.ResolveTLSHosts(egressCfg, prov.DefaultEgressHosts())
 	if err != nil {
 		return err
@@ -257,13 +252,10 @@ func runServe(args []string, logger *slog.Logger) error {
 		ActorPrefix:   *actorPrefix,
 		PoolNamespace: *poolNamespace,
 		PoolName:      *poolName,
-		DispatchMode:  substrate.DispatchMode(*dispatchMode),
 		HTTPEgress:    egressCfg.HTTPRules,
 		HTTPSEgress:   egressCfg.HTTPSRules,
 		TLSHosts:      tlsHosts,
 		ExtraEnv:      extraEnv,
-		RBEEndpoint:   qualifiedRBE,
-		RBEInstance:   *rbeInstance,
 	}, logger.With("component", "substrate"))
 	if err != nil {
 		return fmt.Errorf("create substrate client: %w", err)
@@ -399,8 +391,8 @@ func parseAgentConfig(args []string) (agent.Config, error) {
 	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for warmup command")
 	fs.StringVar(&cfg.WarmupCmd, "warmup-cmd", os.Getenv("WARMUP_CMD"), "Optional shell command executed once before serving /healthz")
 	fs.StringVar(&cfg.WarmCmd, "warm-cmd", os.Getenv("AGENT_WARM_CMD"), "Optional shell command executed on POST /warm for incremental tag refreshes")
-	fs.StringVar(&cfg.RunnerBinary, "runner-binary", cfg.RunnerBinary, "Default runner binary for /run-jit compatibility")
-	fs.StringVar(&cfg.RunnerDir, "runner-dir", cfg.RunnerDir, "Default runner directory for /run-jit compatibility")
+	fs.StringVar(&cfg.RunnerBinary, "runner-binary", cfg.RunnerBinary, "Runner executable that uses --runner-dir on /dispatch")
+	fs.StringVar(&cfg.RunnerDir, "runner-dir", cfg.RunnerDir, "Working directory for /dispatch commands that start --runner-binary")
 	fs.StringVar(&cfg.EgressMITMCA, "egress-ca", cfg.EgressMITMCA, "Substrate egress-mitm CA path")
 	fs.StringVar(&cfg.MetaFile, "meta-file", cfg.MetaFile, "Optional JSON metadata file reported by /healthz")
 	fs.Var(&warmEnvPairs, "warm-env", "KEY=VALUE env var shared by the warm commands and the runner process (repeatable; overrides keys from the "+agent.WarmEnvVar+" JSON object)")
@@ -658,7 +650,6 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 		egressConfigFile string
 		egressPresetsCSV string
 		egressHostsCSV   string
-		rbeService       string
 		extraEnvPairs    envSliceFlag
 		preflightSpecs   envSliceFlag
 	)
@@ -681,13 +672,10 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	fs.StringVar(&cfg.GitAppDir, "git-github-app-dir", "", "Optional directory holding a read-only GitHub App secret (client-id/app-id, installation-id, private-key)")
 	fs.StringVar(&cfg.GitAppAPIURL, "git-github-api-url", "", "Optional GitHub API base URL for GitHub App revision polling")
 	fs.StringVar(&cfg.Revision, "revision", "", "Optional explicit Git SHA override (skips git ls-remote)")
-	fs.StringVar(&clusterDomain, "cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames")
+	fs.StringVar(&clusterDomain, "cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules")
 	fs.StringVar(&egressConfigFile, "egress-config", "", "Optional YAML file defining maintenance actor egress presets, allowedHosts, and httpRules/httpsRules")
 	fs.StringVar(&egressPresetsCSV, "egress-presets", "", "Comma-separated maintenance egress preset names")
 	fs.StringVar(&egressHostsCSV, "egress-hosts", "", "Comma-separated extra maintenance TLS allowed hostnames")
-	fs.StringVar(&cfg.RBEEndpoint, "rbe-endpoint", "", "Optional RBE gRPC endpoint passed to /warm (may be a dedicated writable endpoint)")
-	fs.StringVar(&cfg.RBEInstance, "rbe-instance", "", "Optional RBE / NativeLink instance name passed to /warm")
-	fs.StringVar(&rbeService, "rbe-http-host", "", "Optional in-cluster HTTP/h2c host:port added to maintenance EgressPolicy")
 	fs.Var(&extraEnvPairs, "extra-env", "Additional non-secret KEY=VALUE env var injected into POST /warm (repeatable)")
 	fs.IntVar(&cfg.KeepTags, "keep-tags", cfg.KeepTags, "Number of verified ready tags to retain for rollback")
 	fs.IntVar(&cfg.MaxChainDepth, "max-chain-depth", cfg.MaxChainDepth, "Maximum incremental generations before forcing a clean rebase from base template")
@@ -727,12 +715,11 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 		cfg.PreflightChecks = append(cfg.PreflightChecks, chk)
 	}
 
-	egressCfg, err := loadEgressConfig(egressConfigFile, splitCSV(egressPresetsCSV), splitCSV(egressHostsCSV), rbeService)
+	egressCfg, err := loadEgressConfig(egressConfigFile, splitCSV(egressPresetsCSV), splitCSV(egressHostsCSV))
 	if err != nil {
 		return err
 	}
 	egressCfg = substrate.QualifyEgressConfig(egressCfg, clusterDomain)
-	cfg.RBEEndpoint = substrate.QualifyClusterEndpoint(cfg.RBEEndpoint, clusterDomain)
 	tlsHosts, err := substrate.ResolveTLSHosts(egressCfg, nil)
 	if err != nil {
 		return err
@@ -795,7 +782,7 @@ func runCopySelf(args []string) error {
 	return dst.Close()
 }
 
-func loadEgressConfig(path string, presets, hosts []string, rbeHostPort string) (substrate.EgressConfig, error) {
+func loadEgressConfig(path string, presets, hosts []string) (substrate.EgressConfig, error) {
 	var cfg substrate.EgressConfig
 	if path != "" {
 		raw, err := os.ReadFile(path)
@@ -808,20 +795,6 @@ func loadEgressConfig(path string, presets, hosts []string, rbeHostPort string) 
 	}
 	cfg.Presets = append(cfg.Presets, presets...)
 	cfg.AllowedHosts = append(cfg.AllowedHosts, hosts...)
-	if strings.TrimSpace(rbeHostPort) != "" {
-		host, portStr, ok := strings.Cut(strings.TrimSpace(rbeHostPort), ":")
-		if !ok || host == "" {
-			return cfg, fmt.Errorf("invalid --rbe-http-host %q (want host:port)", rbeHostPort)
-		}
-		port, err := strconv.Atoi(portStr)
-		if err != nil || port <= 0 || port > 65535 {
-			return cfg, fmt.Errorf("invalid port in --rbe-http-host %q", rbeHostPort)
-		}
-		cfg.HTTPRules = append(cfg.HTTPRules, substrate.HTTPEgressRule{
-			Hostnames: []string{host},
-			Ports:     []int32{int32(port)},
-		})
-	}
 	return cfg, nil
 }
 

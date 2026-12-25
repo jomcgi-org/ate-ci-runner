@@ -85,8 +85,7 @@ type HTTPEgressEffects struct {
 	ReplaceHeaders []CredentialHeaderConfig `yaml:"replaceHeaders,omitempty"`
 }
 
-// HTTPEgressRule allows cleartext HTTP/h2c egress (for example in-cluster RBE or cache
-// endpoints such as NativeLink, BuildBuddy, or Buildbarn) with optional gateway effects.
+// HTTPEgressRule allows cleartext HTTP/h2c egress with optional gateway effects.
 type HTTPEgressRule struct {
 	Hostnames []string           `yaml:"hostnames"`
 	Ports     []int32            `yaml:"ports"`
@@ -220,7 +219,7 @@ func buildRuleEffects(eff *HTTPEgressEffects) *ateapi.HttpRuleEffects {
 }
 
 // QualifyClusterServiceHost appends ".<clusterDomain>" to a short Kubernetes ".svc"
-// hostname (e.g. "nativelink.nativelink.svc" -> "nativelink.nativelink.svc.cluster.local")
+// hostname (e.g. "cache.ci.svc" -> "cache.ci.svc.cluster.local")
 // so sandboxes without Kubernetes DNS search domains can resolve in-cluster Services.
 func QualifyClusterServiceHost(host, clusterDomain string) string {
 	host = strings.TrimSpace(host)
@@ -229,34 +228,6 @@ func QualifyClusterServiceHost(host, clusterDomain string) string {
 		return host
 	}
 	return host + "." + clusterDomain
-}
-
-// QualifyClusterEndpoint appends ".<clusterDomain>" to the host portion of a URL
-// (e.g. "grpc://nativelink.nativelink.svc:50051") when its host ends in ".svc".
-func QualifyClusterEndpoint(rawURL, clusterDomain string) string {
-	rawURL = strings.TrimSpace(rawURL)
-	clusterDomain = strings.Trim(strings.TrimSpace(clusterDomain), ".")
-	if rawURL == "" || clusterDomain == "" {
-		return rawURL
-	}
-	scheme, rest, ok := strings.Cut(rawURL, "://")
-	if !ok {
-		return rawURL
-	}
-	hostPort, suffix, hasPath := strings.Cut(rest, "/")
-	host, port, hasPort := strings.Cut(hostPort, ":")
-	qualified := QualifyClusterServiceHost(host, clusterDomain)
-	if qualified == host {
-		return rawURL
-	}
-	out := scheme + "://" + qualified
-	if hasPort {
-		out += ":" + port
-	}
-	if hasPath {
-		out += "/" + suffix
-	}
-	return out
 }
 
 // QualifyEgressConfig expands short ".svc" hostnames in egress rules, allowed hosts, and

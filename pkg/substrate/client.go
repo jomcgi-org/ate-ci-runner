@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,17 +28,6 @@ import (
 const (
 	targetActorHeader = "ate-target-actor"
 	egressPolicyName  = "default"
-)
-
-// DispatchMode selects the HTTP contract used to start the ephemeral runner inside a restored actor.
-type DispatchMode string
-
-const (
-	// DispatchModeGeneric posts a provider-agnostic Bootstrap payload to POST /dispatch.
-	DispatchModeGeneric DispatchMode = "dispatch"
-	// DispatchModeRunJIT posts a GitHub Actions JIT payload to POST /run-jit for backwards
-	// compatibility with legacy seed_entrypoint.py images.
-	DispatchModeRunJIT DispatchMode = "run-jit"
 )
 
 // ActorInfo describes an actor observed on Agent Substrate.
@@ -89,13 +79,10 @@ type ClientConfig struct {
 	ActorPrefix         string
 	PoolNamespace       string
 	PoolName            string
-	DispatchMode        DispatchMode
 	HTTPEgress          []HTTPEgressRule
 	HTTPSEgress         []HTTPSEgressRule
 	TLSHosts            []string
 	ExtraEnv            map[string]string
-	RBEEndpoint         string
-	RBEInstance         string
 	AllowInsecureRouter bool // only for local httptest unit tests
 }
 
@@ -158,9 +145,6 @@ func NewClient(
 	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
-	}
-	if cfg.DispatchMode == "" {
-		cfg.DispatchMode = DispatchModeGeneric
 	}
 	transport := &http.Transport{
 		Proxy:               nil,
@@ -384,13 +368,6 @@ func (c *Client) BuildChildEgressPolicy() *ateapi.EgressPolicy {
 	return BuildEgressPolicy(c.cfg.Atespace, c.cfg.HTTPEgress, c.cfg.HTTPSEgress, c.cfg.TLSHosts)
 }
 
-type runJITPayload struct {
-	JITConfig          string `json:"jit_config"`
-	RunnerName         string `json:"runner_name"`
-	NativeLinkEndpoint string `json:"nativelink_endpoint,omitempty"`
-	WorkDir            string `json:"work_dir,omitempty"`
-}
-
 // SpawnRunner creates a single-use actor (seeded from seed.SourceTag when set, or
 // from the template's base golden snapshot otherwise), attaches its EgressPolicy,
 // resumes it, and dispatches the ephemeral bootstrap over the mTLS router.
@@ -447,54 +424,20 @@ func (c *Client) SpawnRunner(ctx context.Context, actorName string, seed SeedRef
 }
 
 func (c *Client) dispatch(ctx context.Context, actorName string, bootstrap provider.Bootstrap) error {
-	var (
-		path    string
-		payload []byte
-		err     error
-	)
-
-	switch c.cfg.DispatchMode {
-	case DispatchModeRunJIT:
-		if bootstrap.JITConfig == "" {
-			return errors.New("dispatch mode run-jit requires non-empty JITConfig")
-		}
-		path = "/run-jit"
-		payload, err = json.Marshal(runJITPayload{
-			JITConfig:          bootstrap.JITConfig,
-			RunnerName:         actorName,
-			NativeLinkEndpoint: c.cfg.RBEEndpoint,
-			WorkDir:            bootstrap.WorkDir,
-		})
-	default:
-		path = "/dispatch"
-		merged := bootstrap
-		merged.RunnerName = actorName
-		if len(c.cfg.ExtraEnv) > 0 || c.cfg.RBEEndpoint != "" || c.cfg.RBEInstance != "" {
-			env := make(map[string]string, len(bootstrap.Env)+len(c.cfg.ExtraEnv)+4)
-			for k, v := range c.cfg.ExtraEnv {
-				env[k] = v
-			}
-			if c.cfg.RBEEndpoint != "" {
-				env["RBE_ENDPOINT"] = c.cfg.RBEEndpoint
-				env["NATIVELINK_ENDPOINT"] = c.cfg.RBEEndpoint
-			}
-			if c.cfg.RBEInstance != "" {
-				env["RBE_INSTANCE"] = c.cfg.RBEInstance
-				env["NATIVELINK_INSTANCE"] = c.cfg.RBEInstance
-			}
-			for k, v := range bootstrap.Env {
-				env[k] = v
-			}
-			merged.Env = env
-		}
-		payload, err = json.Marshal(merged)
+	bootstrap.RunnerName = actorName
+	if len(c.cfg.ExtraEnv) > 0 {
+		env := maps.Clone(c.cfg.ExtraEnv)
+		// Provider-supplied variables take precedence over runner defaults.
+		maps.Copy(env, bootstrap.Env)
+		bootstrap.Env = env
 	}
+	payload, err := json.Marshal(bootstrap)
 	if err != nil {
 		return err
 	}
 
 	target := c.cfg.Atespace + "/" + actorName
-	endpoint := c.routerBaseURL + path
+	endpoint := c.routerBaseURL + "/dispatch"
 	var lastErr error
 	for attempt := range 5 {
 		if attempt > 0 {

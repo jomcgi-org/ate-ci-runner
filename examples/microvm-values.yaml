@@ -23,7 +23,7 @@ workerPool:
   workloadLabel: ci-microvm
   sandboxClass: microvm
   sandboxClassConfigRef: microvm
-  workerImage: ghcr.io/kagent-dev/substrate/ateworker-microvm:v1.0.1
+  workerImage: ghcr.io/agent-substrate/substrate/ateworker-microvm:v1.1.0@sha256:1b8424b56729560a33195862341bced4fb0c65b0579d87f9e25c2c63ec1e5364
   nodeSelector:
     ate.dev/kvm: "true"
   resources:
