@@ -7,8 +7,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,24 +27,26 @@ import (
 
 type fakeControl struct {
 	ateapi.UnimplementedControlServer
-	mu               sync.Mutex
-	templates        []*ateapi.ActorTemplate
-	tags             map[string]*ateapi.Tag
-	actors           map[string]*ateapi.Actor
-	createdActors    []*ateapi.Actor
-	deletedActors    []string
-	suspendedActors  []*ateapi.SuspendActorRequest
-	createdTags      []string
-	deletedTags      []string
-	egressPolicies   map[string]*ateapi.EgressPolicy
-	tagCompleteAfter      int
-	getTagCalls           map[string]int
-	actorDurableAfter     int
-	getActorCalls         map[string]int
-	createTagBeforeReady  bool
-	resumeFailCount       int
-	resumeCalls           int
-	resumeErrFn           func(actorName string, call int) error
+	mu                   sync.Mutex
+	templates            []*ateapi.ActorTemplate
+	tags                 map[string]*ateapi.Tag
+	actors               map[string]*ateapi.Actor
+	createdActors        []*ateapi.Actor
+	deletedActors        []string
+	suspendedActors      []*ateapi.SuspendActorRequest
+	createdTags          []string
+	deletedTags          []string
+	egressPolicies       map[string]*ateapi.EgressPolicy
+	tagCompleteAfter     int
+	getTagCalls          map[string]int
+	actorDurableAfter    int
+	getActorCalls        map[string]int
+	createTagBeforeReady bool
+	resumeFailCount      int
+	resumeCalls          int
+	resumeErrFn          func(actorName string, call int) error
+	createTagErrFn       func(name string) error
+	events               []string // tag creates, tag deletes, and actor deletes in call order
 }
 
 func newFakeControl() *fakeControl {
@@ -93,7 +97,13 @@ func (f *fakeControl) CreateTag(_ context.Context, req *ateapi.CreateTagRequest)
 		}
 	}
 	name := req.GetTag().GetMetadata().GetName()
+	if f.createTagErrFn != nil {
+		if err := f.createTagErrFn(name); err != nil {
+			return nil, err
+		}
+	}
 	f.createdTags = append(f.createdTags, name)
+	f.events = append(f.events, "create-tag "+name)
 	tplUID := ""
 	if len(f.templates) > 0 {
 		tplUID = f.templates[0].GetMetadata().GetUid()
@@ -127,6 +137,7 @@ func (f *fakeControl) DeleteTag(_ context.Context, req *ateapi.DeleteTagRequest)
 	defer f.mu.Unlock()
 	name := req.GetTag().GetName()
 	f.deletedTags = append(f.deletedTags, name)
+	f.events = append(f.events, "delete-tag "+name)
 	delete(f.tags, name)
 	return &ateapi.Tag{}, nil
 }
@@ -223,6 +234,7 @@ func (f *fakeControl) DeleteActor(_ context.Context, req *ateapi.DeleteActorRequ
 	defer f.mu.Unlock()
 	name := req.GetActor().GetName()
 	f.deletedActors = append(f.deletedActors, name)
+	f.events = append(f.events, "delete-actor "+name)
 	delete(f.actors, name)
 	return &ateapi.Actor{}, nil
 }
@@ -454,7 +466,8 @@ func TestReconcilerNeverTagsOnWarmFailureAndCleansUpOnVerifyFailure(t *testing.T
 			len(fake.suspendedActors), len(fake.createdTags), len(fake.actors))
 	}
 
-	// 2. Warm succeeds but verify reports tainted runner_started=true -> new tag MUST be deleted.
+	// 2. Warm succeeds but verify reports tainted runner_started=true -> the staging tag MUST be
+	// deleted and the public tag MUST never be created.
 	warmStatus = http.StatusOK
 	if _, err := rec.Run(context.Background()); err == nil {
 		t.Fatal("expected error when verify reports runner_started=true")
@@ -462,6 +475,7 @@ func TestReconcilerNeverTagsOnWarmFailureAndCleansUpOnVerifyFailure(t *testing.T
 	if len(fake.tags) != 0 || len(fake.deletedTags) != 1 {
 		t.Fatalf("expected broken tag deleted after verify failure, remaining=%d deleted=%v", len(fake.tags), fake.deletedTags)
 	}
+	assertOnlyStagingTagsCreated(t, fake, cfg.TagPrefix)
 }
 
 func pktLine(s string) string {
@@ -661,8 +675,11 @@ func TestVerifyTagRestoreRetriesOnceOnTransientRestoreTimeout(t *testing.T) {
 			if verifyAttempts != 2 {
 				t.Fatalf("expected 2 verify restore attempts, got %d", verifyAttempts)
 			}
-			if len(fake.deletedTags) != 0 || len(fake.tags) != 1 {
-				t.Fatalf("expected verified tag preserved, tags=%d deletedTags=%v", len(fake.tags), fake.deletedTags)
+			if len(fake.tags) != 1 || fake.tags[res.TagName] == nil {
+				t.Fatalf("expected only the verified tag %s to remain, tags=%v", res.TagName, fake.tags)
+			}
+			if len(fake.deletedTags) != 1 || !strings.HasPrefix(fake.deletedTags[0], StagingTagPrefix(cfg.TagPrefix)) {
+				t.Fatalf("expected only the staging tag deleted, deletedTags=%v", fake.deletedTags)
 			}
 			if len(fake.actors) != 0 || len(fake.deletedActors) != 3 {
 				// 1 maint actor + 2 verify actors (timed-out attempt 1 + succeeding attempt 2)
@@ -716,6 +733,7 @@ func TestVerifyTagRestoreCleansUpTagAfterExhaustedRestoreTimeouts(t *testing.T) 
 	if len(fake.tags) != 0 || len(fake.deletedTags) != 1 {
 		t.Fatalf("expected tag cleaned up after exhausted verify retries, tags=%d deleted=%v", len(fake.tags), fake.deletedTags)
 	}
+	assertOnlyStagingTagsCreated(t, fake, cfg.TagPrefix)
 	if len(fake.actors) != 0 {
 		t.Fatalf("expected all actors deleted, remaining=%+v", fake.actors)
 	}
@@ -838,5 +856,309 @@ func TestIsTransientRestoreTimeout(t *testing.T) {
 				t.Fatalf("isTransientRestoreTimeout(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+func assertOnlyStagingTagsCreated(t *testing.T, fake *fakeControl, tagPrefix string) {
+	t.Helper()
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.createdTags) == 0 {
+		t.Fatal("expected a staging tag to be created")
+	}
+	for _, name := range fake.createdTags {
+		if strings.HasPrefix(name, tagPrefix) || !strings.HasPrefix(name, StagingTagPrefix(tagPrefix)) {
+			t.Fatalf("tag %q was created although the snapshot was not verified", name)
+		}
+	}
+}
+
+func TestFormatStagingTagName(t *testing.T) {
+	now := time.Unix(1797978000, 0).UTC()
+	const rev = "abcdef0123456789"
+
+	for prefix, want := range map[string]string{
+		"ci-runner-t-":     "stg-ci-runner-t-3-abcdef012345-1797978000",
+		" CI-Runner-T- ":   "stg-ci-runner-t-3-abcdef012345-1797978000",
+		"stg-ci-runner-t-": "vfy-stg-ci-runner-t-3-abcdef012345-1797978000",
+		"vfy-ci-runner-t-": "stg-vfy-ci-runner-t-3-abcdef012345-1797978000",
+	} {
+		if got, err := FormatStagingTagName(prefix, 3, rev, now); err != nil || got != want {
+			t.Errorf("FormatStagingTagName(%q) = %q, %v; want %q", prefix, got, err, want)
+		}
+	}
+
+	prefixes := []string{"s", "st", "stg", "stg-", "stg-stg-", "sta-", "v", "vfy", "vfy-", "vfy-stg-", "t", "ci-t"}
+	// Every length up to the longest prefix that FormatTagName accepts for generation 1.
+	for n := 1; n <= maxTagNameLen-len("1-abcdef012345-1797978000"); n++ {
+		prefixes = append(prefixes,
+			strings.Repeat("a", n),
+			strings.Repeat("a-", n)[:n],
+			("stg-" + strings.Repeat("b", n))[:n],
+			("vfy-" + strings.Repeat("c", n))[:n],
+		)
+	}
+	for _, prefix := range prefixes {
+		for _, gen := range []int{1, 24, 9999999} {
+			name, err := FormatStagingTagName(prefix, gen, rev, now)
+			if err != nil {
+				t.Errorf("prefix %q gen %d: %v", prefix, gen, err)
+				continue
+			}
+			if len(name) > maxTagNameLen || !dnsLabelRe.MatchString(name) {
+				t.Errorf("prefix %q: staging name %q is not a DNS-1123 label", prefix, name)
+			}
+			if strings.HasPrefix(name, prefix) {
+				t.Errorf("staging name %q matches the public prefix %q", name, prefix)
+			}
+			if g, rev12, ts, ok := ParseTagName(StagingTagPrefix(prefix), name); !ok || g != gen || rev12 != rev[:12] || ts != now.Unix() {
+				t.Errorf("prefix %q: staging name %q does not parse back", prefix, name)
+			}
+		}
+	}
+
+	long := strings.Repeat("a", 37)
+	if StagingTagPrefix(long+"b") == StagingTagPrefix(long+"c") {
+		t.Error("shortened staging prefixes of different public prefixes collide")
+	}
+	for _, prefix := range []string{"", "  "} {
+		if name, err := FormatStagingTagName(prefix, 1, rev, now); err == nil {
+			t.Errorf("expected an error for empty prefix, got %q", name)
+		}
+	}
+}
+
+// testTag returns a tag in the given state; tests add it to fakeControl.tags.
+func testTag(name, tplUID string, created time.Time, state ateapi.SnapshotStorageState) *ateapi.Tag {
+	return &ateapi.Tag{
+		Metadata: &ateapi.ResourceMetadata{Name: name, Uid: "uid-" + name, CreateTime: timestamppb.New(created)},
+		Status: &ateapi.TagStatus{
+			ActorTemplateUid: tplUID,
+			Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: state}},
+		},
+	}
+}
+
+// TestActiveSeedNeverReturnsUnverifiedTag runs the reconciler and the controller's seed lookup
+// against one control plane, and looks up the seed while the restore check is in progress.
+func TestActiveSeedNeverReturnsUnverifiedTag(t *testing.T) {
+	const completed = ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+	created := time.Now().Add(-time.Hour)
+
+	for _, tc := range []struct {
+		name    string
+		prevTag string // empty: runners use the base golden snapshot
+	}{
+		{"previous_verified_tag", "ci-runner-t-1-111111111111-1797978000"},
+		{"base_golden_snapshot", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeControl()
+			fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", created)}
+			if tc.prevTag != "" {
+				fake.tags[tc.prevTag] = testTag(tc.prevTag, "tpl-uid-1", created, completed)
+			}
+			conn := startFakeControl(t, fake)
+
+			var client *substrate.Client
+			var healthy atomic.Bool
+			var checks atomic.Int32
+			router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/warm":
+					_, _ = w.Write([]byte(`{"ok":true,"status":"succeeded"}`))
+				case "/healthz":
+					checks.Add(1)
+					// The window of the old race: an uploaded, unverified tag exists right now.
+					fake.mu.Lock()
+					staged := 0
+					for name, tag := range fake.tags {
+						if name != tc.prevTag && tag.GetStatus().GetSnapshot().GetDurableSnapshot().GetState() == completed {
+							staged++
+						}
+					}
+					fake.mu.Unlock()
+					if staged != 1 {
+						t.Errorf("expected 1 COMPLETED unverified tag during /healthz, got %d", staged)
+					}
+					seed, err := client.ActiveSeed(r.Context())
+					if err != nil || seed.TemplateName != "ci-runner-gs-v1" || seed.SourceTag != tc.prevTag {
+						t.Errorf("ActiveSeed during verification = %+v, %v; want source tag %q", seed, err, tc.prevTag)
+					}
+					_, _ = fmt.Fprintf(w, `{"ok":%t,"runner_started":false}`, healthy.Load())
+				}
+			}))
+			defer router.Close()
+
+			cfg := DefaultConfig()
+			cfg.Revision = "abcdef0123456789"
+			cfg.PollInterval = time.Millisecond
+			cfg.AllowInsecure = true
+			var err error
+			client, err = substrate.NewClient(conn, router.URL, nil, substrate.ClientConfig{
+				Atespace:            cfg.Atespace,
+				TemplatePref:        cfg.TemplatePrefix,
+				TagPrefix:           cfg.TagPrefix,
+				ActorPrefix:         "ci-runner-",
+				AllowInsecureRouter: true,
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := New(cfg, conn, router.URL, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. /healthz fails: no public tag is created, and runners keep the previous seed.
+			if _, err := rec.Run(context.Background()); err == nil {
+				t.Fatal("expected an error when /healthz reports ok=false")
+			}
+			if checks.Load() != 1 {
+				t.Fatalf("expected 1 /healthz check, got %d", checks.Load())
+			}
+			assertOnlyStagingTagsCreated(t, fake, cfg.TagPrefix)
+			if len(fake.deletedTags) != 1 || len(fake.actors) != 0 {
+				t.Fatalf("expected the staging tag and all actors deleted, deletedTags=%v actors=%v", fake.deletedTags, fake.actors)
+			}
+			if seed, err := client.ActiveSeed(context.Background()); err != nil || seed.SourceTag != tc.prevTag {
+				t.Fatalf("ActiveSeed after failed verification = %+v, %v; want source tag %q", seed, err, tc.prevTag)
+			}
+
+			// 2. /healthz passes: the public tag is promoted and becomes the active seed.
+			healthy.Store(true)
+			fake.events = nil
+			res, err := rec.Run(context.Background())
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if checks.Load() != 2 {
+				t.Fatalf("expected 2 /healthz checks, got %d", checks.Load())
+			}
+			if seed, err := client.ActiveSeed(context.Background()); err != nil || seed.SourceTag != res.TagName {
+				t.Fatalf("ActiveSeed after promotion = %+v, %v; want source tag %q", seed, err, res.TagName)
+			}
+			for name := range fake.tags {
+				if name != res.TagName && name != tc.prevTag {
+					t.Errorf("unexpected tag left behind: %s", name)
+				}
+			}
+			staging := "stg-" + res.TagName
+			if len(fake.events) != 5 ||
+				fake.events[0] != "create-tag "+staging ||
+				!strings.HasPrefix(fake.events[1], "delete-actor tag-refresh-v-") ||
+				fake.events[2] != "delete-tag "+staging ||
+				fake.events[3] != "create-tag "+res.TagName ||
+				!strings.HasPrefix(fake.events[4], "delete-actor tag-refresh-") {
+				t.Errorf("unexpected staging -> verify -> promote order: %q", fake.events)
+			}
+		})
+	}
+}
+
+func TestStagingTagCreateFailureAndSkipVerify(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		skipVerify  bool
+		stagingErr  error
+		wantErr     bool
+		wantDeleted int
+	}{
+		// A timed-out create can leave a tag behind, so it is deleted.
+		{name: "create_timeout", stagingErr: status.Error(codes.DeadlineExceeded, "promote snapshot"), wantErr: true, wantDeleted: 1},
+		// The tag of another refresh is not ours to delete.
+		{name: "already_exists", stagingErr: status.Error(codes.AlreadyExists, "tag exists"), wantErr: true},
+		{name: "skip_verify", skipVerify: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeControl()
+			fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", time.Now())}
+			fake.createTagErrFn = func(name string) error {
+				if strings.HasPrefix(name, "stg-") {
+					return tc.stagingErr
+				}
+				return nil
+			}
+			router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/warm" {
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer router.Close()
+			cfg := DefaultConfig()
+			cfg.Revision = "abcdef0123456789"
+			cfg.PollInterval = time.Millisecond
+			cfg.SkipVerify = tc.skipVerify
+			cfg.AllowInsecure = true
+			rec, err := New(cfg, startFakeControl(t, fake), router.URL, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := rec.Run(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Run error = %v, want error %t", err, tc.wantErr)
+			}
+			if len(fake.deletedTags) != tc.wantDeleted {
+				t.Errorf("expected %d deleted tags, got %v", tc.wantDeleted, fake.deletedTags)
+			}
+			if tc.wantErr {
+				if len(fake.createdTags) != 0 {
+					t.Errorf("no tag may be promoted, created %v", fake.createdTags)
+				}
+			} else if len(fake.createdTags) != 1 || fake.createdTags[0] != res.TagName {
+				t.Errorf("expected only %s created, got %v", res.TagName, fake.createdTags)
+			}
+		})
+	}
+}
+
+func TestPruneSweepsOrphanedStagingTags(t *testing.T) {
+	const (
+		completed = ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+		pending   = ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING
+
+		public          = "ci-runner-t-1-abcdef012345-1797978000"
+		orphanCompleted = "stg-ci-runner-t-1-aaaaaaaaaaaa-1797978001"
+		orphanPending   = "stg-ci-runner-t-2-bbbbbbbbbbbb-1797978002"
+		inUse           = "stg-ci-runner-t-3-cccccccccccc-1797978003"
+		recent          = "stg-ci-runner-t-4-dddddddddddd-1797978004"
+		otherRelease    = "stg-ci-runner-t-other-1-eeeeeeeeeeee-1797978005"
+	)
+	now := time.Now()
+	old := now.Add(-time.Hour)
+	fake := newFakeControl()
+	fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", old)}
+	for _, tag := range []*ateapi.Tag{
+		testTag(public, "tpl-uid-1", old, completed),
+		testTag(orphanCompleted, "tpl-uid-1", old, completed),
+		testTag(orphanPending, "tpl-uid-retired", old, pending),
+		testTag(inUse, "tpl-uid-1", old, completed),
+		testTag(recent, "tpl-uid-1", now, completed),
+		testTag(otherRelease, "tpl-uid-1", old, completed),
+	} {
+		fake.tags[tag.GetMetadata().GetName()] = tag
+	}
+	fake.actors["tag-refresh-v-live"] = &ateapi.Actor{
+		Metadata:  &ateapi.ResourceMetadata{Name: "tag-refresh-v-live"},
+		SourceTag: &ateapi.ObjectRef{Name: inUse},
+	}
+
+	cfg := DefaultConfig()
+	cfg.Revision = "abcdef0123456789"
+	cfg.AllowInsecure = true
+	rec, err := New(cfg, startFakeControl(t, fake), "http://unused", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := rec.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.Skipped || res.TagName != public {
+		t.Fatalf("expected a no-op on %s, got %+v", public, res)
+	}
+	slices.Sort(res.PrunedTags)
+	if want := []string{orphanCompleted, orphanPending}; !slices.Equal(res.PrunedTags, want) {
+		t.Fatalf("pruned %v, want %v", res.PrunedTags, want)
 	}
 }

@@ -108,7 +108,7 @@ func NewMetricsWithIdentity(poolNamespace, poolName, atespace, scaleSet string) 
 		spawnDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "ate_ci_runner_spawn_duration_seconds",
 			Help:    "End-to-end duration from CreateActor through dispatch acceptance.",
-			Buckets: []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 30},
+			Buckets: []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 180, 300},
 		}),
 		poolDemand: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name:        "ate_ci_runner_worker_pool_demand",

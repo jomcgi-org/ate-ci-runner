@@ -105,3 +105,15 @@ func TestControllerPublishesExternalActorsAndCapacityReasons(t *testing.T) {
 		wantSeries(t, m, capacity("max_runners", "0"), capacity("worker_pool", "1"))
 	})
 }
+
+func TestSpawnDurationBucketsCoverSlowRestores(t *testing.T) {
+	m := NewMetrics("", "")
+	m.spawnDuration.Observe(250)
+	wantSeries(t, m,
+		`ate_ci_runner_spawn_duration_seconds_bucket{le="180"} 0`,
+		`ate_ci_runner_spawn_duration_seconds_bucket{le="300"} 1`,
+	)
+	for _, le := range []string{"20", "30", "60", "120"} {
+		wantSeries(t, m, `ate_ci_runner_spawn_duration_seconds_bucket{le="`+le+`"} 0`)
+	}
+}
