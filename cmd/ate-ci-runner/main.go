@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,6 +29,7 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/seedbuild"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/tagrefresh"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/trigger"
 )
 
 var version = "dev"
@@ -125,9 +128,13 @@ func runServe(args []string, logger *slog.Logger) error {
 		spawnTimeout     = fs.Duration("spawn-timeout", 60*time.Second, "Per-runner spawn timeout")
 		deleteOnShutdown = fs.Bool("delete-on-shutdown", false, "Delete running runner actors when the controller exits (default false to keep active CI jobs running across rollouts)")
 		protectBusyPods  = fs.Bool("protect-busy-pods", false, "Annotate busy WorkerPool pods with controller.kubernetes.io/pod-deletion-cost=1 so HPA/KEDA scale-downs evict idle workers first")
-		k8sAPIURL        = fs.String("k8s-api-url", "", "Optional Kubernetes API server base URL for --protect-busy-pods (defaults to in-cluster KUBERNETES_SERVICE_HOST:PORT)")
-		k8sTokenFile     = fs.String("k8s-token-file", "/var/run/k8s/token", "Projected Kubernetes ServiceAccount token file for --protect-busy-pods")
-		k8sCAFile        = fs.String("k8s-ca-file", "/var/run/k8s/ca.crt", "Kubernetes API server CA bundle PEM path for --protect-busy-pods")
+		triggerAddr      = fs.String("trigger-addr", "", "Optional loopback IP:port for the on-demand refresh trigger endpoint, e.g. 127.0.0.1:8080 (empty disables; non-loopback addresses are rejected)")
+		triggerNamespace = fs.String("trigger-namespace", "", "Kubernetes namespace holding the CronJobs run by --trigger-addr")
+		triggerTagCron   = fs.String("trigger-tag-refresh-cronjob", "", "CronJob run by POST /trigger/tag-refresh")
+		triggerSeedCron  = fs.String("trigger-seed-refresh-cronjob", "", "CronJob run by POST /trigger/seed-refresh")
+		k8sAPIURL        = fs.String("k8s-api-url", "", "Optional Kubernetes API server base URL for --protect-busy-pods and --trigger-addr (defaults to in-cluster KUBERNETES_SERVICE_HOST:PORT)")
+		k8sTokenFile     = fs.String("k8s-token-file", "/var/run/k8s/token", "Projected Kubernetes ServiceAccount token file for --protect-busy-pods and --trigger-addr")
+		k8sCAFile        = fs.String("k8s-ca-file", "/var/run/k8s/ca.crt", "Kubernetes API server CA bundle PEM path for --protect-busy-pods and --trigger-addr")
 		extraEnvPairs    envSliceFlag
 	)
 	fs.Var(&extraEnvPairs, "extra-env", "Additional non-secret KEY=VALUE env var injected into runner /dispatch payloads (repeatable)")
@@ -141,6 +148,14 @@ func runServe(args []string, logger *slog.Logger) error {
 
 	if *minRunners < 0 || *maxRunners < 1 || *minRunners > *maxRunners {
 		return errors.New("invalid min-runners / max-runners bounds")
+	}
+	if *triggerAddr != "" {
+		if err := trigger.ValidateLoopbackAddr(*triggerAddr); err != nil {
+			return fmt.Errorf("invalid --trigger-addr: %w", err)
+		}
+		if *triggerTagCron == "" && *triggerSeedCron == "" {
+			return errors.New("--trigger-addr requires --trigger-tag-refresh-cronjob or --trigger-seed-refresh-cronjob")
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -256,6 +271,41 @@ func runServe(args []string, logger *slog.Logger) error {
 		)
 	}
 
+	if *triggerAddr != "" {
+		jobs, err := k8s.NewCronJobRunner(k8s.CronJobRunnerConfig{
+			APIBaseURL: *k8sAPIURL,
+			Namespace:  *triggerNamespace,
+			TokenFile:  *k8sTokenFile,
+			CAFile:     *k8sCAFile,
+		})
+		if err != nil {
+			return fmt.Errorf("create refresh trigger: %w", err)
+		}
+		lis, err := net.Listen("tcp", *triggerAddr)
+		if err != nil {
+			return fmt.Errorf("listen on --trigger-addr: %w", err)
+		}
+		triggerSrv := &http.Server{
+			Handler: trigger.NewHandler(trigger.Config{
+				TagRefreshCronJob:  *triggerTagCron,
+				SeedRefreshCronJob: *triggerSeedCron,
+			}, jobs, logger.With("component", "trigger")),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+		}
+		go func() {
+			logger.Info("serving loopback refresh trigger", slog.String("addr", *triggerAddr))
+			if err := triggerSrv.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("refresh trigger server failed", slog.String("error", err.Error()))
+			}
+		}()
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = triggerSrv.Shutdown(shutCtx)
+		}()
+	}
+
 	ctrl := controller.New(controller.Config{
 		MinRunners:       *minRunners,
 		MaxRunners:       *maxRunners,
@@ -294,8 +344,19 @@ func runServe(args []string, logger *slog.Logger) error {
 	return prov.Run(ctx, *maxRunners, ctrl)
 }
 
-func runAgent(args []string, logger *slog.Logger) error {
+func parseAgentConfig(args []string) (agent.Config, error) {
 	cfg := agent.DefaultConfig()
+	warmEnv, err := agent.ParseWarmEnv(os.Getenv(agent.WarmEnvVar))
+	if err != nil {
+		return cfg, fmt.Errorf("parse %s: %w", agent.WarmEnvVar, err)
+	}
+	sanitizeEnv := false
+	if raw := strings.TrimSpace(os.Getenv(agent.SanitizeEnvVar)); raw != "" {
+		if sanitizeEnv, err = strconv.ParseBool(raw); err != nil {
+			return cfg, fmt.Errorf("parse %s: %w", agent.SanitizeEnvVar, err)
+		}
+	}
+	var warmEnvPairs envSliceFlag
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Listen address for /healthz and /dispatch")
 	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for warmup command")
@@ -305,7 +366,23 @@ func runAgent(args []string, logger *slog.Logger) error {
 	fs.StringVar(&cfg.RunnerDir, "runner-dir", cfg.RunnerDir, "Default runner directory for /run-jit compatibility")
 	fs.StringVar(&cfg.EgressMITMCA, "egress-ca", cfg.EgressMITMCA, "Substrate egress-mitm CA path")
 	fs.StringVar(&cfg.MetaFile, "meta-file", cfg.MetaFile, "Optional JSON metadata file reported by /healthz")
+	fs.Var(&warmEnvPairs, "warm-env", "KEY=VALUE env var shared by the warm commands and the runner process (repeatable; overrides keys from the "+agent.WarmEnvVar+" JSON object)")
+	fs.BoolVar(&cfg.SanitizeEnv, "sanitize-env", sanitizeEnv, "Start the warm commands and the runner process from a minimal deterministic environment instead of the full container environment (default from "+agent.SanitizeEnvVar+")")
 	if err := fs.Parse(args); err != nil {
+		return cfg, err
+	}
+	flagEnv, err := parseEnvPairs(warmEnvPairs)
+	if err != nil {
+		return cfg, fmt.Errorf("parse --warm-env: %w", err)
+	}
+	maps.Copy(warmEnv, flagEnv)
+	cfg.WarmEnv = warmEnv
+	return cfg, cfg.Validate()
+}
+
+func runAgent(args []string, logger *slog.Logger) error {
+	cfg, err := parseAgentConfig(args)
+	if err != nil {
 		return err
 	}
 
@@ -354,7 +431,7 @@ func parseEnvPairs(pairs []string) (map[string]string, error) {
 		k, v, ok := strings.Cut(item, "=")
 		k = strings.TrimSpace(k)
 		if !ok || k == "" {
-			return nil, fmt.Errorf("invalid --env %q (want KEY=VALUE)", item)
+			return nil, fmt.Errorf("invalid env %q (want KEY=VALUE)", item)
 		}
 		out[k] = v
 	}
@@ -502,6 +579,10 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Fail here rather than after the new template's agent never becomes ready.
+	if _, err := agent.ParseWarmEnv(envMap[agent.WarmEnvVar]); err != nil {
+		return fmt.Errorf("parse %s: %w", agent.WarmEnvVar, err)
+	}
 	cfg.ContainerEnv = envMap
 	durableMap, err := parseEnvPairs(durablePairs)
 	if err != nil {
@@ -581,6 +662,10 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	fs.DurationVar(&cfg.SuspendTimeout, "suspend-timeout", cfg.SuspendTimeout, "Timeout for SuspendActor checkpoint and CreateTag upload RPCs")
 	fs.DurationVar(&cfg.TagWait, "tag-wait", cfg.TagWait, "Timeout waiting for Tag durable snapshot to reach COMPLETED")
 	fs.DurationVar(&cfg.ScheduleTimeout, "schedule-timeout", cfg.ScheduleTimeout, "Timeout retrying ResumeActor while waiting for worker pool capacity")
+	fs.BoolVar(&cfg.SkipWhenBusy, "skip-when-busy", false, "Skip the refresh, without starting a maintenance actor, while more than --max-idle-runners runner actors are active (also applies with --force)")
+	fs.IntVar(&cfg.MaxIdleRunners, "max-idle-runners", cfg.MaxIdleRunners, "Active runner count at or below which --skip-when-busy treats the pool as idle (usually the warm standby count)")
+	fs.StringVar(&cfg.RunnerActorPrefix, "runner-actor-prefix", "", "Actor name prefix counted by --skip-when-busy (empty counts every active actor except maintenance actors)")
+	fs.DurationVar(&cfg.MaxTagAge, "max-tag-age", 0, "Refresh despite --skip-when-busy once the newest ready tag is this old (0 disables; a missing ready tag always refreshes)")
 	fs.StringVar(&cfg.PreflightPromURL, "preflight-prom-url", "", "Optional Prometheus HTTP base URL queried by --preflight-check before starting a maintenance actor")
 	fs.DurationVar(&cfg.PreflightTimeout, "preflight-timeout", cfg.PreflightTimeout, "Timeout for Prometheus pre-flight headroom checks")
 	fs.Var(&preflightSpecs, "preflight-check", "Optional Prometheus pre-flight guard formatted as NAME=MIN_VALUE:PROMQL (repeatable); fails closed without starting an actor")

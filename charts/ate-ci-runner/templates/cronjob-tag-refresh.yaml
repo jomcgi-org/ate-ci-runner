@@ -132,6 +132,14 @@ spec:
                 {{- if .Values.tagRefresh.skipVerify }}
                 - --skip-verify=true
                 {{- end }}
+                {{- if and .Values.tagRefresh.coldQueue .Values.tagRefresh.coldQueue.enabled }}
+                - --skip-when-busy=true
+                - {{ printf "--max-idle-runners=%d" (int .Values.tagRefresh.coldQueue.maxIdleRunners) | quote }}
+                - {{ printf "--runner-actor-prefix=%s" (include "ate-ci-runner.actorPrefix" .) | quote }}
+                {{- if .Values.tagRefresh.coldQueue.maxTagAge }}
+                - {{ printf "--max-tag-age=%s" .Values.tagRefresh.coldQueue.maxTagAge | quote }}
+                {{- end }}
+                {{- end }}
                 {{- if and .Values.tagRefresh.preflight .Values.tagRefresh.preflight.prometheusUrl }}
                 - {{ printf "--preflight-prom-url=%s" .Values.tagRefresh.preflight.prometheusUrl | quote }}
                 {{- if .Values.tagRefresh.preflight.timeout }}

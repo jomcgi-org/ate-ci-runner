@@ -1,0 +1,41 @@
+{{- if include "ate-ci-runner.triggerEnabled" . }}
+# Scoped RBAC for the loopback refresh trigger: read only the configured CronJobs, and
+# list and create Jobs in the release namespace (RBAC cannot scope create by name).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "ate-ci-runner.fullname" . }}-refresh-trigger
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    resourceNames:
+      {{- if .Values.tagRefresh.enabled }}
+      - {{ include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "tag-refresh") | quote }}
+      {{- end }}
+      {{- if .Values.seedRefresh.enabled }}
+      - {{ include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "refresh") | quote }}
+      {{- end }}
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "ate-ci-runner.fullname" . }}-refresh-trigger
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "ate-ci-runner.fullname" . }}-refresh-trigger
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "ate-ci-runner.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

@@ -8,7 +8,7 @@
 ┌───────────────────────────────────────────────────────────────────────┐
 │  Controller Pod (ate-system)                                          │
 │  - Holds long-lived CI credentials (GitHub App key or webhook secret) │
-│  - Zero Kubernetes API RBAC (automountServiceAccountToken: false)     │
+│  - Zero Kubernetes API RBAC by default (see Privilege inventory)      │
 │  - Talks only to: CI API, ate-api-server (gRPC), atenet-router (mTLS) │
 └───────────────────────────────┬───────────────────────────────────────┘
                                 │ Single-use Bootstrap (e.g. JIT token)
@@ -58,7 +58,10 @@ When using `provider.type: webhook`:
 
 - **Controller (`ate-ci-runner serve`)**, **Refresher (`ate-ci-runner refresh`)**, **Tag Refresher (`ate-ci-runner refresh-tag`)**, and **Seed Builder (`ate-ci-runner seed-build`)**:
   - `runAsNonRoot: true`, `UID/GID 65532`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`.
-  - `automountServiceAccountToken: false` — requires **no Kubernetes `Role` or `ClusterRole`**.
+  - `automountServiceAccountToken: false` — requires **no Kubernetes `Role` or `ClusterRole`** by default.
+  - `workerPool.protectBusyPods: true` grants the controller `pods: get, list, patch` in `workerPool.namespace`.
+  - `trigger.enabled: true` grants the controller `get` on the configured refresh CronJobs and `jobs: get, list, create` in the release namespace. RBAC cannot restrict what a created Job runs, so a compromised controller could then run a pod as any ServiceAccount in that namespace. The controller only copies the CronJob's `jobTemplate`.
+  - The trigger endpoint has no authentication of its own: it binds a loopback IP only (enforced at startup), no `Service` or network policy exposes it, it takes no parameters, and it rejects cross-origin browser requests. Anyone with `pods/portforward` on the controller pod can use it.
   - `serve` and `refresh` authenticate to `ate-api-server` via projected `serviceAccountToken` (`audience: api.ate-system.svc`) and rotating `clusterTrustBundle` (`servicedns.podcert.ate.dev/identity`). `serve` additionally presents a rotating `podCertificate` (`podidentity.podcert.ate.dev/identity`) to `atenet-router`.
 - **Worker pods (`WorkerPool`, optional)**:
   - `automountServiceAccountToken: false`.

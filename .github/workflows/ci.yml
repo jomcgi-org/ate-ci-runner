@@ -155,6 +155,77 @@ jobs:
             > /tmp/long-name.yaml
           awk '/^kind: CronJob/{f=1} f && /^  name:/{if (length($2) > 52) {print "CronJob name too long:", $2; exit 1}; f=0}' /tmp/long-name.yaml
 
+      - name: Verify opt-in warmEnv, coldQueue, and trigger rendering
+        run: |
+          set -euo pipefail
+          render() {
+            helm template ate-ci-runner charts/ate-ci-runner \
+              --namespace ate-system \
+              -f examples/incremental-tags-values.yaml "$@"
+          }
+          expect_fail() {
+            local want="$1"; shift
+            if render "$@" > /tmp/fail.txt 2>&1; then
+              echo "Expected render to fail: $*" >&2; exit 1
+            fi
+            grep -q -- "$want" /tmp/fail.txt
+          }
+          has() { grep -qF -- "$1" "$2" || { echo "Missing in $2: $1" >&2; exit 1; }; }
+          lacks() { if grep -qF -- "$1" "$2"; then echo "Unexpected in $2: $1" >&2; exit 1; fi; }
+
+          # Everything is off by default.
+          render > /tmp/off.yaml
+          for s in AGENT_WARM_ENV AGENT_SANITIZE_ENV skip-when-busy --trigger- refresh-trigger k8s-api-token; do
+            lacks "$s" /tmp/off.yaml
+          done
+
+          # warmEnv keeps commas and does not alter a custom containerCommand.
+          render --set seedRefresh.sanitizeEnv=true \
+            --set-string 'seedRefresh.warmEnv.HOME=/bazel-out/.warm-home' \
+            --set-string 'seedRefresh.warmEnv.GOFLAGS=-a\,-b' > /tmp/warm-env.yaml
+          has '"--env=AGENT_WARM_ENV={\"GOFLAGS\":\"-a,-b\",\"HOME\":\"/bazel-out/.warm-home\"}"' /tmp/warm-env.yaml
+          has '--env=AGENT_SANITIZE_ENV=true' /tmp/warm-env.yaml
+          has '"--command=/usr/local/bin/ate-ci-runner,agent,--workspace=/ws,--warm-cmd=/usr/local/bin/warm.sh"' /tmp/warm-env.yaml
+          expect_fail 'must be a string' --set seedRefresh.warmEnv.CGO_ENABLED=0
+
+          render --set tagRefresh.coldQueue.enabled=true \
+            --set tagRefresh.coldQueue.maxIdleRunners=5 \
+            --set tagRefresh.coldQueue.maxTagAge=45m > /tmp/cold-queue.yaml
+          for s in --skip-when-busy=true --max-idle-runners=5 --runner-actor-prefix=gh-ci- --max-tag-age=45m; do
+            has "$s" /tmp/cold-queue.yaml
+          done
+          # An empty substrate.actorPrefix falls back to the prefix the controller uses.
+          render --set tagRefresh.coldQueue.enabled=true --set substrate.actorPrefix= > /tmp/cold-queue-prefix.yaml
+          has '--runner-actor-prefix=ate-ci-runner-' /tmp/cold-queue-prefix.yaml
+
+          # The trigger grants access to exactly the enabled CronJobs and is never exposed.
+          role() {
+            helm template ate-ci-runner charts/ate-ci-runner --namespace ate-system \
+              -f examples/incremental-tags-values.yaml --set trigger.enabled=true \
+              --show-only templates/rbac-trigger.yaml "$@"
+          }
+          role > /tmp/role.yaml
+          has '"ate-ci-runner-tag-refresh"' /tmp/role.yaml
+          has '"ate-ci-runner-refresh"' /tmp/role.yaml
+          has 'verbs: ["get", "list", "create"]' /tmp/role.yaml
+          role --set seedRefresh.enabled=false > /tmp/role-tag-only.yaml
+          lacks '"ate-ci-runner-refresh"' /tmp/role-tag-only.yaml
+          for mode in none kubernetes cilium; do
+            render --set trigger.enabled=true --set trigger.addr=127.0.0.1:18080 \
+              --set metrics.service.enabled=true --set networkPolicy.mode="$mode" > "/tmp/trigger-${mode}.yaml"
+            for s in --trigger-addr=127.0.0.1:18080 --trigger-namespace=ate-system \
+              --trigger-tag-refresh-cronjob=ate-ci-runner-tag-refresh \
+              --trigger-seed-refresh-cronjob=ate-ci-runner-refresh k8s-api-token; do
+              has "$s" "/tmp/trigger-${mode}.yaml"
+            done
+            test "$(grep -c 18080 "/tmp/trigger-${mode}.yaml")" -eq 1
+          done
+          has kube-apiserver /tmp/trigger-cilium.yaml
+          expect_fail 'requires tagRefresh.enabled or seedRefresh.enabled' \
+            --set trigger.enabled=true --set tagRefresh.enabled=false --set seedRefresh.enabled=false
+          expect_fail 'already used by' --set trigger.enabled=true --set trigger.addr=127.0.0.1:9090
+          expect_fail 'already used by' --set trigger.enabled=true --set provider.type=webhook
+
       - name: Verify checked-in rendered manifests are up to date
         run: |
           set -euo pipefail

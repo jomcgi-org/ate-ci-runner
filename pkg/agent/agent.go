@@ -29,6 +29,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,12 @@ const (
 	maxBodyBytes      = 128 * 1024
 	maxJITConfigBytes = 65536
 	maxWarmErrBytes   = 4096
+
+	// WarmEnvVar and SanitizeEnvVar are the environment equivalents of --warm-env
+	// (a JSON object of string values) and --sanitize-env, so an ActorTemplate can
+	// configure the agent whatever its container command is.
+	WarmEnvVar     = "AGENT_WARM_ENV"
+	SanitizeEnvVar = "AGENT_SANITIZE_ENV"
 )
 
 var (
@@ -61,6 +68,24 @@ var reservedEnvKeys = map[string]bool{
 	"LD_LIBRARY_PATH":     true,
 }
 
+// sanitizedEnvKeys are the only container variables inherited with Config.SanitizeEnv.
+// buildEnv still applies the policy-controlled values on top.
+var sanitizedEnvKeys = []string{
+	"PATH",
+	"LANG",
+	"SSL_CERT_FILE",
+	"GIT_SSL_CAINFO",
+	"CURL_CA_BUNDLE",
+	"REQUESTS_CA_BUNDLE",
+	"NODE_EXTRA_CA_CERTS",
+}
+
+// sanitizedEnvDefaults fill baseline variables the container does not set.
+var sanitizedEnvDefaults = map[string]string{
+	"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	"LANG": "C.UTF-8",
+}
+
 // Config configures the in-sandbox agent server.
 type Config struct {
 	ListenAddr       string
@@ -74,6 +99,36 @@ type Config struct {
 	CombinedCABundle string
 	MetaFile         string
 	DefaultWorkDir   string
+	// WarmEnv is applied identically to the warm command and the runner process, so
+	// client-environment drift does not invalidate caches across the snapshot boundary.
+	// Per-request variables override it.
+	WarmEnv map[string]string
+	// SanitizeEnv starts both processes from a minimal deterministic baseline instead
+	// of inheriting the full container environment.
+	SanitizeEnv bool
+}
+
+// Validate rejects malformed or policy-controlled WarmEnv keys.
+func (c Config) Validate() error {
+	if err := validateExtraEnv(c.WarmEnv); err != nil {
+		return fmt.Errorf("invalid warm env: %w", err)
+	}
+	return nil
+}
+
+// ParseWarmEnv parses and validates a WarmEnvVar value; an empty value yields an empty map.
+func ParseWarmEnv(raw string) (map[string]string, error) {
+	env := map[string]string{}
+	if strings.TrimSpace(raw) == "" {
+		return env, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		return nil, fmt.Errorf("want a JSON object of string values: %w", err)
+	}
+	if env == nil { // JSON null
+		env = map[string]string{}
+	}
+	return env, Config{WarmEnv: env}.Validate()
 }
 
 // DefaultConfig returns production defaults for an Agent Substrate sandbox container.
@@ -148,6 +203,17 @@ func (s *Server) RunWarmup(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-eu", "-c", s.cfg.WarmupCmd)
 	if s.cfg.WorkspaceDir != "" {
 		cmd.Dir = s.cfg.WorkspaceDir
+	}
+	if len(s.cfg.WarmEnv) > 0 || s.cfg.SanitizeEnv {
+		// Processes started here (e.g. a build daemon) live on in the golden snapshot,
+		// so they need the same environment as later warm and runner processes.
+		workDir, err := validateAndCreateWorkDir("", s.cfg.DefaultWorkDir)
+		if err != nil {
+			return err
+		}
+		if cmd.Env, err = s.buildEnv(nil, workDir); err != nil {
+			return err
+		}
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -481,19 +547,41 @@ func (s *Server) buildCombinedCA() (string, error) {
 	return s.cfg.CombinedCABundle, nil
 }
 
+// baseEnv returns the container environment, or the minimal baseline with SanitizeEnv.
+func (s *Server) baseEnv() map[string]string {
+	base := make(map[string]string)
+	if s.cfg.SanitizeEnv {
+		maps.Copy(base, sanitizedEnvDefaults)
+		for _, k := range sanitizedEnvKeys {
+			if v := os.Getenv(k); v != "" {
+				base[k] = v
+			}
+		}
+		return base
+	}
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			base[k] = v
+		}
+	}
+	return base
+}
+
+// buildEnv layers base, WarmEnv, per-request extra, and policy-controlled variables, in
+// increasing precedence. The warm command and the runner both use it.
 func (s *Server) buildEnv(extra map[string]string, workDir string) ([]string, error) {
+	if err := s.cfg.Validate(); err != nil {
+		return nil, err
+	}
 	if err := validateExtraEnv(extra); err != nil {
 		return nil, err
 	}
-	merged := make(map[string]string)
-	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			merged[k] = v
-		}
-	}
-	for k, v := range extra {
-		merged[k] = v
-	}
+	merged := s.baseEnv()
+	// Agent configuration, not part of the environment it describes.
+	delete(merged, WarmEnvVar)
+	delete(merged, SanitizeEnvVar)
+	maps.Copy(merged, s.cfg.WarmEnv)
+	maps.Copy(merged, extra)
 	// Policy-controlled variables always win after user extras (M6).
 	bundle, err := s.buildCombinedCA()
 	if err != nil {
@@ -517,6 +605,7 @@ func (s *Server) buildEnv(extra map[string]string, workDir string) ([]string, er
 	for k, v := range merged {
 		out = append(out, k+"="+v)
 	}
+	slices.Sort(out)
 	return out, nil
 }
 

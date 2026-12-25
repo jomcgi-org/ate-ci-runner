@@ -74,6 +74,11 @@ seedRefresh:
     - agent
     - --workspace=/ws
     - --warm-cmd=/usr/local/bin/warm.sh
+  # Same environment for warm.sh and the CI runner, so Bazel repository rules stay cached:
+  # sanitizeEnv: true
+  # warmEnv:
+  #   HOME: /var/cache/build/.home
+  #   TMPDIR: /var/cache/build/.tmp
   # Mount large build caches and workspaces on host-backed DurableDir volumes so they
   # participate in incremental tags without exhausting gVisor's RAM-backed root overlay.
   durableDirs:
@@ -111,6 +116,11 @@ tagRefresh:
   maxBaseAge: "24h"
   warmTimeout: "20m"
   suspendTimeout: "10m"
+  # Optional: do not compete with active CI jobs, but never let tags get older than 45m:
+  # coldQueue:
+  #   enabled: true
+  #   maxIdleRunners: 0
+  #   maxTagAge: "45m"
   # Optional fail-closed Prometheus pre-flight guard before starting an actor:
   # preflight:
   #   prometheusUrl: http://prometheus.monitoring.svc:9090

@@ -14,7 +14,7 @@ Works on **vanilla Agent Substrate** (`v1.0.1+` Systrap gVisor with `GOLDEN_SNAP
              ▼
   ┌─────────────────────────┐    gRPC + mTLS router    ┌──────────────────────────────┐
   │   ate-ci-runner serve   │ ───────────────────────► │  Agent Substrate (ate-system)│
-  │  (zero K8s API RBAC)    │                          │  - Golden Snapshot Template  │
+  │ (no K8s RBAC by default)│                          │  - Golden Snapshot Template  │
   └─────────────────────────┘                          │  - Per-actor EgressPolicy    │
              ▲                                         │  - Systrap gVisor WorkerPool │
              │ Prometheus HPA demand metric            └──────────────┬───────────────┘
@@ -31,9 +31,9 @@ Works on **vanilla Agent Substrate** (`v1.0.1+` Systrap gVisor with `GOLDEN_SNAP
 
 One static distroless Go binary covers the full lifecycle with **zero Docker daemon and zero CI-provider lock-in**:
 
-- **`ate-ci-runner serve`** — Pluggable CI runner controller (`pkg/provider.Provider`) bridging CI job demand to Agent Substrate actors + Prometheus HPA/KEDA metrics. Supports optional `--tag-prefix` to spawn runners from the newest verified same-template Substrate `Tag` (falling back to the template's base golden snapshot). Ships with **GitHub Actions Runner Scale Sets** (`github`) and a neutral authenticated HTTP API (**`webhook`**) built in; see [docs/providers.md](docs/providers.md).
-- **`ate-ci-runner agent`** — In-sandbox actor entrypoint that runs an optional warmup command before snapshot capture, configures Substrate's egress-mitm CA trust bundle, serves `GET /healthz`, `POST /warm` (trusted incremental snapshot refresh, permanently locked out once a job starts), `POST /dispatch` (and `/run-jit` for GitHub Actions compatibility), and exits when the single-use runner finishes.
-- **`ate-ci-runner refresh-tag`** — Incremental Substrate `Tag` chain reconciler on an immutable `ActorTemplate`: polls a Git ref via pure-Go Smart HTTP, optionally enforces fail-closed Prometheus disk/headroom pre-flight checks before starting an actor, resumes an isolated maintenance actor from the newest ready tag, runs `POST /warm` with a dedicated maintenance `EgressPolicy`, asynchronously suspends (`SuspendActor`) before `CreateTag` (splitting local checkpointing from remote object-store upload), verifies restore via `/healthz`, and safely prunes old tags without touching tags referenced by existing actors.
+- **`ate-ci-runner serve`** — Pluggable CI runner controller (`pkg/provider.Provider`) bridging CI job demand to Agent Substrate actors + Prometheus HPA/KEDA metrics. Supports optional `--tag-prefix` to spawn runners from the newest verified same-template Substrate `Tag` (falling back to the template's base golden snapshot). Ships with **GitHub Actions Runner Scale Sets** (`github`) and a neutral authenticated HTTP API (**`webhook`**) built in; see [docs/providers.md](docs/providers.md). An opt-in loopback endpoint (`trigger.enabled`) runs the refresh CronJobs on demand; see [On-demand refresh](#on-demand-refresh).
+- **`ate-ci-runner agent`** — In-sandbox actor entrypoint that runs an optional warmup command before snapshot capture, configures Substrate's egress-mitm CA trust bundle, serves `GET /healthz`, `POST /warm` (trusted incremental snapshot refresh, permanently locked out once a job starts), `POST /dispatch` (and `/run-jit` for GitHub Actions compatibility), and exits when the single-use runner finishes. `--warm-env KEY=VALUE` and `--sanitize-env` (Helm: `seedRefresh.warmEnv`, `seedRefresh.sanitizeEnv`) give the warm commands and the runner the same environment, so caches keyed on client environment survive the snapshot.
+- **`ate-ci-runner refresh-tag`** — Incremental Substrate `Tag` chain reconciler on an immutable `ActorTemplate`: polls a Git ref via pure-Go Smart HTTP, optionally enforces fail-closed Prometheus disk/headroom pre-flight checks before starting an actor, optionally skips while CI runners are active (`--skip-when-busy`, Helm: `tagRefresh.coldQueue`), resumes an isolated maintenance actor from the newest ready tag, runs `POST /warm` with a dedicated maintenance `EgressPolicy`, asynchronously suspends (`SuspendActor`) before `CreateTag` (splitting local checkpointing from remote object-store upload), verifies restore via `/healthz`, and safely prunes old tags without touching tags referenced by existing actors.
 - **`ate-ci-runner seed-build`** — Pure-Go, Docker-free 3-layer OCI warm seed builder (`google/go-containerregistry`). Runs in Kubernetes across **3 credential-isolated containers** (`checkout` -> secret-free `warm` -> `publish`) so repository warmup code never sees git or registry push credentials.
 - **`ate-ci-runner refresh`** — Native gRPC golden-snapshot reconciler: resolves a mutable seed image tag (e.g. `:main`) to its immutable `sha256` digest via `google/go-containerregistry` and performs blue/green `ActorTemplate` rollovers directly over `ate-api-server` (zero `kubectl-ate` binary and zero Kubernetes API RBAC).
 
@@ -76,10 +76,21 @@ See:
 - [docs/rendered/](docs/rendered/) — Rendered Kubernetes manifests (CI-checked) for direct security review.
 - [seed/apko.yaml](seed/apko.yaml) — Reproducible Wolfi glibc Layer 1 seed base image definition.
 
+## On-demand refresh
+
+With `trigger.enabled: true`, the controller serves a loopback-only endpoint that starts a Job from the `tagRefresh` or `seedRefresh` CronJob, so operators need only `pods/portforward` rather than `batch/v1` write access:
+
+```bash
+kubectl -n ate-system port-forward deploy/ate-ci-runner 8080:8080 &
+curl -X POST http://127.0.0.1:8080/trigger/tag-refresh   # or /trigger/seed-refresh
+```
+
+It returns `201` with the Job name, or `409` with the active Job name while an earlier run is unfinished. Requests take no parameters. A `coldQueue` or `preflight` skip still applies to the started Job.
+
 ## Supply chain transparency
 
 - Built with **`ko`** onto digest-pinned distroless static images (`CGO_ENABLED=0`, `-trimpath`) and **`apko`** Wolfi configs validated in CI.
-- Minimal `go.mod` — zero `k8s.io/client-go` dependency and zero Kubernetes API RBAC on the controller, refresher, or seed-builder pods.
+- Minimal `go.mod` — zero `k8s.io/client-go` dependency, and zero Kubernetes API RBAC on the controller, refresher, or seed-builder pods unless you enable `workerPool.protectBusyPods` or `trigger`.
 - Tagged releases attach **SLSA Build Provenance**, **SPDX SBOM** (controller image), and **Sigstore `cosign` signatures** (both controller image and OCI Helm chart), verified automatically before release completion. See [SECURITY.md](SECURITY.md).
 
 ## License
