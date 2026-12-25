@@ -8,14 +8,23 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
-  attestations: write
 
 jobs:
   release:
     name: Build, sign, attest & verify OCI image and Helm chart
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      chart_version: ${{ steps.meta.outputs.chart_version }}
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+      image_digest: ${{ steps.ko.outputs.digest }}
+      chart_name: ${{ steps.helm.outputs.name }}
+      chart_digest: ${{ steps.helm.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -151,3 +160,53 @@ jobs:
           gh attestation verify "oci://${{ steps.meta.outputs.image_repo }}@${{ steps.ko.outputs.digest }}" --owner "${{ github.repository_owner }}"
           gh attestation verify "oci://${{ steps.meta.outputs.image_repo }}@${{ steps.ko.outputs.digest }}" --owner "${{ github.repository_owner }}" --predicate-type https://spdx.dev/Document
           gh attestation verify "oci://${{ steps.helm.outputs.name }}@${{ steps.helm.outputs.digest }}" --owner "${{ github.repository_owner }}"
+
+  github-release:
+    name: Publish GitHub Release
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.release.outputs.tag }}
+          CHART_VERSION: ${{ needs.release.outputs.chart_version }}
+          IMAGE_REPO: ${{ needs.release.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.release.outputs.image_digest }}
+          CHART_NAME: ${{ needs.release.outputs.chart_name }}
+          CHART_DIGEST: ${{ needs.release.outputs.chart_digest }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; skipping creation."
+            exit 0
+          fi
+
+          release_flags=(--verify-tag --generate-notes --title "${TAG}")
+          if [[ "${TAG}" == *-* ]]; then
+            release_flags+=(--prerelease)
+          else
+            release_flags+=(--latest)
+          fi
+
+          notes="$(cat <<EOF
+          ### Published OCI artifacts (public, signed, and attested)
+
+          - **Multi-arch OCI image (\`linux/amd64\`, \`linux/arm64\`):** \`${IMAGE_REPO}:${TAG}@${IMAGE_DIGEST}\`
+          - **Digest-pinned OCI Helm chart:** \`oci://${CHART_NAME}:${CHART_VERSION}\` (\`${CHART_DIGEST}\`)
+
+          ### Verify SLSA provenance & SPDX SBOM
+
+          \`\`\`bash
+          gh attestation verify oci://${IMAGE_REPO}@${IMAGE_DIGEST} --owner ${OWNER}
+          gh attestation verify oci://${IMAGE_REPO}@${IMAGE_DIGEST} --owner ${OWNER} --predicate-type https://spdx.dev/Document
+          gh attestation verify oci://${CHART_NAME}@${CHART_DIGEST} --owner ${OWNER}
+          \`\`\`
+          EOF
+          )"
+
+          gh release create "${TAG}" "${release_flags[@]}" --notes "${notes}"
