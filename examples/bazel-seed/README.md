@@ -6,7 +6,7 @@ This example builds a compact (<1 GiB EROFS) warm Bazel seed OCI image for Agent
 2. **Layer 2 (Repo cache)** — Pre-materialized `/bazel-out` (`repo-contents-cache` + pruned `repo-cache` + `MODULE.bazel.lock`), verified offline with `docker run --network=none --cap-drop=ALL --nofetch`. Rebuilt only when lockfiles change.
 3. **Layer 3 (Workspace)** — Tracked repository + shallow `.git` + `/etc/ate-ci-seed-meta.json`. Appended directly onto Layer 2 in-registry in seconds whenever `main` advances.
 
-When Agent Substrate creates a golden snapshot from the resulting digest-pinned `ActorTemplate`, `ate-ci-runner agent` executes `WARMUP_CMD` once to load the Bazel Skyframe JVM heap offline, then serves `GET /healthz`. Every subsequent ephemeral CI job restores that warm JVM in ~500ms and only fetches the PR delta.
+When Agent Substrate creates a golden snapshot from the resulting digest-pinned `ActorTemplate`, `ate-ci-runner agent` executes `WARMUP_CMD` once to load the Bazel Skyframe JVM heap offline, then serves `GET /healthz`. Every subsequent ephemeral CI job restores that warm snapshot and only fetches the PR delta (see [docs/performance.md](../../docs/performance.md) for measured restore times by snapshot size).
 
 ## Usage
 

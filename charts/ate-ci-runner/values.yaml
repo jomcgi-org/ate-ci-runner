@@ -62,11 +62,11 @@ runners:
   memory: 4Gi
   # Maximum concurrent ephemeral CI jobs for this Helm release.
   max: 4
-  # Idle runner actors (0 recommended; golden snapshots restore in ~500ms on demand).
+  # Idle standby runner actors (0 for compact snapshots; set > 0 for large multi-GiB snapshots; see docs/performance.md).
   min: 0
   # Concurrent runner actors packed onto one Substrate WorkerPool pod.
   perWorker: 2
-  # Idle ~12MiB WorkerPool host pods kept warm for ~500ms restores & seed refreshes (0 = scale to zero).
+  # Idle ~12MiB WorkerPool host pods kept warm for fast restores & seed refreshes (0 = scale to zero).
   warmWorkers: 1
   workDir: /tmp/runner-work
   spawnTimeout: 60s

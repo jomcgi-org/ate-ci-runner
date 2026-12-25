@@ -10,7 +10,7 @@ runners:
   memory: 4Gi       # per-job sandbox RAM ("512Mi", "4Gi", "8Gi")
   max: 8            # max concurrent CI jobs
   perWorker: 2      # jobs packed per gVisor worker pod
-  warmWorkers: 1    # idle ~12MiB host pods kept warm for ~500ms restores (0 = scale to zero)
+  warmWorkers: 1    # idle ~12MiB host pods kept warm for fast restores (0 = scale to zero)
 ```
 
 Auto-derived defaults:

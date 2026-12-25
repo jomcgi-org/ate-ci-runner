@@ -16,7 +16,7 @@
                                 ▼
 ┌───────────────────────────────────────────────────────────────────────┐
 │  Ephemeral Runner Actor (gVisor Systrap sandbox, 1 job = 1 actor)     │
-│  - Restored from immutable golden memory snapshot (~500ms)            │
+│  - Restored from immutable golden snapshot (sub-second to ~20s)       │
 │  - Never sees GitHub App key or cluster API credentials               │
 │  - Worker pod: automountServiceAccountToken: false                    │
 │  - Default-deny per-actor Substrate EgressPolicy (explicit allowlist) │
