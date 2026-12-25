@@ -240,6 +240,11 @@ func (c *Client) listAllTags(ctx context.Context) ([]*ateapi.Tag, error) {
 // with the newest COMPLETED same-template Tag matching TagPrefix (if TagPrefix is set).
 // When no ready tag exists for the active template UID, SourceTag is empty and actors
 // fall back cleanly to the template's base golden snapshot.
+//
+// TagPrefix is the promotion boundary: a tag with this prefix is dispatched as soon as it is
+// COMPLETED, because COMPLETED only means "snapshot uploaded" and Substrate has no field for
+// "restore verified". Package tagrefresh therefore verifies a staging tag, whose name never
+// matches TagPrefix, and creates the TagPrefix tag only after that check passes.
 func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 	templates, err := c.listAllActorTemplates(ctx)
 	if err != nil {
@@ -253,7 +258,7 @@ func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 		if !strings.HasPrefix(name, c.cfg.TemplatePref) {
 			continue
 		}
-		// Exclude templates marked for deletion (M3).
+		// Exclude templates marked for deletion.
 		if meta.GetDeleteTime() != nil {
 			continue
 		}
@@ -310,6 +315,7 @@ func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 			for _, tag := range tags {
 				meta := tag.GetMetadata()
 				name := meta.GetName()
+				// Also excludes unverified staging tags; see the function comment.
 				if !strings.HasPrefix(name, c.cfg.TagPrefix) {
 					continue
 				}

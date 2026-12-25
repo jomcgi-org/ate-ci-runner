@@ -131,6 +131,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		metricsAddr      = fs.String("metrics-addr", ":9090", "Listen address for /healthz, /readyz, and /metrics")
 		reapInterval     = fs.Duration("reap-interval", 30*time.Second, "Interval between background exited-actor sweeps")
 		spawnTimeout     = fs.Duration("spawn-timeout", 60*time.Second, "Per-runner spawn timeout")
+		maxSpawns        = fs.Int("max-concurrent-spawns", controller.DefaultMaxConcurrentSpawns, "Maximum runners that one scale-up starts at the same time (values <= 0 use the default)")
 		deleteOnShutdown = fs.Bool("delete-on-shutdown", false, "Delete running runner actors when the controller exits (default false to keep active CI jobs running across rollouts)")
 		protectBusyPods  = fs.Bool("protect-busy-pods", false, "Hold expiring busy leases and controller.kubernetes.io/pod-deletion-cost=1 on busy WorkerPool pods so HPA/KEDA scale-downs evict idle workers first")
 		triggerAddr      = fs.String("trigger-addr", "", "Optional loopback IP:port for the on-demand refresh trigger endpoint, e.g. 127.0.0.1:8080 (empty disables; non-loopback addresses are rejected)")
@@ -323,13 +324,14 @@ func runServe(args []string, logger *slog.Logger) error {
 	}
 
 	ctrl := controller.New(controller.Config{
-		MinRunners:       *minRunners,
-		MaxRunners:       *maxRunners,
-		RunnersPerWorker: *runnersPerWorker,
-		ActorPrefix:      *actorPrefix,
-		SpawnTimeout:     *spawnTimeout,
-		DeleteOnShutdown: *deleteOnShutdown,
-		PodProtector:     podProtector,
+		MinRunners:          *minRunners,
+		MaxRunners:          *maxRunners,
+		RunnersPerWorker:    *runnersPerWorker,
+		ActorPrefix:         *actorPrefix,
+		SpawnTimeout:        *spawnTimeout,
+		MaxConcurrentSpawns: *maxSpawns,
+		DeleteOnShutdown:    *deleteOnShutdown,
+		PodProtector:        podProtector,
 	}, prov, rt, metrics, logger.With("component", "controller"))
 	defer func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -682,7 +684,7 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	fs.DurationVar(&cfg.MaxBaseAge, "max-base-age", cfg.MaxBaseAge, "Maximum age of an incremental lineage before clean rebase (0 disables)")
 	fs.BoolVar(&cfg.Force, "force", false, "Run warm even if newest ready tag already matches target revision")
 	fs.BoolVar(&cfg.ForceRebase, "force-rebase", false, "Force a clean rebase from the base template golden snapshot")
-	fs.BoolVar(&cfg.SkipVerify, "skip-verify", false, "Skip restore verification actor check after tag creation")
+	fs.BoolVar(&cfg.SkipVerify, "skip-verify", false, "Promote the snapshot tag without the restore verification actor check")
 	fs.DurationVar(&cfg.WarmTimeout, "warm-timeout", cfg.WarmTimeout, "Timeout for POST /warm execution inside maintenance actor")
 	fs.DurationVar(&cfg.SuspendTimeout, "suspend-timeout", cfg.SuspendTimeout, "Timeout for SuspendActor checkpoint and CreateTag upload RPCs")
 	fs.DurationVar(&cfg.TagWait, "tag-wait", cfg.TagWait, "Timeout waiting for Tag durable snapshot to reach COMPLETED")

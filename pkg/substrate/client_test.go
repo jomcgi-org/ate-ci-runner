@@ -473,6 +473,14 @@ func TestActiveSeedSelectsNewestCompletedSameTemplateTag(t *testing.T) {
 					Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING}},
 				},
 			},
+			// Newer completed staging tag (not verified yet) must be ignored.
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "stg-ci-runner-t-3-cccc-3", CreateTime: timestamppb.New(t3)},
+				Status: &ateapi.TagStatus{
+					ActorTemplateUid: "uid-tpl-1",
+					Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED}},
+				},
+			},
 			// Newer completed tag from a different template UID must be ignored.
 			{
 				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-t-4-dddd-4", CreateTime: timestamppb.New(t4)},
