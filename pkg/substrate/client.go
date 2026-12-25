@@ -523,7 +523,7 @@ func IsActiveActor(actor *ateapi.Actor) bool {
 // Any actor in the atespace stuck in ACTOR_STATE_DELETING (or carrying a
 // DeleteTime) — including both runner and maintenance actors — is returned in
 // Exited with a zero CreateTime so the controller reaper retries DeleteActor
-// until Substrate releases the worker slot (HOME-2594).
+// until Substrate releases the worker slot.
 func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 	actors, err := c.listAllActors(ctx)
 	if err != nil {
@@ -559,7 +559,7 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 		if deleting {
 			// Retry stuck DeleteActor RPCs for any actor in this atespace (e.g.
 			// timed-out spawn rollback or failed tagRefresh cleanup while atelet
-			// was busy) without waiting for suspendedGracePeriod (HOME-2594).
+			// was busy) without waiting for suspendedGracePeriod.
 			res.Exited = append(res.Exited, ActorInfo{
 				Name: name,
 				UID:  meta.GetUid(),
