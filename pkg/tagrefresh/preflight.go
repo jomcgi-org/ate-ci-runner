@@ -63,7 +63,7 @@ func (r *Reconciler) checkPreflight(ctx context.Context) (bool, string) {
 	if len(r.cfg.PreflightChecks) == 0 {
 		return true, ""
 	}
-	baseURL := strings.TrimRight(strings.TrimSpace(r.cfg.PreflightPromURL), "/")
+	baseURL := r.cfg.PreflightPromURL
 	if baseURL == "" {
 		return false, "preflight checks configured without --preflight-prom-url"
 	}
@@ -95,6 +95,21 @@ func (r *Reconciler) checkPreflight(ctx context.Context) (bool, string) {
 		)
 	}
 	return true, ""
+}
+
+// queryScalar evaluates an instant query that must return exactly one finite value.
+func (r *Reconciler) queryScalar(ctx context.Context, baseURL, query string) (float64, error) {
+	values, err := r.evalPromInstant(ctx, baseURL, query)
+	if err != nil {
+		return 0, err
+	}
+	if len(values) != 1 {
+		return 0, fmt.Errorf("prometheus returned %d series, want 1", len(values))
+	}
+	if math.IsNaN(values[0]) || math.IsInf(values[0], 0) {
+		return 0, errors.New("prometheus returned a non-finite value")
+	}
+	return values[0], nil
 }
 
 func (r *Reconciler) evalPromInstant(ctx context.Context, baseURL, query string) ([]float64, error) {

@@ -254,8 +254,14 @@ func (c *Controller) reconcileLevelDemand(ctx context.Context, assignedJobs int)
 	c.mu.Lock()
 	c.hasLevelDemand = true
 	c.levelAssignedJobs = max(0, assignedJobs)
-	desired := min(c.effectiveMaxRunnersLocked(), c.minRunners+c.levelAssignedJobs)
+	effectiveMax := c.effectiveMaxRunnersLocked()
+	desired := min(effectiveMax, c.minRunners+c.levelAssignedJobs)
 	current := c.nonDeletingCountLocked()
+	// Level demand is clamped to effectiveMax and never reaches reserveAndStartRunner's limit
+	// check, so count jobs that wait for a slot here (idle standbys alone do not count).
+	if current >= effectiveMax && c.levelAssignedJobs > effectiveMax {
+		c.metrics.capacityExhausted.WithLabelValues(capacityReasonMaxRunners).Inc()
+	}
 	c.publishMetricsLocked()
 	c.mu.Unlock()
 
@@ -338,6 +344,7 @@ func (c *Controller) publishMetricsLocked() {
 	active := c.nonDeletingCountLocked()
 	desired := c.desiredCountLocked()
 	c.metrics.SetActorCounts(active, desired)
+	c.metrics.SetExternalActors(c.externalActive)
 	actorWorkers := c.workersForRunners(active + c.externalActive)
 	desiredWorkers := c.workersForRunners(desired + c.externalActive)
 	pendingWorkers := max(0, desiredWorkers-actorWorkers)
@@ -396,6 +403,7 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 	c.mu.Lock()
 	if c.nonDeletingCountLocked() >= c.effectiveMaxRunnersLocked() {
 		c.mu.Unlock()
+		c.metrics.capacityExhausted.WithLabelValues(capacityReasonMaxRunners).Inc()
 		return provider.ErrAtCapacity
 	}
 	c.runners[name] = &runnerRecord{
@@ -440,6 +448,7 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 	if err != nil {
 		if isResourceExhausted(err) {
 			c.metrics.spawnsTotal.WithLabelValues("at_capacity").Inc()
+			c.metrics.capacityExhausted.WithLabelValues(capacityReasonWorkerPool).Inc()
 		} else {
 			c.metrics.spawnsTotal.WithLabelValues("spawn_error").Inc()
 		}

@@ -63,6 +63,10 @@ When using `provider.type: webhook`:
   - `trigger.enabled: true` grants the controller `get` on the configured refresh CronJobs and `jobs: get, list, create` in the release namespace. RBAC cannot restrict what a created Job runs, so a compromised controller could then run a pod as any ServiceAccount in that namespace. The controller only copies the CronJob's `jobTemplate`.
   - The trigger endpoint has no authentication of its own: it binds a loopback IP only (enforced at startup), no `Service` or network policy exposes it, it takes no parameters, and it rejects cross-origin browser requests. Anyone with `pods/portforward` on the controller pod can use it.
   - `serve` and `refresh` authenticate to `ate-api-server` via projected `serviceAccountToken` (`audience: api.ate-system.svc`) and rotating `clusterTrustBundle` (`servicedns.podcert.ate.dev/identity`). `serve` additionally presents a rotating `podCertificate` (`podidentity.podcert.ate.dev/identity`) to `atenet-router`.
+- **Hook pods (`ate-ci-runner doctor`, `ate-ci-runner cleanup-scaleset`; optional)**:
+  - Off by default, with the same pod hardening as the controller. They run as the controller's ServiceAccount, and the controller's network policy applies to them.
+  - `doctor.testHook.enabled: true` mounts the provider Secret and the controller's Substrate identities during `helm test`. The checks are read-only and do not print credentials.
+  - `provider.github.deleteScaleSetOnUninstall: true` mounts the provider Secret only and deletes the release's scale set on `helm uninstall`.
 - **Worker pods (`WorkerPool`, optional)**:
   - `automountServiceAccountToken: false`.
   - Optional standard `NetworkPolicy` or `CiliumNetworkPolicy` restricts ingress to `atenet-router:8443` and egress to DNS + `atenet-egress:443,8443`.
@@ -72,6 +76,7 @@ When using `provider.type: webhook`:
 Every tagged `vX.Y.Z` release builds, signs, and attests from GitHub Actions:
 - **Multi-arch controller OCI image**: Sigstore `cosign` signature + **SLSA Build Provenance** + **SPDX SBOM** OCI referrers.
 - **Digest-pinned OCI Helm chart**: Sigstore `cosign` signature + **SLSA Build Provenance** OCI referrer.
+- **Multi-arch seed base image (`ate-ci-runner-base`)**: Sigstore `cosign` signature + **SLSA Build Provenance** + **SPDX SBOM** OCI referrers. The Ubuntu base image is pinned by digest and the runner archives by SHA-256. Ubuntu packages come from the current archive at build time; the SBOM lists the versions of the `linux/amd64` image.
 
 ```bash
 # Verify SLSA provenance and SPDX SBOM on the controller image
@@ -84,6 +89,10 @@ gh attestation verify oci://ghcr.io/jomcgi-org/ate-ci-runner@sha256:<digest> \
 
 # Verify SLSA provenance on the OCI Helm chart
 gh attestation verify oci://ghcr.io/jomcgi-org/charts/ate-ci-runner@sha256:<digest> \
+  --owner jomcgi-org
+
+# Verify the seed base image (add --predicate-type https://spdx.dev/Document for the SBOM)
+gh attestation verify oci://ghcr.io/jomcgi-org/ate-ci-runner-base@sha256:<digest> \
   --owner jomcgi-org
 
 # Verify Sigstore keyless signature via cosign

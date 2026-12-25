@@ -53,6 +53,13 @@ func main() {
 		err = runRefresh(os.Args[2:], logger)
 	case "refresh-tag":
 		err = runRefreshTag(os.Args[2:], logger)
+	case "doctor":
+		// The report on stdout already names the failed checks, and JSON output must stay valid.
+		if err = runDoctor(os.Args[2:], os.Stdout); errors.Is(err, errChecksFailed) {
+			os.Exit(1)
+		}
+	case "cleanup-scaleset":
+		err = runCleanupScaleSet(os.Args[2:], logger)
 	case "copy-self":
 		err = runCopySelf(os.Args[2:])
 	case "version", "--version", "-v":
@@ -77,12 +84,14 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `ate-ci-runner %s — ephemeral sandboxed CI runners on Agent Substrate
 
 Usage:
-  ate-ci-runner serve       [flags]   Run the CI runner controller (github or webhook provider)
-  ate-ci-runner agent       [flags]   Run the in-sandbox golden-snapshot actor entrypoint
-  ate-ci-runner seed-build  [flags]   Build and push a 3-layer warm seed OCI image (no Docker needed)
-  ate-ci-runner refresh     [flags]   Reconcile a seed OCI tag to a blue/green golden ActorTemplate
-  ate-ci-runner refresh-tag [flags]   Incrementally refresh a Substrate Tag chain on an immutable ActorTemplate
-  ate-ci-runner version               Print version
+  ate-ci-runner serve            [flags]   Run the CI runner controller (github or webhook provider)
+  ate-ci-runner agent            [flags]   Run the in-sandbox golden-snapshot actor entrypoint
+  ate-ci-runner seed-build       [flags]   Build and push a 3-layer warm seed OCI image (no Docker needed)
+  ate-ci-runner refresh          [flags]   Reconcile a seed OCI tag to a blue/green golden ActorTemplate
+  ate-ci-runner refresh-tag      [flags]   Incrementally refresh a Substrate Tag chain on an immutable ActorTemplate
+  ate-ci-runner doctor           [flags]   Check credentials, egress config, and Substrate connections (read-only)
+  ate-ci-runner cleanup-scaleset [flags]   Delete the GitHub Actions runner scale set
+  ate-ci-runner version                    Print version
 `, version)
 }
 
@@ -116,7 +125,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		actorPrefix      = fs.String("actor-prefix", "ci-runner-", "Prefix for single-use ephemeral runner actors")
 		dispatchMode     = fs.String("dispatch-mode", string(substrate.DispatchModeGeneric), "Actor dispatch contract: dispatch or run-jit")
 		clusterDomain    = fs.String("cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules and --rbe-endpoint")
-		egressConfigFile = fs.String("egress-config", "", "Optional YAML file defining presets, allowedHosts, and httpRules")
+		egressConfigFile = fs.String("egress-config", "", "Optional YAML file defining presets, extraPresets, allowedHosts, and httpRules")
 		egressPresetsCSV = fs.String("egress-presets", "", "Comma-separated egress preset names (e.g. github-actions,bazel-bcr,oci-registries)")
 		egressHostsCSV   = fs.String("egress-hosts", "", "Comma-separated extra TLS allowed hostnames")
 		rbeEndpoint      = fs.String("rbe-endpoint", "", "Optional RBE gRPC endpoint passed to runners (e.g. grpc://nativelink.nativelink.svc.cluster.local:50051)")
@@ -127,7 +136,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		reapInterval     = fs.Duration("reap-interval", 30*time.Second, "Interval between background exited-actor sweeps")
 		spawnTimeout     = fs.Duration("spawn-timeout", 60*time.Second, "Per-runner spawn timeout")
 		deleteOnShutdown = fs.Bool("delete-on-shutdown", false, "Delete running runner actors when the controller exits (default false to keep active CI jobs running across rollouts)")
-		protectBusyPods  = fs.Bool("protect-busy-pods", false, "Annotate busy WorkerPool pods with controller.kubernetes.io/pod-deletion-cost=1 so HPA/KEDA scale-downs evict idle workers first")
+		protectBusyPods  = fs.Bool("protect-busy-pods", false, "Hold expiring busy leases and controller.kubernetes.io/pod-deletion-cost=1 on busy WorkerPool pods so HPA/KEDA scale-downs evict idle workers first")
 		triggerAddr      = fs.String("trigger-addr", "", "Optional loopback IP:port for the on-demand refresh trigger endpoint, e.g. 127.0.0.1:8080 (empty disables; non-loopback addresses are rejected)")
 		triggerNamespace = fs.String("trigger-namespace", "", "Kubernetes namespace holding the CronJobs run by --trigger-addr")
 		triggerTagCron   = fs.String("trigger-tag-refresh-cronjob", "", "CronJob run by POST /trigger/tag-refresh")
@@ -161,7 +170,11 @@ func runServe(args []string, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	metrics := controller.NewMetrics(*poolNamespace, *poolName)
+	scaleSetLabel := *ghName
+	if *providerName == "webhook" {
+		scaleSetLabel = "webhook"
+	}
+	metrics := controller.NewMetricsWithIdentity(*poolNamespace, *poolName, *atespace, scaleSetLabel)
 	httpSrv := &http.Server{
 		Addr:              *metricsAddr,
 		Handler:           metrics.Handler(),
@@ -179,20 +192,21 @@ func runServe(args []string, logger *slog.Logger) error {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
+	ghCfg := github.Config{
+		RegistrationURL: *ghURL,
+		ScaleSetName:    *ghName,
+		RunnerGroup:     *ghGroup,
+		Labels:          splitCSV(*ghLabelsCSV),
+		SecretDir:       *ghSecretDir,
+		RunnerBinary:    *ghRunnerBinary,
+		RunnerWorkDir:   *runnerWorkDir,
+		Version:         version,
+	}
 	var prov provider.Provider
 	switch *providerName {
 	case "github":
 		var err error
-		prov, err = github.New(github.Config{
-			RegistrationURL: *ghURL,
-			ScaleSetName:    *ghName,
-			RunnerGroup:     *ghGroup,
-			Labels:          splitCSV(*ghLabelsCSV),
-			SecretDir:       *ghSecretDir,
-			RunnerBinary:    *ghRunnerBinary,
-			RunnerWorkDir:   *runnerWorkDir,
-			Version:         version,
-		}, logger.With("provider", "github"), metrics.SetReady)
+		prov, err = github.New(ghCfg, logger.With("provider", "github"), metrics.SetReady)
 		if err != nil {
 			return err
 		}
@@ -225,6 +239,9 @@ func runServe(args []string, logger *slog.Logger) error {
 		slog.Int("http_rules", len(egressCfg.HTTPRules)),
 		slog.Int("https_rules", len(egressCfg.HTTPSRules)),
 	)
+	if *providerName == "github" {
+		warnSharedInternalEgress(logger, ghCfg, egressCfg)
+	}
 
 	tlsSrc := substrate.NewTLSSource(*caFile, *routerCertFile)
 	conn, err := substrate.DialATEAPI(*ateEndpoint, *ateServerName, *ateTokenFile, tlsSrc)
@@ -252,12 +269,19 @@ func runServe(args []string, logger *slog.Logger) error {
 		return fmt.Errorf("create substrate client: %w", err)
 	}
 
+	sweepTimeout := max(30*time.Second, *spawnTimeout+30*time.Second)
+
 	var podProtector controller.PodProtector
 	if *protectBusyPods {
+		// Ensure half the lease TTL covers a full reap sweep (including spawn retries)
+		// plus one reap interval so a busy pod never expires mid-sweep.
+		leaseTTL := max(3**reapInterval, 2*(sweepTimeout+*reapInterval), 90*time.Second)
 		p, err := k8s.NewPodProtector(k8s.PodProtectorConfig{
 			APIBaseURL: *k8sAPIURL,
 			Namespace:  *poolNamespace,
 			PoolName:   *poolName,
+			Owner:      *atespace,
+			LeaseTTL:   leaseTTL,
 			TokenFile:  *k8sTokenFile,
 			CAFile:     *k8sCAFile,
 		})
@@ -327,7 +351,6 @@ func runServe(args []string, logger *slog.Logger) error {
 			defer ticker.Stop()
 			// Allow retryLevelDemand inside Reap to honor the full --spawn-timeout
 			// (e.g. cold-node snapshot download) instead of aborting ResumeActor at 15s.
-			sweepTimeout := max(30*time.Second, *spawnTimeout+30*time.Second)
 			for {
 				select {
 				case <-ctx.Done():
@@ -342,6 +365,20 @@ func runServe(args []string, logger *slog.Logger) error {
 	}
 
 	return prov.Run(ctx, *maxRunners, ctrl)
+}
+
+// warnSharedInternalEgress warns if internal HTTP/HTTPS egress rules are attached to runners
+// that every repository in an organization's default runner group can use.
+func warnSharedInternalEgress(logger *slog.Logger, cfg github.Config, egress substrate.EgressConfig) {
+	if !cfg.UsesOrgDefaultRunnerGroup() || len(egress.HTTPRules)+len(egress.HTTPSRules) == 0 {
+		return
+	}
+	logger.Warn("internal egress rules are exposed to all repositories permitted by the organization's default runner group; "+
+		"create a dedicated GitHub Runner Group limited to trusted repositories and set --github-runner-group",
+		slog.String("github_url", github.SanitizeURL(cfg.RegistrationURL)),
+		slog.Int("http_rules", len(egress.HTTPRules)),
+		slog.Int("https_rules", len(egress.HTTPSRules)),
+	)
 }
 
 func parseAgentConfig(args []string) (agent.Config, error) {
@@ -666,8 +703,11 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	fs.IntVar(&cfg.MaxIdleRunners, "max-idle-runners", cfg.MaxIdleRunners, "Active runner count at or below which --skip-when-busy treats the pool as idle (usually the warm standby count)")
 	fs.StringVar(&cfg.RunnerActorPrefix, "runner-actor-prefix", "", "Actor name prefix counted by --skip-when-busy (empty counts every active actor except maintenance actors)")
 	fs.DurationVar(&cfg.MaxTagAge, "max-tag-age", 0, "Refresh despite --skip-when-busy once the newest ready tag is this old (0 disables; a missing ready tag always refreshes)")
+	fs.StringVar(&cfg.PoolNamespace, "pool-namespace", "", "Substrate WorkerPool namespace; with --pool-name and a Prometheus URL, --skip-when-busy counts the runners of all releases that share the pool")
+	fs.StringVar(&cfg.PoolName, "pool-name", "", "Substrate WorkerPool name (see --pool-namespace)")
+	fs.StringVar(&cfg.ColdQueuePromURL, "cold-queue-prom-url", "", "Optional Prometheus HTTP base URL for the pool-wide --skip-when-busy count (defaults to --preflight-prom-url)")
 	fs.StringVar(&cfg.PreflightPromURL, "preflight-prom-url", "", "Optional Prometheus HTTP base URL queried by --preflight-check before starting a maintenance actor")
-	fs.DurationVar(&cfg.PreflightTimeout, "preflight-timeout", cfg.PreflightTimeout, "Timeout for Prometheus pre-flight headroom checks")
+	fs.DurationVar(&cfg.PreflightTimeout, "preflight-timeout", cfg.PreflightTimeout, "Timeout for Prometheus pre-flight headroom checks and the pool-wide runner count")
 	fs.Var(&preflightSpecs, "preflight-check", "Optional Prometheus pre-flight guard formatted as NAME=MIN_VALUE:PROMQL (repeatable); fails closed without starting an actor")
 	if err := fs.Parse(args); err != nil {
 		return err

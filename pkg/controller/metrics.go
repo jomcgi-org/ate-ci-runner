@@ -12,58 +12,98 @@ import (
 
 // Metrics holds Prometheus metrics and readiness state for ate-ci-runner.
 type Metrics struct {
-	registry         *prometheus.Registry
-	poolNamespace    string
-	poolName         string
-	runnersActive    *prometheus.GaugeVec
-	runnersDesired   *prometheus.GaugeVec
-	spawnsTotal      *prometheus.CounterVec
-	jobsCompleted    *prometheus.CounterVec
-	reapedTotal      prometheus.Counter
-	recycledTotal    prometheus.Counter
-	spawnDuration    prometheus.Histogram
-	poolDemand       *prometheus.GaugeVec
-	poolSpare        *prometheus.GaugeVec
-	warmTagTimestamp *prometheus.GaugeVec
-	ready            atomic.Bool
+	registry          *prometheus.Registry
+	runnersActive     prometheus.Gauge
+	runnersDesired    prometheus.Gauge
+	externalActive    prometheus.Gauge
+	spawnsTotal       *prometheus.CounterVec
+	jobsCompleted     *prometheus.CounterVec
+	capacityExhausted *prometheus.CounterVec
+	reapedTotal       prometheus.Counter
+	recycledTotal     prometheus.Counter
+	spawnDuration     prometheus.Histogram
+	poolDemand        *prometheus.GaugeVec
+	poolSpare         prometheus.Gauge
+	warmTagTimestamp  prometheus.Gauge
+	ready             atomic.Bool
 }
 
-// NewMetrics constructs an isolated Prometheus registry for the runner controller.
+// Values of the reason label on ate_ci_runner_capacity_exhausted_total.
+const (
+	capacityReasonMaxRunners = "max_runners"
+	capacityReasonWorkerPool = "worker_pool"
+)
+
+// NewMetrics constructs metrics with default atespace and scale_set labels.
 func NewMetrics(poolNamespace, poolName string) *Metrics {
+	return NewMetricsWithIdentity(poolNamespace, poolName, "", "")
+}
+
+// NewMetricsWithIdentity constructs an isolated Prometheus registry for the runner controller.
+// The WorkerPool labels group controllers that share a pool; atespace and scaleSet tell those
+// controllers apart, so queries can sum over releases without counting a series twice.
+func NewMetricsWithIdentity(poolNamespace, poolName, atespace, scaleSet string) *Metrics {
 	if poolNamespace == "" {
 		poolNamespace = "substrate-ci-runners"
 	}
 	if poolName == "" {
 		poolName = "ci-runners"
 	}
+	// Prometheus treats an empty label as a missing one, so always set a value.
+	if atespace == "" {
+		atespace = "ci-runners"
+	}
+	if scaleSet == "" {
+		scaleSet = "default"
+	}
+	identity := prometheus.Labels{
+		"pool_namespace": poolNamespace,
+		"pool":           poolName,
+		"atespace":       atespace,
+		"scale_set":      scaleSet,
+	}
 	reg := prometheus.NewRegistry()
 	m := &Metrics{
-		registry:      reg,
-		poolNamespace: poolNamespace,
-		poolName:      poolName,
-		runnersActive: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "ate_ci_runner_actors_active",
-			Help: "Number of active ephemeral CI runner actors tracked by the controller.",
-		}, []string{"pool_namespace", "pool"}),
-		runnersDesired: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "ate_ci_runner_actors_desired",
-			Help: "Target number of ephemeral CI runner actors requested by the controller.",
-		}, []string{"pool_namespace", "pool"}),
+		registry: reg,
+		runnersActive: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name:        "ate_ci_runner_actors_active",
+			Help:        "Number of active ephemeral CI runner actors tracked by the controller.",
+			ConstLabels: identity,
+		}),
+		runnersDesired: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name:        "ate_ci_runner_actors_desired",
+			Help:        "Target number of ephemeral CI runner actors requested by the controller.",
+			ConstLabels: identity,
+		}),
+		externalActive: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name:        "ate_ci_runner_external_actors_active",
+			Help:        "Number of active non-runner actors in the atespace (e.g. tagRefresh maintenance), which also occupy WorkerPool slots.",
+			ConstLabels: identity,
+		}),
 		spawnsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "ate_ci_runner_spawns_total",
-			Help: "Total ephemeral CI runner spawn attempts by result.",
+			Name:        "ate_ci_runner_spawns_total",
+			Help:        "Total ephemeral CI runner spawn attempts by result.",
+			ConstLabels: identity,
 		}, []string{"result"}),
 		jobsCompleted: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "ate_ci_runner_jobs_completed_total",
-			Help: "Total CI jobs completed by result.",
+			Name:        "ate_ci_runner_jobs_completed_total",
+			Help:        "Total CI jobs completed by result.",
+			ConstLabels: identity,
 		}, []string{"result"}),
+		capacityExhausted: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name:        "ate_ci_runner_capacity_exhausted_total",
+			Help:        "Times job demand could not get a runner: max_runners (release at its limit) or worker_pool (Substrate had no free worker).",
+			ConstLabels: identity,
+		}, []string{"reason"}),
 		reapedTotal: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "ate_ci_runner_reaped_actors_total",
-			Help: "Total exited or crashed runner actors reaped in background sweeps.",
+			Name:        "ate_ci_runner_reaped_actors_total",
+			Help:        "Total exited or crashed runner actors reaped in background sweeps.",
+			ConstLabels: identity,
 		}),
 		recycledTotal: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "ate_ci_runner_recycled_actors_total",
-			Help: "Total stale idle runner actors recycled onto a newer warm snapshot tag.",
+			Name:        "ate_ci_runner_recycled_actors_total",
+			Help:        "Total stale idle runner actors recycled onto a newer warm snapshot tag.",
+			ConstLabels: identity,
 		}),
 		spawnDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "ate_ci_runner_spawn_duration_seconds",
@@ -71,23 +111,28 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 			Buckets: []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 30},
 		}),
 		poolDemand: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "ate_ci_runner_worker_pool_demand",
-			Help: "Worker pods needed by the Substrate WorkerPool, split by source (actors, pending) for HPA.",
-		}, []string{"pool_namespace", "pool", "source"}),
-		poolSpare: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "ate_ci_runner_worker_pool_spare",
-			Help: "Extra spare worker pods requested for the Substrate WorkerPool while active.",
-		}, []string{"pool_namespace", "pool"}),
-		warmTagTimestamp: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "ate_ci_runner_warm_tag_timestamp_seconds",
-			Help: "Unix timestamp of the active warm snapshot tag (0 when no warm tag is ready).",
-		}, []string{"pool_namespace", "pool"}),
+			Name:        "ate_ci_runner_worker_pool_demand",
+			Help:        "Worker pods needed by the Substrate WorkerPool, split by source (actors, pending) for HPA.",
+			ConstLabels: identity,
+		}, []string{"source"}),
+		poolSpare: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name:        "ate_ci_runner_worker_pool_spare",
+			Help:        "Extra spare worker pods requested for the Substrate WorkerPool while active.",
+			ConstLabels: identity,
+		}),
+		warmTagTimestamp: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name:        "ate_ci_runner_warm_tag_timestamp_seconds",
+			Help:        "Unix timestamp of the active warm snapshot tag (0 when no warm tag is ready).",
+			ConstLabels: identity,
+		}),
 	}
 	reg.MustRegister(
 		m.runnersActive,
 		m.runnersDesired,
+		m.externalActive,
 		m.spawnsTotal,
 		m.jobsCompleted,
+		m.capacityExhausted,
 		m.reapedTotal,
 		m.recycledTotal,
 		m.spawnDuration,
@@ -97,7 +142,8 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 	)
 	m.SetActorCounts(0, 0)
 	m.SetPoolDemand(0, 0)
-	m.poolSpare.WithLabelValues(poolNamespace, poolName).Set(0)
+	m.capacityExhausted.WithLabelValues(capacityReasonMaxRunners)
+	m.capacityExhausted.WithLabelValues(capacityReasonWorkerPool)
 	m.SetWarmTagTimestamp(time.Time{})
 	return m
 }
@@ -105,14 +151,19 @@ func NewMetrics(poolNamespace, poolName string) *Metrics {
 // SetActorCounts publishes active and desired actor counts labelled by target WorkerPool,
 // allowing shared-pool HPA rules to sum exact actor demand across multiple controller releases.
 func (m *Metrics) SetActorCounts(active, desired int) {
-	m.runnersActive.WithLabelValues(m.poolNamespace, m.poolName).Set(float64(max(0, active)))
-	m.runnersDesired.WithLabelValues(m.poolNamespace, m.poolName).Set(float64(max(0, desired)))
+	m.runnersActive.Set(float64(max(0, active)))
+	m.runnersDesired.Set(float64(max(0, desired)))
+}
+
+// SetExternalActors publishes the number of active non-runner actors in the atespace.
+func (m *Metrics) SetExternalActors(n int) {
+	m.externalActive.Set(float64(max(0, n)))
 }
 
 // SetPoolDemand publishes worker pod demand split by active vs pending workers for HPA.
 func (m *Metrics) SetPoolDemand(actors, pending int) {
-	m.poolDemand.WithLabelValues(m.poolNamespace, m.poolName, "actors").Set(float64(max(0, actors)))
-	m.poolDemand.WithLabelValues(m.poolNamespace, m.poolName, "pending").Set(float64(max(0, pending)))
+	m.poolDemand.WithLabelValues("actors").Set(float64(max(0, actors)))
+	m.poolDemand.WithLabelValues("pending").Set(float64(max(0, pending)))
 }
 
 // SetWarmTagTimestamp publishes the creation Unix timestamp of the active warm snapshot tag,
@@ -122,7 +173,7 @@ func (m *Metrics) SetWarmTagTimestamp(ts time.Time) {
 	if !ts.IsZero() {
 		v = float64(ts.Unix())
 	}
-	m.warmTagTimestamp.WithLabelValues(m.poolNamespace, m.poolName).Set(v)
+	m.warmTagTimestamp.Set(v)
 }
 
 // SetReady updates the /readyz probe status.

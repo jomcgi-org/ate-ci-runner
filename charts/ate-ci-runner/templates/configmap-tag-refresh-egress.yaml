@@ -9,5 +9,5 @@ metadata:
     app.kubernetes.io/component: tag-refresh
 data:
   egress.yaml: |
-    {{- toYaml .Values.tagRefresh.egress | nindent 4 }}
+    {{- include "ate-ci-runner.egressYaml" .Values.tagRefresh.egress | nindent 4 }}
 {{- end }}
