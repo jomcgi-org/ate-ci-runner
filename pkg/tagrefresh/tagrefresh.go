@@ -8,6 +8,8 @@
 //  3. List COMPLETED tags matching --tag-prefix under that ActorTemplate UID.
 //     Short-circuit (<1s) if the newest ready tag already matches the target
 //     revision and does not require a periodic clean rebase.
+//     With --skip-when-busy, also stop here while CI runners are active, unless the
+//     newest ready tag has reached --max-tag-age or no ready tag exists.
 //  4. Spawn a dedicated, isolated maintenance actor from either the newest ready
 //     tag (incremental delta) or the base template golden snapshot (day-0 /
 //     periodic rebase), attach the maintenance EgressPolicy, and resume it.
@@ -97,7 +99,15 @@ type Config struct {
 	PreflightPromURL string
 	PreflightTimeout time.Duration
 	PreflightChecks  []PreflightCheck
-	AllowInsecure    bool // only for local httptest unit tests
+
+	// Cold-queue gate: skip the refresh while more than MaxIdleRunners runner actors
+	// are active, unless the newest ready tag has reached MaxTagAge or none exists.
+	SkipWhenBusy      bool
+	MaxIdleRunners    int
+	RunnerActorPrefix string        // empty counts every active non-maintenance actor
+	MaxTagAge         time.Duration // 0 disables the age bypass
+
+	AllowInsecure bool // only for local httptest unit tests
 }
 
 // DefaultConfig returns sensible defaults for incremental snapshot tag refreshes.
@@ -218,6 +228,12 @@ func New(
 	}
 	if len(cfg.PreflightChecks) > 0 && strings.TrimSpace(cfg.PreflightPromURL) == "" {
 		return nil, errors.New("--preflight-prom-url is required when --preflight-check is set")
+	}
+	if cfg.MaxIdleRunners < 0 {
+		return nil, errors.New("--max-idle-runners must be >= 0")
+	}
+	if cfg.MaxTagAge < 0 {
+		return nil, errors.New("--max-tag-age must be >= 0")
 	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -522,6 +538,23 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 			TotalElapsed: time.Since(totalStart),
 			PrunedTags:   pruned,
 		}, nil
+	}
+
+	if r.cfg.SkipWhenBusy {
+		reason, err := r.checkColdQueue(ctx, newestTag, now)
+		if err != nil {
+			return Result{}, err
+		}
+		if reason != "" {
+			return Result{
+				Skipped:      true,
+				SkipReason:   reason,
+				TemplateName: tplName,
+				TemplateUID:  tplUID,
+				Revision:     rev,
+				TotalElapsed: time.Since(totalStart),
+			}, nil
+		}
 	}
 
 	if ok, reason := r.checkPreflight(ctx); !ok {
@@ -1176,7 +1209,24 @@ func (r *Reconciler) pruneTags(ctx context.Context, readyDesc []*ateapi.Tag, sta
 }
 
 func (r *Reconciler) referencedTagNames(ctx context.Context) (map[string]bool, error) {
+	actors, err := r.listActors(ctx)
+	if err != nil {
+		return nil, err
+	}
 	refs := make(map[string]bool)
+	for _, actor := range actors {
+		if actor.GetMetadata().GetDeleteTime() != nil {
+			continue
+		}
+		if tagName := actor.GetSourceTag().GetName(); tagName != "" {
+			refs[tagName] = true
+		}
+	}
+	return refs, nil
+}
+
+func (r *Reconciler) listActors(ctx context.Context) ([]*ateapi.Actor, error) {
+	var all []*ateapi.Actor
 	var pageToken string
 	for {
 		resp, err := r.control.ListActors(ctx, &ateapi.ListActorsRequest{
@@ -1186,17 +1236,10 @@ func (r *Reconciler) referencedTagNames(ctx context.Context) (map[string]bool, e
 		if err != nil {
 			return nil, err
 		}
-		for _, actor := range resp.GetActors() {
-			if actor.GetMetadata().GetDeleteTime() != nil {
-				continue
-			}
-			if tagName := actor.GetSourceTag().GetName(); tagName != "" {
-				refs[tagName] = true
-			}
-		}
+		all = append(all, resp.GetActors()...)
 		pageToken = resp.GetNextPageToken()
 		if pageToken == "" {
-			return refs, nil
+			return all, nil
 		}
 	}
 }

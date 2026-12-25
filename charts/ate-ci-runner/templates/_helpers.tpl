@@ -114,6 +114,27 @@ app.kubernetes.io/component: controller
 {{- end -}}
 {{- end -}}
 
+{{/* Non-empty when the loopback refresh trigger is enabled; validates its settings. */}}
+{{- define "ate-ci-runner.triggerEnabled" -}}
+{{- if and .Values.trigger .Values.trigger.enabled -}}
+{{- if not (or .Values.tagRefresh.enabled .Values.seedRefresh.enabled) -}}
+{{- fail "trigger.enabled requires tagRefresh.enabled or seedRefresh.enabled" -}}
+{{- end -}}
+{{- $port := splitList ":" (required "trigger.addr is required when trigger.enabled=true" .Values.trigger.addr) | last | int -}}
+{{- if or (eq $port (int .Values.metrics.port)) (and (eq .Values.provider.type "webhook") (eq $port (int .Values.provider.webhook.port))) -}}
+{{- fail (printf "trigger.addr port %d is already used by the metrics or webhook listener" $port) -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* Non-empty when the controller needs a Kubernetes API token. */}}
+{{- define "ate-ci-runner.needsKubeAPI" -}}
+{{- if or .Values.workerPool.protectBusyPods (include "ate-ci-runner.triggerEnabled" .) -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "ate-ci-runner.image" -}}
 {{- if .Values.image.digest -}}
 {{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}

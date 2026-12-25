@@ -211,6 +211,17 @@ seedRefresh:
   containerCommand: []
   # Extra environment variables passed into the ActorTemplate (e.g. WARMUP_CMD or BAZEL_WARM_TARGETS).
   containerEnv: {}
+  # Environment variables applied identically to the agent's warm commands (startup warmup and
+  # POST /warm) and to the CI runner (POST /dispatch and /run-jit), so client-environment drift
+  # does not invalidate build caches across a snapshot. Values must be strings. Per-request
+  # variables (e.g. runners.extraEnv, tagRefresh.extraEnv) override them; CA and runner-internal
+  # keys are rejected. Works with any containerCommand that runs `ate-ci-runner agent`; the
+  # agent in the seed image must support it.
+  warmEnv: {}
+  # Start those processes from a minimal baseline (PATH, LANG, CA bundle variables, HOME=/tmp,
+  # RUNNER_WORKDIR) instead of the full container environment. containerEnv and image variables
+  # then reach them only when repeated in warmEnv.
+  sanitizeEnv: false
   # Optional host-backed Substrate DurableDir volumes (volumeName: /mount/path) that persist
   # across resumes and participate in snapshots without consuming gVisor's RAM-backed root overlay.
   durableDirs: {}
@@ -265,6 +276,16 @@ tagRefresh:
   scheduleTimeout: "5m"
   skipVerify: false
   activeDeadlineSeconds: 2100
+  # Optional gate that skips a refresh (exit 0, no maintenance actor) while the pool is busy,
+  # counting active runner actors in the atespace directly from Agent Substrate.
+  coldQueue:
+    enabled: false
+    # Active runners at or below which the pool counts as idle. Include runners.min standbys,
+    # e.g. 5 with 4 standbys and runners.max: 7 keeps at least 2 slots free.
+    maxIdleRunners: 0
+    # Refresh anyway once the newest ready tag is this old (e.g. "45m"), so sustained CI load
+    # cannot starve freshness. Empty disables it; a missing ready tag always refreshes.
+    maxTagAge: ""
   # Optional Prometheus pre-flight headroom guard evaluated before starting any
   # maintenance actor. Each check runs an instant PromQL query and requires
   # every returned series value to be >= minValue (empty/error fails closed).
@@ -277,6 +298,17 @@ tagRefresh:
   nodeSelector: {}
   tolerations: []
   priorityClassName: ""
+
+# Optional: loopback-only HTTP endpoint in the controller pod that runs the tagRefresh and
+# seedRefresh CronJobs on demand (POST /trigger/tag-refresh, POST /trigger/seed-refresh).
+# Reach it with `kubectl port-forward deploy/<fullname> 8080:8080`; no Service or ingress rule
+# exposes it. Returns 409 while a Job of that CronJob is active.
+# Creates a Role/RoleBinding in the release namespace that lets the controller create Jobs.
+# RBAC cannot limit what those Jobs run, so review SECURITY.md before enabling.
+trigger:
+  enabled: false
+  # Must be a loopback IP; the controller refuses to start otherwise.
+  addr: "127.0.0.1:8080"
 
 # Optional: Kubernetes-native, Docker-free 3-layer warm seed builder CronJob.
 # Runs in strictly isolated containers to protect credentials:

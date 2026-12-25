@@ -412,7 +412,7 @@ spec:
             dns:
               - matchPattern: {{ printf "%s*" .Values.substrate.ateApiServerName | quote }}
               - matchPattern: {{ printf "%s*" .Values.substrate.routerServerName | quote }}
-              {{- if .Values.workerPool.protectBusyPods }}
+              {{- if include "ate-ci-runner.needsKubeAPI" . }}
               - matchPattern: "kubernetes.default.svc*"
               {{- end }}
               {{- range .Values.networkPolicy.cilium.dnsHostnames }}
@@ -450,7 +450,7 @@ spec:
         - ports:
             - port: "443"
               protocol: TCP
-    {{- if .Values.workerPool.protectBusyPods }}
+    {{- if include "ate-ci-runner.needsKubeAPI" . }}
     - toEntities:
         - kube-apiserver
       toPorts:

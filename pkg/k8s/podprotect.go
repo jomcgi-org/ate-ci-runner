@@ -3,18 +3,13 @@ package k8s
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
-	"time"
 )
 
 const (
@@ -62,47 +57,13 @@ func NewPodProtector(cfg PodProtectorConfig) (*PodProtector, error) {
 	if ns == "" || pool == "" {
 		return nil, errors.New("pod protector requires non-empty namespace and pool name")
 	}
-	baseURL := strings.TrimRight(strings.TrimSpace(cfg.APIBaseURL), "/")
-	if baseURL == "" {
-		host := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST"))
-		port := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_PORT"))
-		if host != "" {
-			if port == "" {
-				port = "443"
-			}
-			baseURL = "https://" + net.JoinHostPort(host, port)
-		} else {
-			baseURL = "https://kubernetes.default.svc:443"
-		}
-	}
-
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-		if caPath := strings.TrimSpace(cfg.CAFile); caPath != "" {
-			pemBytes, err := os.ReadFile(caPath)
-			if err != nil {
-				return nil, fmt.Errorf("read k8s CA file %q: %w", caPath, err)
-			}
-			poolCAs := x509.NewCertPool()
-			if !poolCAs.AppendCertsFromPEM(pemBytes) {
-				return nil, fmt.Errorf("parse k8s CA file %q: no valid PEM certificates", caPath)
-			}
-			tlsCfg.RootCAs = poolCAs
-		}
-		httpClient = &http.Client{
-			Timeout: 10 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig:     tlsCfg,
-				MaxIdleConns:        4,
-				IdleConnTimeout:     60 * time.Second,
-				TLSHandshakeTimeout: 5 * time.Second,
-			},
-		}
+	httpClient, err := newHTTPClient(cfg.HTTPClient, cfg.CAFile)
+	if err != nil {
+		return nil, err
 	}
 
 	return &PodProtector{
-		apiBaseURL: baseURL,
+		apiBaseURL: resolveAPIBaseURL(cfg.APIBaseURL),
 		namespace:  ns,
 		poolName:   pool,
 		tokenFile:  strings.TrimSpace(cfg.TokenFile),
@@ -128,7 +89,7 @@ type podMetadata struct {
 // controller.kubernetes.io/pod-deletion-cost to "1" on pods present in busyPods
 // and "0" on idle pods, skipping pods that already carry the desired annotation.
 func (p *PodProtector) ProtectBusyWorkers(ctx context.Context, busyPods map[string]struct{}) error {
-	token, err := p.readToken()
+	token, err := readToken(p.tokenFile)
 	if err != nil {
 		return err
 	}
@@ -156,21 +117,6 @@ func (p *PodProtector) ProtectBusyWorkers(ctx context.Context, busyPods map[stri
 		}
 	}
 	return errors.Join(errs...)
-}
-
-func (p *PodProtector) readToken() (string, error) {
-	if p.tokenFile == "" {
-		return "", nil
-	}
-	b, err := os.ReadFile(p.tokenFile)
-	if err != nil {
-		return "", fmt.Errorf("read k8s service account token %q: %w", p.tokenFile, err)
-	}
-	tok := strings.TrimSpace(string(b))
-	if tok == "" {
-		return "", fmt.Errorf("k8s service account token file %q is empty", p.tokenFile)
-	}
-	return tok, nil
 }
 
 func (p *PodProtector) listWorkerPods(ctx context.Context, token string) ([]podItem, error) {

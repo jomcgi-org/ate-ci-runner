@@ -2,6 +2,11 @@
 {{- if and .Values.seedRefresh.registryPullSecret .Values.seedRefresh.registryAuthInitContainer }}
 {{- fail "set only one of seedRefresh.registryPullSecret or seedRefresh.registryAuthInitContainer" }}
 {{- end }}
+{{- range $k, $v := .Values.seedRefresh.warmEnv }}
+{{- if not (kindIs "string" $v) }}
+{{- fail (printf "seedRefresh.warmEnv.%s must be a string (quote the value)" $k) }}
+{{- end }}
+{{- end }}
 {{- $hasRegistryAuth := or (not (empty .Values.seedRefresh.registryPullSecret)) (not (empty .Values.seedRefresh.registryAuthInitContainer)) -}}
 {{- if .Values.seedRefresh.createServiceAccount }}
 apiVersion: v1
@@ -120,6 +125,14 @@ spec:
                 {{- end }}
                 {{- range $k := keys .Values.seedRefresh.containerEnv | sortAlpha }}
                 - {{ printf "--env=%s=%s" $k (index $.Values.seedRefresh.containerEnv $k) | quote }}
+                {{- end }}
+                {{- /* Passed as env, not agent flags, so they also reach a custom containerCommand
+                and values may contain commas (--command is comma-separated). */}}
+                {{- with .Values.seedRefresh.warmEnv }}
+                - {{ printf "--env=AGENT_WARM_ENV=%s" (toJson .) | quote }}
+                {{- end }}
+                {{- if .Values.seedRefresh.sanitizeEnv }}
+                - --env=AGENT_SANITIZE_ENV=true
                 {{- end }}
                 {{- range $k := keys .Values.seedRefresh.durableDirs | sortAlpha }}
                 - {{ printf "--durable-dir=%s=%s" $k (index $.Values.seedRefresh.durableDirs $k) | quote }}

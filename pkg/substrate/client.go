@@ -549,6 +549,22 @@ func (c *Client) DeleteRunner(ctx context.Context, actorName, uid string) error 
 	return nil
 }
 
+// IsActiveActor reports whether an actor is neither exited (CRASHED/SUSPENDED) nor being
+// deleted. A new actor without a reported state counts as active.
+func IsActiveActor(actor *ateapi.Actor) bool {
+	if actor.GetMetadata().GetDeleteTime() != nil {
+		return false
+	}
+	switch actor.GetStatus().GetState() {
+	case ateapi.ActorState_ACTOR_STATE_CRASHED,
+		ateapi.ActorState_ACTOR_STATE_SUSPENDED,
+		ateapi.ActorState_ACTOR_STATE_DELETING:
+		return false
+	default:
+		return true
+	}
+}
+
 // ListActiveRunners returns runner actors matching ActorPrefix split into active
 // (RESUMING/RUNNING/SUSPENDING) and exited (CRASHED/SUSPENDED/DELETING), a count
 // of active non-runner actors in the same atespace (such as tagRefresh
@@ -625,8 +641,7 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 			SourceTag:  actor.GetSourceTag().GetName(),
 			CreateTime: meta.GetCreateTime().AsTime(),
 		}
-		if state == ateapi.ActorState_ACTOR_STATE_CRASHED ||
-			state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+		if !IsActiveActor(actor) {
 			res.Exited = append(res.Exited, info)
 			continue
 		}

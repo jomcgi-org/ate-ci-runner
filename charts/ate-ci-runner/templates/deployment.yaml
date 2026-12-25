@@ -119,6 +119,18 @@ spec:
             {{- end }}
             {{- if .Values.workerPool.protectBusyPods }}
             - --protect-busy-pods=true
+            {{- end }}
+            {{- if include "ate-ci-runner.triggerEnabled" . }}
+            - {{ printf "--trigger-addr=%s" .Values.trigger.addr | quote }}
+            - {{ printf "--trigger-namespace=%s" .Release.Namespace | quote }}
+            {{- if .Values.tagRefresh.enabled }}
+            - {{ printf "--trigger-tag-refresh-cronjob=%s" (include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "tag-refresh")) | quote }}
+            {{- end }}
+            {{- if .Values.seedRefresh.enabled }}
+            - {{ printf "--trigger-seed-refresh-cronjob=%s" (include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "refresh")) | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if include "ate-ci-runner.needsKubeAPI" . }}
             - --k8s-token-file=/var/run/k8s/token
             - --k8s-ca-file=/var/run/k8s/ca.crt
             {{- end }}
@@ -167,7 +179,7 @@ spec:
             - name: router-ca
               mountPath: /var/run/router-ca
               readOnly: true
-            {{- if .Values.workerPool.protectBusyPods }}
+            {{- if include "ate-ci-runner.needsKubeAPI" . }}
             - name: k8s-api-token
               mountPath: /var/run/k8s
               readOnly: true
@@ -203,7 +215,7 @@ spec:
                     matchLabels:
                       podcert.ate.dev/canarying: live
                   path: trust-bundle.pem
-        {{- if .Values.workerPool.protectBusyPods }}
+        {{- if include "ate-ci-runner.needsKubeAPI" . }}
         - name: k8s-api-token
           projected:
             sources:
