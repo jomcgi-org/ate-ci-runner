@@ -4,6 +4,24 @@
     "config:recommended",
     "helpers:pinGitHubActionDigests"
   ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "GitHub Actions runner in the seed base image. Update the two SHA-256 checksums by hand; the image build fails until they match.",
+      "managerFilePatterns": ["/^seed/base\\.Dockerfile$/"],
+      "matchStrings": ["ARG ACTIONS_RUNNER_VERSION=(?<currentValue>\\S+)"],
+      "depNameTemplate": "actions/runner",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Digest-pinned QEMU and BuildKit images of the base image build.",
+      "managerFilePatterns": ["/^\\.github/workflows/release\\.yml$/"],
+      "matchStrings": ["image[:=]\\s*(?<depName>(?:docker\\.io/)?(?:tonistiigi/binfmt|moby/buildkit)):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker"
+    }
+  ],
   "packageRules": [
     {
       "matchManagers": ["gomod"],
