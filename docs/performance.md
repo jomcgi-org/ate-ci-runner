@@ -88,6 +88,8 @@ When `tagRefresh` promotes a new verified tag, replacing every standby runner at
 
 - `tagRefresh` creates a staging tag, verifies `/healthz` on a temporary restore actor, and promotes the public `TagPrefix` tag only after verification passes.
 - The controller's background reaper recycles **at most one** stale idle standby runner per `reapInterval` (skipping while any spawn or delete is in flight), letting the local node snapshot cache warm incrementally without stalling active PR bursts.
+- When idle standbys fill every `runners.max` slot and a maintenance or verify actor needs one, the reaper deletes the oldest idle standby, at most one per `reapInterval`, and refills the slot after the actor exits. It never deletes busy runners.
+- When an active actor runs under another sandbox runtime than the newest tag (for example after a gVisor upgrade), `tagRefresh` refreshes even if the revision is unchanged or the pool is busy. Until then, runners restore only the root filesystem, not memory. Verification rejects a staging tag whose restored actor reports a different sandbox runtime.
 
 ### Node disk pressure and cache eviction
 

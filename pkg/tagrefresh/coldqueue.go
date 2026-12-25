@@ -15,8 +15,9 @@ import (
 // checkColdQueue returns a non-empty skip reason while the runner pool is busy, so a
 // maintenance actor does not compete with queued CI jobs for worker slots and disk I/O.
 // A missing or MaxTagAge-old newestTag bypasses the gate, so sustained CI load cannot
-// starve tag freshness.
-func (r *Reconciler) checkColdQueue(ctx context.Context, newestTag *ateapi.Tag, now time.Time) (string, error) {
+// starve tag freshness. So does runtimeDrifted: every runner cold-boots until a tag that
+// matches the workers' sandbox runtime is promoted.
+func (r *Reconciler) checkColdQueue(ctx context.Context, newestTag *ateapi.Tag, runtimeDrifted bool, now time.Time) (string, error) {
 	localActive, err := r.countActiveRunners(ctx)
 	if err != nil {
 		return "", fmt.Errorf("list actors for cold-queue gate: %w", err)
@@ -44,6 +45,11 @@ func (r *Reconciler) checkColdQueue(ctx context.Context, newestTag *ateapi.Tag, 
 	attrs = append(attrs, slog.Duration("tag_age", tagAge))
 	if r.cfg.MaxTagAge > 0 && tagAge >= r.cfg.MaxTagAge {
 		r.logger.Info("runner pool busy but newest ready tag is stale; refreshing anyway", attrs...)
+		return "", nil
+	}
+
+	if runtimeDrifted {
+		r.logger.Info("runner pool busy but newest ready tag has a drifted sandbox runtime; refreshing anyway", attrs...)
 		return "", nil
 	}
 

@@ -843,13 +843,13 @@ func TestControllerRecycleRespectsCapacityAndDeleteFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Maintenance actor occupies the only slot while gen=5 is promoted.
-		rt.mu.Lock()
-		rt.extActive = 1
-		rt.sourceTag = "bazel-rbe-t-5-bbbb-2"
-		rt.mu.Unlock()
+		// Maintenance actor occupies the only slot while gen=5 is promoted. Reap would yield
+		// the runner to it, so call the recycler directly.
+		ctrl.mu.Lock()
+		ctrl.externalActive = 1
+		ctrl.mu.Unlock()
 
-		ctrl.Reap(context.Background())
+		ctrl.recycleStaleIdleRunner(context.Background(), "bazel-rbe-t-5-bbbb-2")
 		if len(rt.deleted) != 0 {
 			t.Fatalf("must not recycle sole warm runner while external actor prevents replenishment, deleted=%v", rt.deleted)
 		}
@@ -900,6 +900,190 @@ func TestControllerRecycleRespectsCapacityAndDeleteFailures(t *testing.T) {
 			t.Fatalf("expected r1 retried then r2 recycled, got %v", rt.deleted)
 		}
 	})
+}
+
+func TestControllerYieldsIdleRunnerToExternalActor(t *testing.T) {
+	now := time.Now()
+	rec := func(state runnerState, age time.Duration) *runnerRecord {
+		return &runnerRecord{state: state, sourceTag: "t-old", createdAt: now.Add(-age)}
+	}
+	edge := func(age time.Duration) *runnerRecord {
+		r := rec(stateIdle, age)
+		r.edgeDriven = true
+		return r
+	}
+	tests := []struct {
+		name     string
+		runners  map[string]*runnerRecord
+		max      int
+		external int
+		assigned int
+		noDemand bool
+		want     string // evicted runner; empty = none
+	}{
+		{
+			name: "evicts the oldest idle runner",
+			runners: map[string]*runnerRecord{
+				"r-busy": rec(stateBusy, 9*time.Minute), "r-a": rec(stateIdle, time.Minute),
+				"r-b": rec(stateIdle, 3*time.Minute), "r-c": rec(stateIdle, 2*time.Minute),
+			},
+			max: 4, external: 1, assigned: 1, want: "r-b",
+		},
+		{
+			name:    "breaks age ties by name",
+			runners: map[string]*runnerRecord{"r-b": rec(stateIdle, time.Minute), "r-a": rec(stateIdle, time.Minute)},
+			max:     2, external: 1, want: "r-a",
+		},
+		{
+			name:    "skips an older edge-driven runner",
+			runners: map[string]*runnerRecord{"r-edge": edge(5 * time.Minute), "r-level": rec(stateIdle, time.Minute)},
+			max:     2, external: 1, want: "r-level",
+		},
+		{
+			name:    "never evicts edge-driven runners",
+			runners: map[string]*runnerRecord{"r-1": edge(2 * time.Minute), "r-2": edge(time.Minute)},
+			max:     2, external: 1,
+		},
+		{
+			name:    "never evicts busy runners",
+			runners: map[string]*runnerRecord{"r-1": rec(stateBusy, 2*time.Minute), "r-2": rec(stateBusy, time.Minute)},
+			max:     2, external: 1, assigned: 2,
+		},
+		{
+			name:    "waits for a runner in creation",
+			runners: map[string]*runnerRecord{"r-1": rec(stateIdle, 2*time.Minute), "r-2": rec(stateCreating, time.Minute)},
+			max:     2, external: 1,
+		},
+		{
+			name:    "waits for a pending delete",
+			runners: map[string]*runnerRecord{"r-1": rec(stateIdle, 2*time.Minute), "r-2": rec(stateIdle, time.Minute), "r-3": rec(stateDeleting, time.Minute)},
+			max:     2, external: 1,
+		},
+		{
+			name:    "waits for assigned jobs to start",
+			runners: map[string]*runnerRecord{"r-1": rec(stateBusy, 2*time.Minute), "r-2": rec(stateIdle, time.Minute)},
+			max:     2, external: 1, assigned: 2,
+		},
+		{
+			name:    "keeps runners within the effective maximum",
+			runners: map[string]*runnerRecord{"r-1": rec(stateIdle, 2*time.Minute), "r-2": rec(stateIdle, time.Minute)},
+			max:     3, external: 1,
+		},
+		{
+			name:    "keeps runners without an external actor",
+			runners: map[string]*runnerRecord{"r-1": rec(stateIdle, 2*time.Minute), "r-2": rec(stateIdle, time.Minute)},
+			max:     1,
+		},
+		{
+			name:    "keeps runners without level demand",
+			runners: map[string]*runnerRecord{"r-1": rec(stateIdle, 2*time.Minute), "r-2": rec(stateIdle, time.Minute)},
+			max:     2, external: 1, noDemand: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &fakeRuntime{}
+			ctrl := New(Config{MaxRunners: tc.max, ActorPrefix: "r-"}, &fakeProvider{}, rt, nil, nil)
+			ctrl.runners = maps.Clone(tc.runners)
+			ctrl.externalActive = tc.external
+			ctrl.levelAssignedJobs = tc.assigned
+			ctrl.hasLevelDemand = !tc.noDemand
+
+			if got := ctrl.yieldIdleRunnerForExternal(t.Context()); got != (tc.want != "") {
+				t.Errorf("yielded = %v, want eviction %q", got, tc.want)
+			}
+			wantRunners := maps.Clone(tc.runners)
+			if tc.want == "" {
+				if len(rt.deleted) != 0 {
+					t.Errorf("deleted = %v, want none", rt.deleted)
+				}
+			} else {
+				delete(wantRunners, tc.want)
+				if len(rt.deleted) != 1 || rt.deleted[0] != tc.want {
+					t.Errorf("deleted = %v, want [%s]", rt.deleted, tc.want)
+				}
+			}
+			if !maps.Equal(ctrl.runners, wantRunners) {
+				t.Errorf("tracked runners = %v, want %v", ctrl.runners, wantRunners)
+			}
+		})
+	}
+}
+
+// newIdleStandbys returns a controller whose min = max runners are all idle, oldest first.
+func newIdleStandbys(t *testing.T, rt *fakeRuntime, metrics *Metrics, n int) (*Controller, []string) {
+	t.Helper()
+	ctrl := New(Config{MinRunners: n, MaxRunners: n, ActorPrefix: "r-"}, &fakeProvider{}, rt, metrics, nil)
+	zero := 0
+	if err := ctrl.HandleEvent(t.Context(), provider.Event{AssignedJobs: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	names := append([]string(nil), rt.spawned...)
+	if len(names) != n {
+		t.Fatalf("spawned %d standbys, want %d", len(names), n)
+	}
+	for i, name := range names {
+		ctrl.runners[name].createdAt = time.Now().Add(time.Duration(i-n) * time.Minute)
+	}
+	return ctrl, names
+}
+
+func TestControllerReapYieldsThenRefillsWithoutDoubleChurn(t *testing.T) {
+	rt := &fakeRuntime{seed: "gs-1", sourceTag: "t-1", trackActive: true}
+	metrics := NewMetrics("ns", "pool")
+	ctrl, names := newIdleStandbys(t, rt, metrics, 3)
+
+	// A maintenance actor waits for a slot while all standbys are also stale.
+	rt.extActive = 1
+	rt.sourceTag = "t-2"
+	ctrl.Reap(t.Context())
+	if len(rt.deleted) != 1 || rt.deleted[0] != names[0] {
+		t.Fatalf("deleted = %v, want only the oldest standby %s", rt.deleted, names[0])
+	}
+	if ctrl.activeCount() != 2 || len(rt.spawned) != 3 {
+		t.Fatalf("active=%d spawned=%d, want the yielded slot to stay free", ctrl.activeCount(), len(rt.spawned))
+	}
+	if got := gatherCounter(t, metrics, "ate_ci_runner_recycled_actors_total"); got != 0 {
+		t.Fatalf("recycled_actors_total = %v, want 0", got)
+	}
+
+	// The slot is free, so later sweeps yield nothing more. Fresh standbys rule out recycling.
+	rt.sourceTag = "t-1"
+	ctrl.Reap(t.Context())
+	if len(rt.deleted) != 1 {
+		t.Fatalf("second sweep deleted more runners: %v", rt.deleted)
+	}
+
+	// The slot is refilled once the external actor is gone.
+	rt.extActive = 0
+	ctrl.Reap(t.Context())
+	if ctrl.activeCount() != 3 {
+		t.Fatalf("active = %d after the external actor exited, want 3", ctrl.activeCount())
+	}
+}
+
+func TestControllerYieldDeleteFailureRetriesOnReap(t *testing.T) {
+	rt := &fakeRuntime{seed: "gs-1", sourceTag: "t-1", trackActive: true}
+	ctrl, names := newIdleStandbys(t, rt, nil, 3)
+	rt.extActive = 1
+	rt.deleteErr = status.Error(codes.DeadlineExceeded, "delete timeout")
+
+	for sweep := range 2 {
+		ctrl.Reap(t.Context())
+		want := map[runnerState]int{stateDeleting: 1, stateIdle: 2}
+		if got := stateCounts(ctrl); !maps.Equal(got, want) {
+			t.Fatalf("sweep %d: states = %v, want %v", sweep, got, want)
+		}
+		if ctrl.runners[names[0]].state != stateDeleting {
+			t.Fatalf("sweep %d: oldest standby is not in stateDeleting", sweep)
+		}
+	}
+
+	rt.deleteErr = nil
+	ctrl.Reap(t.Context())
+	if len(rt.deleted) != 1 || rt.deleted[0] != names[0] || ctrl.activeCount() != 2 {
+		t.Fatalf("deleted=%v active=%d, want only %s deleted", rt.deleted, ctrl.activeCount(), names[0])
+	}
 }
 
 func (r *fakeRuntime) spawnedCount() int {

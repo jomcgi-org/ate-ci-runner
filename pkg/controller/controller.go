@@ -655,8 +655,8 @@ func (c *Controller) startRunner(ctx context.Context, name string) error {
 
 // Reap deletes exited/crashed actors (never killing actors that were still starting when the
 // sweep began), retries failed deletions, adopts running actors after controller restart, prunes
-// vanished runners that were ready before the sweep began, and retries unsatisfied
-// level-triggered demand.
+// vanished runners that were ready before the sweep began, yields an idle runner's slot to a
+// waiting external actor, and retries unsatisfied level-triggered demand.
 func (c *Controller) Reap(ctx context.Context) {
 	sweepStart := time.Now()
 	reapCtx, reapCancel := context.WithTimeout(ctx, 15*time.Second)
@@ -768,9 +768,13 @@ func (c *Controller) Reap(ctx context.Context) {
 	c.publishMetricsLocked()
 	c.mu.Unlock()
 
+	yielded := c.yieldIdleRunnerForExternal(reapCtx)
+
 	if seed, err := c.runtime.ActiveSeed(reapCtx); err == nil {
 		c.metrics.SetWarmTagTimestamp(seed.TagCreateTime)
-		c.recycleStaleIdleRunner(reapCtx, seed.SourceTag)
+		if !yielded {
+			c.recycleStaleIdleRunner(reapCtx, seed.SourceTag)
+		}
 	}
 
 	// Retry unsatisfied level-triggered demand in case HPA added worker capacity
@@ -778,6 +782,75 @@ func (c *Controller) Reap(ctx context.Context) {
 	if err := c.retryLevelDemand(ctx); err != nil {
 		c.logger.Warn("reap retry demand failed", slog.String("error", err.Error()))
 	}
+}
+
+// yieldIdleRunnerForExternal deletes at most one idle level-triggered runner when the tracked
+// runners exceed the capacity left by external actors (such as tag-refresh maintenance).
+// Without it, idle standbys that already fill every slot starve an external actor that waits
+// for a worker. Busy, adopted, and edge-driven runners are never touched, and nothing is
+// deleted while a spawn or delete is in flight or while acquired jobs have not yet reported
+// JobStarted. It reports whether it attempted an eviction. A failed delete stays in
+// stateDeleting, so the next Reap retries it.
+func (c *Controller) yieldIdleRunnerForExternal(ctx context.Context) bool {
+	c.mu.Lock()
+	if !c.hasLevelDemand || c.externalActive <= 0 {
+		c.mu.Unlock()
+		return false
+	}
+	busyCount := 0
+	var candidateName string
+	var candidate *runnerRecord
+	for name, rec := range c.runners {
+		switch rec.state {
+		case stateCreating, stateDeleting:
+			c.mu.Unlock()
+			return false
+		case stateBusy:
+			busyCount++
+		case stateIdle:
+			if rec.edgeDriven {
+				continue
+			}
+			if candidate == nil || rec.createdAt.Before(candidate.createdAt) ||
+				(rec.createdAt.Equal(candidate.createdAt) && name < candidateName) {
+				candidateName = name
+				candidate = rec
+			}
+		}
+	}
+	current := c.nonDeletingCountLocked()
+	effectiveMax := c.effectiveMaxRunnersLocked()
+	if candidate == nil || busyCount < c.levelAssignedJobs || current <= effectiveMax {
+		c.mu.Unlock()
+		return false
+	}
+
+	externalActive := c.externalActive
+	uid := candidate.uid
+	candidate.state = stateDeleting
+	c.publishMetricsLocked()
+	c.mu.Unlock()
+
+	c.logger.Info("yielding idle runner for external actor",
+		slog.String("runner", candidateName),
+		slog.Int("external_active", externalActive),
+		slog.Int("effective_max", effectiveMax),
+		slog.Int("current", current),
+	)
+
+	if err := c.runtime.DeleteRunner(ctx, candidateName, uid); err != nil {
+		c.logger.Warn("yield idle runner delete failed; will retry on reap",
+			slog.String("runner", candidateName),
+			slog.String("error", err.Error()),
+		)
+		return true
+	}
+
+	c.mu.Lock()
+	delete(c.runners, candidateName)
+	c.publishMetricsLocked()
+	c.mu.Unlock()
+	return true
 }
 
 // recycleStaleIdleRunner lazily recycles at most one idle level-triggered runner

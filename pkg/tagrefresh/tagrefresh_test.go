@@ -46,10 +46,13 @@ type fakeControl struct {
 	resumeCalls          int
 	resumeErrFn          func(actorName string, call int) error
 	createTagErrFn       func(name string) error
-	createTagLostFn      func(tag *ateapi.Tag) error     // called after the tag is stored; an error hides the success
-	createActorLostFn    func(actor *ateapi.Actor) error // called after the actor is stored; an error hides the success
-	deletedTagUIDs       map[string]string               // UID precondition of each tag delete
-	events               []string                        // tag creates, tag deletes, and actor deletes in call order
+	createTagLostFn      func(tag *ateapi.Tag) error                            // called after the tag is stored; an error hides the success
+	createActorLostFn    func(actor *ateapi.Actor) error                        // called after the actor is stored; an error hides the success
+	deletedTagUIDs       map[string]string                                      // UID precondition of each tag delete
+	tagRuntime           *ateapi.ActorSandboxRuntime                            // recorded on the snapshot of each created tag
+	actorRuntimeFn       func(name string) (*ateapi.ActorSandboxRuntime, error) // assignment runtime that GetActor reports
+	listActorsErr        error
+	events               []string // tag creates, tag deletes, and actor deletes in call order
 }
 
 func newFakeControl() *fakeControl {
@@ -132,6 +135,7 @@ func (f *fakeControl) CreateTag(_ context.Context, req *ateapi.CreateTagRequest)
 			ActorTemplateUid: tplUID,
 			Snapshot: &ateapi.Snapshot{
 				DurableSnapshot: &ateapi.SnapshotStorage{State: state},
+				SandboxRuntime:  f.tagRuntime,
 			},
 		},
 	}
@@ -158,6 +162,9 @@ func (f *fakeControl) DeleteTag(_ context.Context, req *ateapi.DeleteTagRequest)
 func (f *fakeControl) ListActors(_ context.Context, _ *ateapi.ListActorsRequest) (*ateapi.ListActorsResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listActorsErr != nil {
+		return nil, f.listActorsErr
+	}
 	out := make([]*ateapi.Actor, 0, len(f.actors))
 	for _, a := range f.actors {
 		out = append(out, a)
@@ -236,6 +243,16 @@ func (f *fakeControl) GetActor(_ context.Context, req *ateapi.GetActorRequest) (
 				},
 			},
 		}
+	}
+	if f.actorRuntimeFn != nil {
+		rt, err := f.actorRuntimeFn(name)
+		if err != nil {
+			return nil, err
+		}
+		return &ateapi.Actor{
+			Metadata: actor.GetMetadata(),
+			Status:   &ateapi.ActorStatus{WorkerAssignment: &ateapi.WorkerAssignment{SandboxRuntime: rt}},
+		}, nil
 	}
 	return actor, nil
 }
@@ -1266,5 +1283,36 @@ func TestPruneSweepsOrphanedStagingTags(t *testing.T) {
 	slices.Sort(res.PrunedTags)
 	if want := []string{orphanCompleted, orphanPending}; !slices.Equal(res.PrunedTags, want) {
 		t.Fatalf("pruned %v, want %v", res.PrunedTags, want)
+	}
+}
+
+func TestDetectRuntimeDriftActorScope(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name, template, source string
+		created                *timestamppb.Timestamp
+		want                   bool
+	}{
+		{"other release", "other", "older", timestamppb.New(now.Add(time.Second)), false},
+		{"pre-upgrade job", "active", "older", timestamppb.New(now.Add(-time.Second)), false},
+		{"same timestamp", "active", "older", timestamppb.New(now), false},
+		{"unknown creation time", "active", "older", nil, false},
+		{"new job before tag adoption", "active", "older", timestamppb.New(now.Add(time.Second)), true},
+		{"direct restore without timestamp", "other", "newest", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tag := testTag("newest", "tpl", now, ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED)
+			tag.Status.Snapshot.SandboxRuntime = sandboxRT("gvisor", "v1")
+			actor := assignedActor("job", ateapi.ActorState_ACTOR_STATE_RUNNING, sandboxRT("gvisor", "v2"))
+			actor.Metadata.CreateTime = tc.created
+			actor.SourceTag = &ateapi.ObjectRef{Name: tc.source}
+			actor.ActorTemplate = &ateapi.ObjectRef{Name: tc.template}
+			fake := newFakeControl()
+			fake.actors["job"] = actor
+			rec := &Reconciler{cfg: DefaultConfig(), control: ateapi.NewControlClient(startFakeControl(t, fake))}
+			if got, _, _ := rec.detectRuntimeDrift(t.Context(), "active", tag); got != tc.want {
+				t.Errorf("drift = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
