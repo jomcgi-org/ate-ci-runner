@@ -46,7 +46,10 @@ type fakeControl struct {
 	resumeCalls          int
 	resumeErrFn          func(actorName string, call int) error
 	createTagErrFn       func(name string) error
-	events               []string // tag creates, tag deletes, and actor deletes in call order
+	createTagLostFn      func(tag *ateapi.Tag) error     // called after the tag is stored; an error hides the success
+	createActorLostFn    func(actor *ateapi.Actor) error // called after the actor is stored; an error hides the success
+	deletedTagUIDs       map[string]string               // UID precondition of each tag delete
+	events               []string                        // tag creates, tag deletes, and actor deletes in call order
 }
 
 func newFakeControl() *fakeControl {
@@ -55,6 +58,7 @@ func newFakeControl() *fakeControl {
 		actors:         make(map[string]*ateapi.Actor),
 		egressPolicies: make(map[string]*ateapi.EgressPolicy),
 		getTagCalls:    make(map[string]int),
+		deletedTagUIDs: make(map[string]string),
 		getActorCalls:  make(map[string]int),
 	}
 }
@@ -80,7 +84,10 @@ func (f *fakeControl) GetTag(_ context.Context, req *ateapi.GetTagRequest) (*ate
 	defer f.mu.Unlock()
 	name := req.GetTag().GetName()
 	f.getTagCalls[name]++
-	tag := f.tags[name]
+	tag, ok := f.tags[name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "tag not found")
+	}
 	if f.getTagCalls[name] >= f.tagCompleteAfter {
 		tag.Status.Snapshot.DurableSnapshot.State = ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
 	}
@@ -129,6 +136,11 @@ func (f *fakeControl) CreateTag(_ context.Context, req *ateapi.CreateTagRequest)
 		},
 	}
 	f.tags[name] = tag
+	if f.createTagLostFn != nil {
+		if err := f.createTagLostFn(tag); err != nil {
+			return nil, err
+		}
+	}
 	return tag, nil
 }
 
@@ -137,6 +149,7 @@ func (f *fakeControl) DeleteTag(_ context.Context, req *ateapi.DeleteTagRequest)
 	defer f.mu.Unlock()
 	name := req.GetTag().GetName()
 	f.deletedTags = append(f.deletedTags, name)
+	f.deletedTagUIDs[name] = req.GetOptions().GetUid()
 	f.events = append(f.events, "delete-tag "+name)
 	delete(f.tags, name)
 	return &ateapi.Tag{}, nil
@@ -168,6 +181,11 @@ func (f *fakeControl) CreateActor(_ context.Context, req *ateapi.CreateActorRequ
 	}
 	f.actors[name] = stored
 	f.createdActors = append(f.createdActors, stored)
+	if f.createActorLostFn != nil {
+		if err := f.createActorLostFn(stored); err != nil {
+			return nil, err
+		}
+	}
 	return stored, nil
 }
 
@@ -880,7 +898,6 @@ func TestFormatStagingTagName(t *testing.T) {
 	for prefix, want := range map[string]string{
 		"ci-runner-t-":     "stg-ci-runner-t-3-abcdef012345-1797978000",
 		" CI-Runner-T- ":   "stg-ci-runner-t-3-abcdef012345-1797978000",
-		"stg-ci-runner-t-": "vfy-stg-ci-runner-t-3-abcdef012345-1797978000",
 		"vfy-ci-runner-t-": "stg-vfy-ci-runner-t-3-abcdef012345-1797978000",
 	} {
 		if got, err := FormatStagingTagName(prefix, 3, rev, now); err != nil || got != want {
@@ -888,13 +905,12 @@ func TestFormatStagingTagName(t *testing.T) {
 		}
 	}
 
-	prefixes := []string{"s", "st", "stg", "stg-", "stg-stg-", "sta-", "v", "vfy", "vfy-", "vfy-stg-", "t", "ci-t"}
+	prefixes := []string{"sta-", "stgx", "v", "vfy", "vfy-", "vfy-stg-", "t", "ci-t"}
 	// Every length up to the longest prefix that FormatTagName accepts for generation 1.
 	for n := 1; n <= maxTagNameLen-len("1-abcdef012345-1797978000"); n++ {
 		prefixes = append(prefixes,
 			strings.Repeat("a", n),
 			strings.Repeat("a-", n)[:n],
-			("stg-" + strings.Repeat("b", n))[:n],
 			("vfy-" + strings.Repeat("c", n))[:n],
 		)
 	}
@@ -908,7 +924,7 @@ func TestFormatStagingTagName(t *testing.T) {
 			if len(name) > maxTagNameLen || !dnsLabelRe.MatchString(name) {
 				t.Errorf("prefix %q: staging name %q is not a DNS-1123 label", prefix, name)
 			}
-			if strings.HasPrefix(name, prefix) {
+			if strings.HasPrefix(name, prefix) || !substrate.IsStagingTag(name) {
 				t.Errorf("staging name %q matches the public prefix %q", name, prefix)
 			}
 			if g, rev12, ts, ok := ParseTagName(StagingTagPrefix(prefix), name); !ok || g != gen || rev12 != rev[:12] || ts != now.Unix() {
@@ -924,6 +940,25 @@ func TestFormatStagingTagName(t *testing.T) {
 	for _, prefix := range []string{"", "  "} {
 		if name, err := FormatStagingTagName(prefix, 1, rev, now); err == nil {
 			t.Errorf("expected an error for empty prefix, got %q", name)
+		}
+	}
+}
+
+func TestReservedStagingPrefixIsRejected(t *testing.T) {
+	now := time.Unix(1797978000, 0).UTC()
+	for _, prefix := range []string{"stg-", "stg-ci-", "STG-ci-", " stg-ci-", "stg-stg-", "s", "st", "stg"} {
+		cfg := DefaultConfig()
+		cfg.Revision = "abcdef0123456789"
+		cfg.TagPrefix = prefix
+		cfg.AllowInsecure = true
+		if _, err := New(cfg, nil, "http://unused", nil, nil); err == nil {
+			t.Errorf("New accepted the reserved tag prefix %q", prefix)
+		}
+		if name, err := FormatTagName(prefix, 1, cfg.Revision, now); err == nil {
+			t.Errorf("FormatTagName(%q) = %q, want an error", prefix, name)
+		}
+		if name, err := FormatStagingTagName(prefix, 1, cfg.Revision, now); err == nil {
+			t.Errorf("FormatStagingTagName(%q) = %q, want an error", prefix, name)
 		}
 	}
 }
@@ -1057,16 +1092,20 @@ func TestActiveSeedNeverReturnsUnverifiedTag(t *testing.T) {
 }
 
 func TestStagingTagCreateFailureAndSkipVerify(t *testing.T) {
+	timeout := status.Error(codes.DeadlineExceeded, "promote snapshot")
 	for _, tc := range []struct {
 		name        string
 		skipVerify  bool
-		stagingErr  error
+		stagingErr  error  // the create fails and stores nothing
+		lostErr     error  // the create stores the tag, but the caller gets this error
+		owner       string // source actor of the stored tag; empty: the maintenance actor
 		wantErr     bool
-		wantDeleted int
+		wantDeleted bool
 	}{
-		// A timed-out create can leave a tag behind, so it is deleted.
-		{name: "create_timeout", stagingErr: status.Error(codes.DeadlineExceeded, "promote snapshot"), wantErr: true, wantDeleted: 1},
+		{name: "timeout_without_tag", stagingErr: timeout, wantErr: true},
+		{name: "timeout_left_own_tag", lostErr: timeout, wantErr: true, wantDeleted: true},
 		// The tag of another refresh is not ours to delete.
+		{name: "timeout_with_tag_of_another_actor", lostErr: timeout, owner: "tag-refresh-other", wantErr: true},
 		{name: "already_exists", stagingErr: status.Error(codes.AlreadyExists, "tag exists"), wantErr: true},
 		{name: "skip_verify", skipVerify: true},
 	} {
@@ -1074,10 +1113,16 @@ func TestStagingTagCreateFailureAndSkipVerify(t *testing.T) {
 			fake := newFakeControl()
 			fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", time.Now())}
 			fake.createTagErrFn = func(name string) error {
-				if strings.HasPrefix(name, "stg-") {
+				if substrate.IsStagingTag(name) {
 					return tc.stagingErr
 				}
 				return nil
+			}
+			fake.createTagLostFn = func(tag *ateapi.Tag) error {
+				if tc.owner != "" {
+					tag.SourceActor = &ateapi.ObjectRef{Name: tc.owner}
+				}
+				return tc.lostErr
 			}
 			router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/warm" {
@@ -1098,16 +1143,75 @@ func TestStagingTagCreateFailureAndSkipVerify(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("Run error = %v, want error %t", err, tc.wantErr)
 			}
-			if len(fake.deletedTags) != tc.wantDeleted {
-				t.Errorf("expected %d deleted tags, got %v", tc.wantDeleted, fake.deletedTags)
+			if tc.wantDeleted {
+				if len(fake.deletedTags) != 1 || len(fake.tags) != 0 {
+					t.Fatalf("expected the leftover staging tag deleted, deleted=%v remaining=%v", fake.deletedTags, fake.tags)
+				}
+				if name := fake.deletedTags[0]; fake.deletedTagUIDs[name] != "uid-"+name {
+					t.Errorf("tag %s deleted with UID precondition %q", name, fake.deletedTagUIDs[name])
+				}
+			} else if len(fake.deletedTags) != 0 {
+				t.Errorf("expected no deleted tags, got %v", fake.deletedTags)
 			}
 			if tc.wantErr {
-				if len(fake.createdTags) != 0 {
-					t.Errorf("no tag may be promoted, created %v", fake.createdTags)
+				for _, name := range fake.createdTags {
+					if !substrate.IsStagingTag(name) {
+						t.Errorf("no tag may be promoted, created %s", name)
+					}
 				}
 			} else if len(fake.createdTags) != 1 || fake.createdTags[0] != res.TagName {
 				t.Errorf("expected only %s created, got %v", res.TagName, fake.createdTags)
 			}
+		})
+	}
+}
+
+func TestVerifyActorCreateFailureCleanup(t *testing.T) {
+	for code, wantDeleted := range map[codes.Code]bool{
+		codes.DeadlineExceeded: true,
+		codes.Unavailable:      true,
+		codes.Aborted:          true,
+		codes.Unknown:          true,
+		codes.Internal:         true,
+		codes.AlreadyExists:    false, // the actor belongs to another caller
+		codes.InvalidArgument:  false,
+	} {
+		t.Run(code.String(), func(t *testing.T) {
+			fake := newFakeControl()
+			fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", time.Now())}
+			var verifyActor string
+			fake.createActorLostFn = func(actor *ateapi.Actor) error {
+				if name := actor.GetMetadata().GetName(); strings.HasPrefix(name, "tag-refresh-v-") {
+					verifyActor = name
+					return status.Error(code, "create actor failed")
+				}
+				return nil
+			}
+			router := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			defer router.Close()
+			cfg := DefaultConfig()
+			cfg.Revision = "abcdef0123456789"
+			cfg.PollInterval = time.Millisecond
+			cfg.AllowInsecure = true
+			rec, err := New(cfg, startFakeControl(t, fake), router.URL, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rec.Run(context.Background()); status.Code(err) != code {
+				t.Fatalf("Run error = %v, want code %s", err, code)
+			}
+			if verifyActor == "" {
+				t.Fatal("no verify actor was created")
+			}
+			actorDelete := slices.Index(fake.events, "delete-actor "+verifyActor)
+			if (actorDelete >= 0) != wantDeleted {
+				t.Errorf("verify actor deleted: %t, want %t; events %q", actorDelete >= 0, wantDeleted, fake.events)
+			}
+			tagDelete := slices.IndexFunc(fake.events, func(e string) bool { return strings.HasPrefix(e, "delete-tag stg-") })
+			if tagDelete < actorDelete {
+				t.Errorf("the staging tag must be deleted after the actor that references it: %q", fake.events)
+			}
+			assertOnlyStagingTagsCreated(t, fake, cfg.TagPrefix)
 		})
 	}
 }
@@ -1123,6 +1227,7 @@ func TestPruneSweepsOrphanedStagingTags(t *testing.T) {
 		inUse           = "stg-ci-runner-t-3-cccccccccccc-1797978003"
 		recent          = "stg-ci-runner-t-4-dddddddddddd-1797978004"
 		otherRelease    = "stg-ci-runner-t-other-1-eeeeeeeeeeee-1797978005"
+		otherTemplate   = "stg-ci-runner-t-5-ffffffffffff-1797978006"
 	)
 	now := time.Now()
 	old := now.Add(-time.Hour)
@@ -1131,10 +1236,11 @@ func TestPruneSweepsOrphanedStagingTags(t *testing.T) {
 	for _, tag := range []*ateapi.Tag{
 		testTag(public, "tpl-uid-1", old, completed),
 		testTag(orphanCompleted, "tpl-uid-1", old, completed),
-		testTag(orphanPending, "tpl-uid-retired", old, pending),
+		testTag(orphanPending, "tpl-uid-1", old, pending),
 		testTag(inUse, "tpl-uid-1", old, completed),
 		testTag(recent, "tpl-uid-1", now, completed),
 		testTag(otherRelease, "tpl-uid-1", old, completed),
+		testTag(otherTemplate, "tpl-uid-2", old, completed),
 	} {
 		fake.tags[tag.GetMetadata().GetName()] = tag
 	}

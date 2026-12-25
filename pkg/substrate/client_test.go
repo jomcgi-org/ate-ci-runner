@@ -656,3 +656,73 @@ func TestListActiveRunnersSurfacesDeletingRunnersForReap(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateTagPrefixReservesStagingPrefix(t *testing.T) {
+	conn := startFakeControl(t, &fakeControl{})
+	for prefix, wantOK := range map[string]bool{
+		"":             true,
+		"ci-":          true,
+		"ci-stg-":      true,
+		"stage-":       true,
+		"sta-":         true,
+		"stg-":         false,
+		"stg-ci-":      false,
+		"STG-ci-":      false,
+		"  Stg-ci-t- ": false,
+		// These match every staging tag, because "stg-" starts with them.
+		"s":   false,
+		"st":  false,
+		"stg": false,
+	} {
+		if err := ValidateTagPrefix(prefix); (err == nil) != wantOK {
+			t.Errorf("ValidateTagPrefix(%q) = %v, want ok %t", prefix, err, wantOK)
+		}
+		_, err := NewClient(conn, "http://unused", nil, ClientConfig{
+			Atespace:            "ci-runners",
+			TemplatePref:        "ci-runner-gs-",
+			TagPrefix:           prefix,
+			ActorPrefix:         "ci-runner-",
+			AllowInsecureRouter: true,
+		}, nil)
+		if (err == nil) != wantOK {
+			t.Errorf("NewClient with tag prefix %q: error %v, want ok %t", prefix, err, wantOK)
+		}
+	}
+}
+
+// TestActiveSeedSkipsStagingTagsForAnyPrefix bypasses the check in NewClient: even with a prefix
+// that matches staging tags, an unverified tag is not dispatched.
+func TestActiveSeedSkipsStagingTagsForAnyPrefix(t *testing.T) {
+	now := time.Now()
+	fake := &fakeControl{
+		templates: []*ateapi.ActorTemplate{{
+			Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-gs-v1", Uid: "uid-tpl-1", CreateTime: timestamppb.New(now)},
+			Status: &ateapi.ActorTemplateStatus{
+				GoldenSnapshotStatus: &ateapi.GoldenSnapshotStatus{GoldenTag: &ateapi.ObjectRef{Name: "golden-1"}},
+			},
+		}},
+		tags: []*ateapi.Tag{{
+			Metadata: &ateapi.ResourceMetadata{Name: "stg-ci-1-aaaaaaaaaaaa-1797978000", CreateTime: timestamppb.New(now)},
+			Status: &ateapi.TagStatus{
+				ActorTemplateUid: "uid-tpl-1",
+				Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED}},
+			},
+		}},
+	}
+	client, err := NewClient(startFakeControl(t, fake), "http://unused", nil, ClientConfig{
+		Atespace:            "ci-runners",
+		TemplatePref:        "ci-runner-gs-",
+		ActorPrefix:         "ci-runner-",
+		AllowInsecureRouter: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"stg-ci-", "s"} {
+		client.cfg.TagPrefix = prefix
+		seed, err := client.ActiveSeed(context.Background())
+		if err != nil || seed.TemplateName != "ci-runner-gs-v1" || seed.SourceTag != "" {
+			t.Errorf("prefix %q: ActiveSeed = %+v, %v; want the base golden snapshot", prefix, seed, err)
+		}
+	}
+}

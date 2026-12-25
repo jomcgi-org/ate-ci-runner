@@ -87,7 +87,7 @@ type Config struct {
 	WorkDir         string   // Shared directory across phases (required for split phases)
 	WorkspaceMount  string   // In-image workspace path (default "/ws")
 	CacheMount      string   // In-image toolchain cache path (default "/cache")
-	LockFiles       []string // Relative paths inside workspace hashed for Layer 2 cache key
+	LockFiles       []string // Relative paths inside workspace hashed for Layer 2 cache key; when none match, the key is the revision
 	WarmTargets     string   // Recorded in metadata & labels; exposed as WARM_TARGETS env
 	PrefetchTargets string   // Exposed as PREFETCH_TARGETS env
 	PreLayer2Cmd    string   // Optional shell hook before WarmCmd (runs in uncredentialed warm phase)
@@ -349,7 +349,7 @@ func (b *Builder) runAll(ctx context.Context, workDir string) (Result, error) {
 		return Result{}, err
 	}
 
-	lockHash, err := b.computeLockHash(wsDir)
+	lockHash, err := b.computeLockHash(wsDir, checkedOutSHA)
 	if err != nil {
 		return Result{}, err
 	}
@@ -431,7 +431,7 @@ func (b *Builder) runCheckout(ctx context.Context, workDir string) (Result, erro
 	if err := assertNoTokenInGitConfig(wsDir, gitToken); err != nil {
 		return Result{}, err
 	}
-	lockHash, err := b.computeLockHash(wsDir)
+	lockHash, err := b.computeLockHash(wsDir, checkedOutSHA)
 	if err != nil {
 		return Result{}, err
 	}
@@ -966,8 +966,10 @@ func checkGitConfigURLs(text string) error {
 	return nil
 }
 
-// computeLockHash reads lockfiles using os.OpenRoot so symlinks cannot escape wsDir.
-func (b *Builder) computeLockHash(wsDir string) (string, error) {
+// computeLockHash hashes the configured lockfiles that exist in wsDir. When there are none,
+// nothing shows whether the dependencies changed, so it hashes headSHA instead and Layer 2 is
+// rebuilt for each revision. It reads files using os.OpenRoot so symlinks cannot escape wsDir.
+func (b *Builder) computeLockHash(wsDir, headSHA string) (string, error) {
 	root, err := os.OpenRoot(wsDir)
 	if err != nil {
 		return "", fmt.Errorf("open workspace root: %w", err)
@@ -977,6 +979,7 @@ func (b *Builder) computeLockHash(wsDir string) (string, error) {
 	h := sha256.New()
 	files := append([]string(nil), b.cfg.LockFiles...)
 	sort.Strings(files)
+	hashed := 0
 	for _, rel := range files {
 		clean := filepath.Clean(rel)
 		f, err := root.Open(clean)
@@ -994,6 +997,10 @@ func (b *Builder) computeLockHash(wsDir string) (string, error) {
 		_, _ = fmt.Fprintf(h, "FILE:%s\n", clean)
 		_, _ = h.Write(data)
 		_, _ = h.Write([]byte("\n"))
+		hashed++
+	}
+	if hashed == 0 {
+		_, _ = fmt.Fprintf(h, "REV:%s\n", headSHA)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:12], nil
 }

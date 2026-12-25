@@ -30,6 +30,29 @@ const (
 	egressPolicyName  = "default"
 )
 
+// ReservedStagingTagPrefix starts the name of every tag whose restore is not verified yet. No
+// public tag prefix may overlap it, so runners are never dispatched from such a tag.
+const ReservedStagingTagPrefix = "stg-"
+
+// IsStagingTag reports whether name belongs to an unverified staging tag.
+func IsStagingTag(name string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), ReservedStagingTagPrefix)
+}
+
+// ValidateTagPrefix rejects a public tag prefix that can match a staging tag: one that starts
+// with ReservedStagingTagPrefix, or that is itself the start of it, like "s". An empty prefix is
+// valid and means that tags are not used.
+func ValidateTagPrefix(prefix string) error {
+	clean := strings.ToLower(strings.TrimSpace(prefix))
+	if clean == "" {
+		return nil
+	}
+	if IsStagingTag(clean) || strings.HasPrefix(ReservedStagingTagPrefix, clean) {
+		return fmt.Errorf("tag prefix %q overlaps %q, which is reserved for unverified staging tags", prefix, ReservedStagingTagPrefix)
+	}
+	return nil
+}
+
 // ActorInfo describes an actor observed on Agent Substrate.
 type ActorInfo struct {
 	Name       string
@@ -133,6 +156,9 @@ func NewClient(
 	}
 	if strings.TrimSpace(cfg.ActorPrefix) == "" {
 		return nil, errors.New("substrate actor prefix is required")
+	}
+	if err := ValidateTagPrefix(cfg.TagPrefix); err != nil {
+		return nil, err
 	}
 	if !cfg.AllowInsecureRouter {
 		serverName := ""
@@ -243,8 +269,8 @@ func (c *Client) listAllTags(ctx context.Context) ([]*ateapi.Tag, error) {
 //
 // TagPrefix is the promotion boundary: a tag with this prefix is dispatched as soon as it is
 // COMPLETED, because COMPLETED only means "snapshot uploaded" and Substrate has no field for
-// "restore verified". Package tagrefresh therefore verifies a staging tag, whose name never
-// matches TagPrefix, and creates the TagPrefix tag only after that check passes.
+// "restore verified". Package tagrefresh therefore verifies a staging tag, whose name starts
+// with ReservedStagingTagPrefix, and creates the TagPrefix tag only after that check passes.
 func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 	templates, err := c.listAllActorTemplates(ctx)
 	if err != nil {
@@ -315,8 +341,9 @@ func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 			for _, tag := range tags {
 				meta := tag.GetMetadata()
 				name := meta.GetName()
-				// Also excludes unverified staging tags; see the function comment.
-				if !strings.HasPrefix(name, c.cfg.TagPrefix) {
+				// NewClient rejects a TagPrefix that matches staging tags; check again here,
+				// because an unverified tag must never be dispatched.
+				if IsStagingTag(name) || !strings.HasPrefix(name, c.cfg.TagPrefix) {
 					continue
 				}
 				if meta.GetDeleteTime() != nil {
