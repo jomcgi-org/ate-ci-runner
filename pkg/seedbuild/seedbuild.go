@@ -203,8 +203,9 @@ type phaseState struct {
 
 // Builder executes Docker-free 3-layer OCI warm seed builds.
 type Builder struct {
-	cfg    Config
-	logger *slog.Logger
+	cfg             Config
+	logger          *slog.Logger
+	gitFetchBackoff []time.Duration // waits between git fetch attempts
 }
 
 // New constructs a Builder.
@@ -248,7 +249,11 @@ func New(cfg Config, logger *slog.Logger) (*Builder, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &Builder{cfg: cfg, logger: logger}, nil
+	return &Builder{
+		cfg:             cfg,
+		logger:          logger,
+		gitFetchBackoff: []time.Duration{2 * time.Second, 4 * time.Second},
+	}, nil
 }
 
 // Run executes the configured phase(s) of the 3-layer seed build pipeline.
@@ -852,9 +857,15 @@ func (b *Builder) shallowClone(ctx context.Context, wsDir, sha, token string) (s
 	if _, err := runGit(plainEnv, "remote", "add", "origin", b.cfg.GitURL); err != nil {
 		return "", err
 	}
-	if _, err := runGit(authEnv, "fetch", "--depth=1", "origin", sha); err != nil {
+	fetch := func(ref string) error {
+		return b.retryGitFetch(ctx, func() error {
+			_, err := runGit(authEnv, "fetch", "--depth=1", "origin", ref)
+			return err
+		})
+	}
+	if err := fetch(sha); err != nil {
 		// Fallback for servers that disallow fetching raw SHA directly.
-		if _, err2 := runGit(authEnv, "fetch", "--depth=1", "origin", b.cfg.GitRef); err2 != nil {
+		if err2 := fetch(b.cfg.GitRef); err2 != nil {
 			return "", err
 		}
 	}
@@ -867,6 +878,45 @@ func (b *Builder) shallowClone(ctx context.Context, wsDir, sha, token string) (s
 		return "", err
 	}
 	return actualSHA, nil
+}
+
+// retryGitFetch runs fetch until it succeeds, waiting gitFetchBackoff between attempts, so
+// a transient TLS or HTTP/2 error does not fail the seed build. It stops early when ctx
+// ends or the server refuses the requested ref.
+func (b *Builder) retryGitFetch(ctx context.Context, fetch func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := fetch()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w: %w", ctx.Err(), err)
+		}
+		if attempt >= len(b.gitFetchBackoff) || isGitRefRefusal(err) {
+			return err
+		}
+		wait := b.gitFetchBackoff[attempt]
+		b.logger.Warn("git fetch failed; retrying",
+			slog.Int("attempt", attempt+1),
+			slog.Int("max_attempts", len(b.gitFetchBackoff)+1),
+			slog.Duration("backoff", wait),
+			slog.String("error", err.Error()),
+		)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %w", ctx.Err(), err)
+		case <-time.After(wait):
+		}
+	}
+}
+
+// isGitRefRefusal reports whether the server answered that it will not serve the ref,
+// which a retry cannot change.
+func isGitRefRefusal(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "unadvertised object") ||
+		strings.Contains(msg, "not our ref") ||
+		strings.Contains(msg, "couldn't find remote ref")
 }
 
 // rewriteCleanGitConfig replaces .git/config with a minimal credential-free config (H10).
