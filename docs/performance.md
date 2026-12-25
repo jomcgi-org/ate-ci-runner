@@ -32,15 +32,17 @@ flowchart LR
 
 Measured phase averages on the same 14 GiB Bazel `ActorTemplate` (`bazel-rbe-gs-89f6da386399`) across two worker nodes:
 
-| `atelet` restore phase | Warm NVMe node (`worker-2`, `n = 60`) | Cold-cache / I/O-contended node (`worker-1`, `n = 42`) | What happens |
+| `atelet` restore phase | Warm NVMe node (`worker-2`, `n = 60`) | Cold-cache / I/O-contended node (`worker-1`, `n = 42`*) | What happens |
 |---|---:|---:|---|
 | `manifest_fetch` | 0.045s | 0.142s | Fetch snapshot manifest metadata |
 | `download` | 5.15s | 90.95s | 0s on local `/var/lib/ate/snapshot-cache` hit; full object-store download on tag rotation or cache eviction |
 | `oci_unpack` | 0.006s | 6.56s | Unpack base container rootfs layers when not cached on node |
 | `sandbox_assets` | 0.001s | 0.006s | Link sandbox runtime assets |
 | `volume_mount` | 0.000s | 0.000s | Bind-mount prepared directories |
-| `worker_restore` | 6.66s | 33.20s | gVisor memory restore + hydrating the 14 GiB `DurableDir` filesystem state |
-| **`total`** | **11.86s** | **117.85s** | End-to-end `atelet` restore time |
+| `worker_restore` | 6.66s | 33.20s (`n = 32`) | gVisor memory restore + hydrating the 14 GiB `DurableDir` filesystem state |
+| **`total`** | **11.86s** | **117.85s** | End-to-end `atelet` restore time across all attempts |
+
+\* On `worker-1`, 10 of 42 restore attempts aborted before entering `worker_restore`, so `worker_restore` is averaged over the 32 attempts that reached gVisor restore while `download` and `total` average all 42 attempts. Because of the different denominators, the conditional phase means sum to 130.86s while the unconditional `total` mean is 117.85s.
 
 Two mechanics dominate once snapshots grow past a few hundred MiB:
 
@@ -51,11 +53,34 @@ Two mechanics dominate once snapshots grow past a few hundred MiB:
 
 ### Standby pools (`runners.min`)
 
-For large snapshots, set `runners.min` to cover typical concurrent job bursts (for example `runners.min: 4`, `runners.warmWorkers: 4`, `runners.perWorker: 1`):
+For large snapshots, set `runners.min` to cover typical concurrent job bursts while leaving headroom below `runners.max` for burst jobs and `tagRefresh` maintenance actors:
+
+```yaml
+runners:
+  min: 4
+  max: 7
+  perWorker: 1
+  warmWorkers: 4
+  spawnTimeout: 300s
+
+workerPool:
+  protectBusyPods: true
+
+tagRefresh:
+  keepTags: 1
+  coldQueue:
+    enabled: true
+    # Include the 4 standby runners plus 1 active burst runner so refreshes run
+    # whenever >= 2 of 7 slots are free.
+    maxIdleRunners: 5
+    # Refresh anyway once the newest ready tag reaches 45m so sustained load
+    # cannot starve cache freshness.
+    maxTagAge: "45m"
+```
 
 - Pre-warmed actors are already restored, listening on the CI queue, and claim incoming jobs immediately (**~0s** restore wait on the critical path).
 - When a standby claims a job, the controller reserves replacement slots atomically and spawns replacements concurrently in the background (bounded by `--max-concurrent-spawns`, default `4`).
-- Enable `workerPool.protectBusyPods: true` so HPA/KEDA scale-downs evict idle worker pods before pods hosting active jobs or warm standbys.
+- `workerPool.protectBusyPods: true` ensures HPA/KEDA scale-downs evict idle worker pods before pods hosting active jobs or warm standbys.
 
 ### Tag rotation and lazy standby recycling
 
@@ -72,7 +97,7 @@ Recommended guardrails for multi-gigabyte snapshots:
 
 - **`runners.spawnTimeout: 300s`** (or above expected p99 cold-node download time) so slow cold-node restores finish instead of timing out, rolling back, and retrying in a thrashing loop.
 - **`tagRefresh.keepTags: 1`** to bound object-store and local cache retention on large snapshots while still protecting any tag referenced by a live actor.
-- **`tagRefresh.coldQueue.enabled: true`** so periodic refreshes avoid contending with peak CI concurrency (with `maxTagAge` ensuring tags never go stale during sustained load).
+- **`tagRefresh.coldQueue`** with `maxIdleRunners >= runners.min` and a non-zero `maxTagAge` (see example above) so periodic refreshes avoid contending with peak CI concurrency without deadlocking behind standby runners or starving freshness under sustained load.
 - **`tagRefresh.preflight`** checks on `ate_filesystem_available_bytes`, root filesystem free ratio, and I/O stall pressure (`container_pressure_io_stalled_seconds_total`) so maintenance checkpoints skip cleanly instead of pushing a node into disk thrashing.
 
 ## Observing spawn latency in Prometheus
