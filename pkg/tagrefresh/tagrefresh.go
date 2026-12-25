@@ -7,9 +7,11 @@
 //  2. Locate the active ready ActorTemplate matching --template-prefix.
 //  3. List COMPLETED tags matching --tag-prefix under that ActorTemplate UID.
 //     Short-circuit (<1s) if the newest ready tag already matches the target
-//     revision and does not require a periodic clean rebase.
+//     revision, does not require a periodic clean rebase, and was taken under the
+//     sandbox runtime that active actors use.
 //     With --skip-when-busy, also stop here while CI runners are active, unless the
-//     newest ready tag has reached --max-tag-age or no ready tag exists.
+//     newest ready tag has reached --max-tag-age or has a drifted sandbox runtime, or
+//     no ready tag exists.
 //  4. Spawn a dedicated, isolated maintenance actor from either the newest ready
 //     tag (incremental delta) or the base template golden snapshot (day-0 /
 //     periodic rebase), attach the maintenance EgressPolicy, and resume it.
@@ -579,7 +581,16 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		}
 	}
 
-	if !r.cfg.Force && !needsRebase && newestTag != nil && newestParsed && newestRev12 == rev12 {
+	runtimeDrifted, tagRuntime, activeRuntime := r.detectRuntimeDrift(ctx, newestTag)
+	if runtimeDrifted {
+		r.logger.Info("newest ready tag sandbox runtime differs from active workers; refreshing",
+			slog.String("tag", newestTag.GetMetadata().GetName()),
+			slog.String("tag_runtime", tagRuntime),
+			slog.String("active_runtime", activeRuntime),
+		)
+	}
+
+	if !r.cfg.Force && !needsRebase && !runtimeDrifted && newestTag != nil && newestParsed && newestRev12 == rev12 {
 		pruned, pruneErr := r.pruneTags(ctx, readyTags, staleTags, "")
 		if pruneErr != nil {
 			r.logger.Warn("tag prune failed on no-op", slog.String("error", pruneErr.Error()))
@@ -598,7 +609,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 	}
 
 	if r.cfg.SkipWhenBusy {
-		reason, err := r.checkColdQueue(ctx, newestTag, now)
+		reason, err := r.checkColdQueue(ctx, newestTag, runtimeDrifted, now)
 		if err != nil {
 			return Result{}, err
 		}
@@ -713,7 +724,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := r.waitForTagReady(ctx, newTagName); err != nil {
+	if _, err := r.waitForTagReady(ctx, newTagName); err != nil {
 		r.cleanupBrokenTag(ctx, newTagName, newTagUID, maintActor)
 		return Result{}, err
 	}
@@ -788,10 +799,11 @@ func (r *Reconciler) verifySnapshot(ctx context.Context, tplName, stagingTag str
 	if err != nil {
 		return err
 	}
-	if err := r.waitForTagReady(ctx, stagingTag); err != nil {
+	tag, err := r.waitForTagReady(ctx, stagingTag)
+	if err != nil {
 		return err
 	}
-	if err := r.verifyTagRestore(ctx, tplName, stagingTag); err != nil {
+	if err := r.verifyTagRestore(ctx, tplName, stagingTag, tag.GetStatus().GetSnapshot().GetSandboxRuntime()); err != nil {
 		return fmt.Errorf("verify restored tag %s: %w", stagingTag, err)
 	}
 	return nil
@@ -1083,23 +1095,24 @@ func (r *Reconciler) waitForActorDurableSnapshot(ctx context.Context, actorRef *
 	}
 }
 
-func (r *Reconciler) waitForTagReady(ctx context.Context, tagName string) error {
+// waitForTagReady polls until the durable snapshot of tagName is COMPLETED and returns the tag.
+func (r *Reconciler) waitForTagReady(ctx context.Context, tagName string) (*ateapi.Tag, error) {
 	deadline := time.Now().Add(r.cfg.TagWait)
 	ref := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: tagName}
 	for {
 		tag, err := r.control.GetTag(ctx, &ateapi.GetTagRequest{Tag: ref})
 		if err != nil {
-			return fmt.Errorf("get tag %s: %w", tagName, err)
+			return nil, fmt.Errorf("get tag %s: %w", tagName, err)
 		}
 		if tag.GetStatus().GetSnapshot().GetDurableSnapshot().GetState() == ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED {
-			return nil
+			return tag, nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out after %s waiting for tag %s to reach COMPLETED", r.cfg.TagWait, tagName)
+			return nil, fmt.Errorf("timed out after %s waiting for tag %s to reach COMPLETED", r.cfg.TagWait, tagName)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(r.cfg.PollInterval):
 		}
 	}
@@ -1166,10 +1179,10 @@ func (r *Reconciler) startMaintenanceActor(
 	return "", "", errors.New("resume maintenance actor: exhausted attempts")
 }
 
-func (r *Reconciler) verifyTagRestore(ctx context.Context, tplName, tagName string) error {
+func (r *Reconciler) verifyTagRestore(ctx context.Context, tplName, tagName string, tagRuntime *ateapi.ActorSandboxRuntime) error {
 	retryDelay := r.restoreRetryDelay()
 	for attempt := 1; attempt <= maxRestoreAttempts; attempt++ {
-		err, retryable := r.verifyTagRestoreOnce(ctx, tplName, tagName)
+		err, retryable := r.verifyTagRestoreOnce(ctx, tplName, tagName, tagRuntime)
 		if err == nil {
 			return nil
 		}
@@ -1192,7 +1205,7 @@ func (r *Reconciler) verifyTagRestore(ctx context.Context, tplName, tagName stri
 	return errors.New("verify tag restore: exhausted attempts")
 }
 
-func (r *Reconciler) verifyTagRestoreOnce(ctx context.Context, tplName, tagName string) (error, bool) {
+func (r *Reconciler) verifyTagRestoreOnce(ctx context.Context, tplName, tagName string, tagRuntime *ateapi.ActorSandboxRuntime) (error, bool) {
 	verifyActor := r.cfg.MaintActorPrefix + "v-" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	verifyRef := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: verifyActor}
 
@@ -1217,6 +1230,9 @@ func (r *Reconciler) verifyTagRestoreOnce(ctx context.Context, tplName, tagName 
 
 	if err := r.resumeActorWithRetry(ctx, verifyRef); err != nil {
 		return fmt.Errorf("resume verify actor %s: %w", verifyActor, err), isTransientRestoreTimeout(ctx, err)
+	}
+	if err := r.checkRestoredRuntime(ctx, verifyRef, tagRuntime); err != nil {
+		return err, false
 	}
 
 	target := r.cfg.Atespace + "/" + verifyActor

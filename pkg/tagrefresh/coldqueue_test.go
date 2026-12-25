@@ -208,7 +208,7 @@ func TestColdQueueGateCountsWholePool(t *testing.T) {
 			}
 			tag := &ateapi.Tag{Metadata: &ateapi.ResourceMetadata{Name: "t", CreateTime: timestamppb.New(now.Add(-time.Minute))}}
 
-			reason, err := rec.checkColdQueue(t.Context(), tag, now)
+			reason, err := rec.checkColdQueue(t.Context(), tag, false, now)
 			if err != nil {
 				t.Fatalf("checkColdQueue: %v", err)
 			}

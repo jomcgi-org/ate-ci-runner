@@ -46,10 +46,13 @@ type fakeControl struct {
 	resumeCalls          int
 	resumeErrFn          func(actorName string, call int) error
 	createTagErrFn       func(name string) error
-	createTagLostFn      func(tag *ateapi.Tag) error     // called after the tag is stored; an error hides the success
-	createActorLostFn    func(actor *ateapi.Actor) error // called after the actor is stored; an error hides the success
-	deletedTagUIDs       map[string]string               // UID precondition of each tag delete
-	events               []string                        // tag creates, tag deletes, and actor deletes in call order
+	createTagLostFn      func(tag *ateapi.Tag) error                            // called after the tag is stored; an error hides the success
+	createActorLostFn    func(actor *ateapi.Actor) error                        // called after the actor is stored; an error hides the success
+	deletedTagUIDs       map[string]string                                      // UID precondition of each tag delete
+	tagRuntime           *ateapi.ActorSandboxRuntime                            // recorded on the snapshot of each created tag
+	actorRuntimeFn       func(name string) (*ateapi.ActorSandboxRuntime, error) // assignment runtime that GetActor reports
+	listActorsErr        error
+	events               []string // tag creates, tag deletes, and actor deletes in call order
 }
 
 func newFakeControl() *fakeControl {
@@ -132,6 +135,7 @@ func (f *fakeControl) CreateTag(_ context.Context, req *ateapi.CreateTagRequest)
 			ActorTemplateUid: tplUID,
 			Snapshot: &ateapi.Snapshot{
 				DurableSnapshot: &ateapi.SnapshotStorage{State: state},
+				SandboxRuntime:  f.tagRuntime,
 			},
 		},
 	}
@@ -158,6 +162,9 @@ func (f *fakeControl) DeleteTag(_ context.Context, req *ateapi.DeleteTagRequest)
 func (f *fakeControl) ListActors(_ context.Context, _ *ateapi.ListActorsRequest) (*ateapi.ListActorsResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listActorsErr != nil {
+		return nil, f.listActorsErr
+	}
 	out := make([]*ateapi.Actor, 0, len(f.actors))
 	for _, a := range f.actors {
 		out = append(out, a)
@@ -236,6 +243,16 @@ func (f *fakeControl) GetActor(_ context.Context, req *ateapi.GetActorRequest) (
 				},
 			},
 		}
+	}
+	if f.actorRuntimeFn != nil {
+		rt, err := f.actorRuntimeFn(name)
+		if err != nil {
+			return nil, err
+		}
+		return &ateapi.Actor{
+			Metadata: actor.GetMetadata(),
+			Status:   &ateapi.ActorStatus{WorkerAssignment: &ateapi.WorkerAssignment{SandboxRuntime: rt}},
+		}, nil
 	}
 	return actor, nil
 }
