@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math/big"
 	"slices"
 	"strings"
 	"time"
@@ -24,11 +25,34 @@ func sandboxAttributes(rt *ateapi.ActorSandboxRuntime) map[string]string {
 	return attrs
 }
 
-// sandboxRuntimesEqual compares the class, the schema version, and the attributes in any order.
-func sandboxRuntimesEqual(a, b *ateapi.ActorSandboxRuntime) bool {
-	return a.GetSandboxClass() == b.GetSandboxClass() &&
-		a.GetVersion().GetSchemaVersion() == b.GetVersion().GetSchemaVersion() &&
-		maps.Equal(sandboxAttributes(a), sandboxAttributes(b))
+// sandboxRuntimeCompatible follows VersionedSandboxCompat. Workers may gain
+// attributes and CPU features without invalidating existing snapshots.
+func sandboxRuntimeCompatible(snapshot, worker *ateapi.ActorSandboxRuntime) bool {
+	if snapshot.GetSandboxClass() == "" || snapshot.GetSandboxClass() != worker.GetSandboxClass() ||
+		snapshot.GetVersion().GetSchemaVersion() != worker.GetVersion().GetSchemaVersion() {
+		return false
+	}
+	attrs := sandboxAttributes(worker)
+	for _, attr := range snapshot.GetVersion().GetAttributes() {
+		key, required := attr.GetKey(), attr.GetValue()
+		available, ok := attrs[key]
+		if !ok {
+			return false
+		}
+		if required == available {
+			continue
+		}
+		if key != "cpu_features" {
+			return false
+		}
+		snapMask, snapOK := new(big.Int).SetString(required, 16)
+		workerMask, workerOK := new(big.Int).SetString(available, 16)
+		if !snapOK || !workerOK || snapMask.Sign() < 0 || workerMask.Sign() < 0 ||
+			new(big.Int).AndNot(snapMask, workerMask).Sign() != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // sandboxRuntimeSummary formats rt for logs and errors, with the attributes sorted by key.
@@ -44,11 +68,9 @@ func sandboxRuntimeSummary(rt *ateapi.ActorSandboxRuntime) string {
 	return fmt.Sprintf("%s/%s{%s}", rt.GetSandboxClass(), rt.GetVersion().GetSchemaVersion(), strings.Join(pairs, ","))
 }
 
-// detectRuntimeDrift reports whether an active actor in the atespace runs under another sandbox
-// runtime than the one tag was taken under, for example after a gVisor upgrade. Workers cannot
-// restore memory from such a tag, so runners fall back to the root filesystem. It reports no
-// drift when a runtime is not recorded or the actors cannot be listed.
-func (r *Reconciler) detectRuntimeDrift(ctx context.Context, tag *ateapi.Tag) (drifted bool, tagRT, activeRT string) {
+// detectRuntimeDrift checks actors restored from this tag and newer actors
+// of the active template. Older jobs can still run on pre-upgrade workers.
+func (r *Reconciler) detectRuntimeDrift(ctx context.Context, tplName string, tag *ateapi.Tag) (drifted bool, tagRT, activeRT string) {
 	tagRuntime := tag.GetStatus().GetSnapshot().GetSandboxRuntime()
 	if tagRuntime.GetSandboxClass() == "" {
 		return false, "", ""
@@ -59,12 +81,21 @@ func (r *Reconciler) detectRuntimeDrift(ctx context.Context, tag *ateapi.Tag) (d
 			slog.String("error", err.Error()))
 		return false, "", ""
 	}
+	tagName := tag.GetMetadata().GetName()
+	tagCreated := tag.GetMetadata().GetCreateTime()
 	for _, actor := range actors {
 		if !substrate.IsActiveActor(actor) {
 			continue
 		}
+		fromTag := tagName != "" && actor.GetSourceTag().GetName() == tagName
+		created := actor.GetMetadata().GetCreateTime()
+		newer := actor.GetActorTemplate().GetName() == tplName && created != nil && tagCreated != nil &&
+			created.AsTime().After(tagCreated.AsTime())
+		if !fromTag && !newer {
+			continue
+		}
 		active := actor.GetStatus().GetWorkerAssignment().GetSandboxRuntime()
-		if active.GetSandboxClass() == "" || sandboxRuntimesEqual(tagRuntime, active) {
+		if active.GetSandboxClass() == "" || sandboxRuntimeCompatible(tagRuntime, active) {
 			continue
 		}
 		return true, sandboxRuntimeSummary(tagRuntime), sandboxRuntimeSummary(active)
@@ -72,8 +103,8 @@ func (r *Reconciler) detectRuntimeDrift(ctx context.Context, tag *ateapi.Tag) (d
 	return false, "", ""
 }
 
-// checkRestoredRuntime returns an error when the restored actor runs under another sandbox
-// runtime than the snapshot it was restored from. Such a restore succeeds, but without memory.
+// checkRestoredRuntime returns an error when the restored actor runs on a worker
+// incompatible with the snapshot. Such a restore succeeds, but without memory.
 // The check passes when either runtime is not recorded.
 func (r *Reconciler) checkRestoredRuntime(ctx context.Context, actorRef *ateapi.ObjectRef, tagRuntime *ateapi.ActorSandboxRuntime) error {
 	getCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -87,7 +118,7 @@ func (r *Reconciler) checkRestoredRuntime(ctx context.Context, actorRef *ateapi.
 	}
 	actorRuntime := actor.GetStatus().GetWorkerAssignment().GetSandboxRuntime()
 	if tagRuntime.GetSandboxClass() == "" || actorRuntime.GetSandboxClass() == "" ||
-		sandboxRuntimesEqual(tagRuntime, actorRuntime) {
+		sandboxRuntimeCompatible(tagRuntime, actorRuntime) {
 		return nil
 	}
 	return fmt.Errorf("verify actor %s sandbox runtime %s does not match snapshot runtime %s; restore fell back to rootfs",

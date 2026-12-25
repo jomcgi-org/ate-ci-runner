@@ -1285,3 +1285,34 @@ func TestPruneSweepsOrphanedStagingTags(t *testing.T) {
 		t.Fatalf("pruned %v, want %v", res.PrunedTags, want)
 	}
 }
+
+func TestDetectRuntimeDriftActorScope(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name, template, source string
+		created                *timestamppb.Timestamp
+		want                   bool
+	}{
+		{"other release", "other", "older", timestamppb.New(now.Add(time.Second)), false},
+		{"pre-upgrade job", "active", "older", timestamppb.New(now.Add(-time.Second)), false},
+		{"same timestamp", "active", "older", timestamppb.New(now), false},
+		{"unknown creation time", "active", "older", nil, false},
+		{"new job before tag adoption", "active", "older", timestamppb.New(now.Add(time.Second)), true},
+		{"direct restore without timestamp", "other", "newest", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tag := testTag("newest", "tpl", now, ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED)
+			tag.Status.Snapshot.SandboxRuntime = sandboxRT("gvisor", "v1")
+			actor := assignedActor("job", ateapi.ActorState_ACTOR_STATE_RUNNING, sandboxRT("gvisor", "v2"))
+			actor.Metadata.CreateTime = tc.created
+			actor.SourceTag = &ateapi.ObjectRef{Name: tc.source}
+			actor.ActorTemplate = &ateapi.ObjectRef{Name: tc.template}
+			fake := newFakeControl()
+			fake.actors["job"] = actor
+			rec := &Reconciler{cfg: DefaultConfig(), control: ateapi.NewControlClient(startFakeControl(t, fake))}
+			if got, _, _ := rec.detectRuntimeDrift(t.Context(), "active", tag); got != tc.want {
+				t.Errorf("drift = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

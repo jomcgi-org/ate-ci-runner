@@ -581,7 +581,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		}
 	}
 
-	runtimeDrifted, tagRuntime, activeRuntime := r.detectRuntimeDrift(ctx, newestTag)
+	runtimeDrifted, tagRuntime, activeRuntime := r.detectRuntimeDrift(ctx, tplName, newestTag)
 	if runtimeDrifted {
 		r.logger.Info("newest ready tag sandbox runtime differs from active workers; refreshing",
 			slog.String("tag", newestTag.GetMetadata().GetName()),

@@ -32,7 +32,7 @@ func assignedActor(name string, state ateapi.ActorState, rt *ateapi.ActorSandbox
 	}
 }
 
-func TestSandboxRuntimesEqual(t *testing.T) {
+func TestSandboxRuntimeCompatible(t *testing.T) {
 	base := sandboxRT("gvisor", "v1", "architecture", "amd64", "sandbox_bundle_hash", "h7")
 	for _, tc := range []struct {
 		name  string
@@ -45,13 +45,11 @@ func TestSandboxRuntimesEqual(t *testing.T) {
 		{"other attribute value", sandboxRT("gvisor", "v1", "architecture", "amd64", "sandbox_bundle_hash", "h9"), false},
 		{"missing attribute", sandboxRT("gvisor", "v1", "architecture", "amd64"), false},
 		{"nil", nil, false},
+		{"worker only attribute", sandboxRT("gvisor", "v1", "architecture", "amd64", "sandbox_bundle_hash", "h7", "extra", "1"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := sandboxRuntimesEqual(base, tc.other); got != tc.want {
-				t.Errorf("equal = %v, want %v", got, tc.want)
-			}
-			if got := sandboxRuntimesEqual(tc.other, base); got != tc.want {
-				t.Errorf("reversed: equal = %v, want %v", got, tc.want)
+			if got := sandboxRuntimeCompatible(base, tc.other); got != tc.want {
+				t.Errorf("compatible = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -74,7 +72,16 @@ func TestReconcilerRefreshesOnRuntimeDrift(t *testing.T) {
 	oldRT := sandboxRT("gvisor", "v1", "architecture", "amd64", "sandbox_bundle_hash", "h7")
 	oldReordered := sandboxRT("gvisor", "v1", "sandbox_bundle_hash", "h7", "architecture", "amd64")
 	newRT := sandboxRT("gvisor", "v1", "architecture", "amd64", "sandbox_bundle_hash", "h9")
-	deleted := assignedActor("gh-1", running, newRT)
+	tagName, err := FormatTagName("ci-runner-t-", 1, sameRev, now.Add(-5*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromTag := func(name string, state ateapi.ActorState, rt *ateapi.ActorSandboxRuntime) *ateapi.Actor {
+		actor := assignedActor(name, state, rt)
+		actor.SourceTag = &ateapi.ObjectRef{Name: tagName}
+		return actor
+	}
+	deleted := fromTag("gh-1", running, newRT)
 	deleted.Metadata.DeleteTime = timestamppb.New(now)
 
 	for _, tc := range []struct {
@@ -87,27 +94,25 @@ func TestReconcilerRefreshesOnRuntimeDrift(t *testing.T) {
 		wantReason string // empty = refresh
 		wantDrift  bool
 	}{
-		{name: "drift refreshes an unchanged revision", tagRT: oldRT, actors: []*ateapi.Actor{assignedActor("gh-1", running, newRT)}, rev: sameRev, wantDrift: true},
-		{name: "one drifted actor of several is enough", tagRT: oldRT, actors: []*ateapi.Actor{assignedActor("gh-1", running, oldRT), assignedActor("gh-2", running, newRT)}, rev: sameRev, wantDrift: true},
-		{name: "drift bypasses the busy gate for an unchanged revision", tagRT: oldRT, actors: []*ateapi.Actor{assignedActor("gh-1", running, newRT)}, rev: sameRev, busyGate: true, wantDrift: true},
-		{name: "drift bypasses the busy gate for a new revision", tagRT: oldRT, actors: []*ateapi.Actor{assignedActor("gh-1", running, newRT)}, rev: newRev, busyGate: true, wantDrift: true},
-		{name: "matching runtime keeps the busy gate", tagRT: oldRT, actors: []*ateapi.Actor{assignedActor("gh-1", running, oldReordered)}, rev: newRev, busyGate: true, wantReason: "runner pool busy"},
-		{name: "matching runtime in another attribute order skips", tagRT: oldRT, actors: []*ateapi.Actor{assignedActor("gh-1", running, oldReordered)}, rev: sameRev, wantReason: "revision unchanged"},
-		{name: "tag without a runtime skips", actors: []*ateapi.Actor{assignedActor("gh-1", running, newRT)}, rev: sameRev, wantReason: "revision unchanged"},
-		{name: "actor without a runtime skips", tagRT: oldRT, actors: []*ateapi.Actor{assignedActor("gh-1", running, nil)}, rev: sameRev, wantReason: "revision unchanged"},
+		{name: "worker gains features and attributes", tagRT: sandboxRT("gvisor", "v1", "cpu_features", "05"), actors: []*ateapi.Actor{fromTag("gh-1", running, sandboxRT("gvisor", "v1", "cpu_features", "f", "extra", "1"))}, rev: sameRev, wantReason: "revision unchanged"},
+		{name: "worker lacks feature", tagRT: sandboxRT("gvisor", "v1", "cpu_features", "05"), actors: []*ateapi.Actor{fromTag("gh-1", running, sandboxRT("gvisor", "v1", "cpu_features", "b"))}, rev: sameRev, wantDrift: true},
+		{name: "drift refreshes an unchanged revision", tagRT: oldRT, actors: []*ateapi.Actor{fromTag("gh-1", running, newRT)}, rev: sameRev, wantDrift: true},
+		{name: "one drifted actor of several is enough", tagRT: oldRT, actors: []*ateapi.Actor{fromTag("gh-1", running, oldRT), fromTag("gh-2", running, newRT)}, rev: sameRev, wantDrift: true},
+		{name: "drift bypasses the busy gate for an unchanged revision", tagRT: oldRT, actors: []*ateapi.Actor{fromTag("gh-1", running, newRT)}, rev: sameRev, busyGate: true, wantDrift: true},
+		{name: "drift bypasses the busy gate for a new revision", tagRT: oldRT, actors: []*ateapi.Actor{fromTag("gh-1", running, newRT)}, rev: newRev, busyGate: true, wantDrift: true},
+		{name: "matching runtime keeps the busy gate", tagRT: oldRT, actors: []*ateapi.Actor{fromTag("gh-1", running, oldReordered)}, rev: newRev, busyGate: true, wantReason: "runner pool busy"},
+		{name: "matching runtime in another attribute order skips", tagRT: oldRT, actors: []*ateapi.Actor{fromTag("gh-1", running, oldReordered)}, rev: sameRev, wantReason: "revision unchanged"},
+		{name: "tag without a runtime skips", actors: []*ateapi.Actor{fromTag("gh-1", running, newRT)}, rev: sameRev, wantReason: "revision unchanged"},
+		{name: "actor without a runtime skips", tagRT: oldRT, actors: []*ateapi.Actor{fromTag("gh-1", running, nil)}, rev: sameRev, wantReason: "revision unchanged"},
 		{
 			name: "inactive actors do not count", tagRT: oldRT, rev: sameRev, wantReason: "revision unchanged",
-			actors: []*ateapi.Actor{deleted, assignedActor("gh-2", ateapi.ActorState_ACTOR_STATE_SUSPENDED, newRT)},
+			actors: []*ateapi.Actor{deleted, fromTag("gh-2", ateapi.ActorState_ACTOR_STATE_SUSPENDED, newRT)},
 		},
 		{name: "list failure counts as no drift", tagRT: oldRT, listErr: status.Error(codes.Unavailable, "down"), rev: sameRev, wantReason: "revision unchanged"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newFakeControl()
 			fake.templates = []*ateapi.ActorTemplate{readyTemplate("ci-runner-gs-v1", "tpl-uid-1", now.Add(-time.Hour))}
-			tagName, err := FormatTagName("ci-runner-t-", 1, sameRev, now.Add(-5*time.Minute))
-			if err != nil {
-				t.Fatal(err)
-			}
 			tag := testTag(tagName, "tpl-uid-1", now.Add(-5*time.Minute), completed)
 			tag.Status.Snapshot.SandboxRuntime = tc.tagRT
 			fake.tags[tagName] = tag
@@ -165,6 +170,8 @@ func TestVerifyTagRestoreChecksSandboxRuntime(t *testing.T) {
 		getErr  error
 		wantErr string // empty = tag is promoted
 	}{
+		{name: "worker gains features and attributes", tagRT: sandboxRT("gvisor", "v1", "cpu_features", "05"), actorRT: sandboxRT("gvisor", "v1", "cpu_features", "f", "extra", "1")},
+		{name: "worker lacks feature", tagRT: sandboxRT("gvisor", "v1", "cpu_features", "05"), actorRT: sandboxRT("gvisor", "v1", "cpu_features", "b"), wantErr: "fell back to rootfs"},
 		{name: "matching", tagRT: newRT, actorRT: sandboxRT("gvisor", "v1", "sandbox_bundle_hash", "h9", "a", "1")},
 		{name: "mismatched", tagRT: oldRT, actorRT: newRT, wantErr: "fell back to rootfs"},
 		{name: "tag runtime unset", actorRT: newRT},
@@ -216,5 +223,26 @@ func TestVerifyTagRestoreChecksSandboxRuntime(t *testing.T) {
 				t.Errorf("created %d actors, want 1 maintenance and 1 verify actor without a retry", len(fake.createdActors))
 			}
 		})
+	}
+}
+
+func TestCPUFeatureCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		snapshot, worker string
+		want             bool
+	}{
+		{"10000000000000001", "30000000000000001", true},
+		{"10000000000000001", "ffffffffffffffff", false},
+		{"unknown", "unknown", true},
+		{"unknown", "f", false},
+		{"1", "unknown", false},
+		{"", "", true},
+		{"", "0", false},
+	} {
+		snapshot := sandboxRT("gvisor", "v1", "cpu_features", tc.snapshot)
+		worker := sandboxRT("gvisor", "v1", "cpu_features", tc.worker)
+		if got := sandboxRuntimeCompatible(snapshot, worker); got != tc.want {
+			t.Errorf("snapshot %q, worker %q: compatible = %v, want %v", tc.snapshot, tc.worker, got, tc.want)
+		}
 	}
 }
