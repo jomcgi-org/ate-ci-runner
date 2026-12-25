@@ -21,8 +21,10 @@ func (r *Reconciler) checkColdQueue(ctx context.Context, newestTag *ateapi.Tag, 
 	if err != nil {
 		return "", fmt.Errorf("list actors for cold-queue gate: %w", err)
 	}
-	// Scraped metrics lag behind Substrate, so they never lower the local count.
-	active := max(localActive, r.countPoolActiveRunners(ctx))
+	// Add live local active runners to Prometheus-scraped sibling atespaces sharing
+	// the same WorkerPool so simultaneous local + sibling activity is never undercounted.
+	siblingActive := r.countSiblingActiveRunners(ctx)
+	active := localActive + siblingActive
 	if active <= r.cfg.MaxIdleRunners {
 		return "", nil
 	}
@@ -30,6 +32,7 @@ func (r *Reconciler) checkColdQueue(ctx context.Context, newestTag *ateapi.Tag, 
 	attrs := []any{
 		slog.Int("active_runners", active),
 		slog.Int("local_active_runners", localActive),
+		slog.Int("sibling_active_runners", siblingActive),
 		slog.Int("max_idle_runners", r.cfg.MaxIdleRunners),
 		slog.Duration("max_tag_age", r.cfg.MaxTagAge),
 	}
@@ -51,18 +54,19 @@ func (r *Reconciler) checkColdQueue(ctx context.Context, newestTag *ateapi.Tag, 
 	return reason, nil
 }
 
-// countPoolActiveRunners returns the active runners of every release that shares the
-// WorkerPool, from the metrics of their controllers. It returns 0 if Prometheus or the pool
-// is not configured, or if the query fails, so that the gate uses the local count alone.
-func (r *Reconciler) countPoolActiveRunners(ctx context.Context) int {
+// countSiblingActiveRunners returns the active runners of sibling releases that share the
+// WorkerPool (excluding this atespace, which is counted live from Substrate). It returns 0
+// if Prometheus or the pool is not configured, or if the query fails.
+func (r *Reconciler) countSiblingActiveRunners(ctx context.Context) int {
 	if r.cfg.ColdQueuePromURL == "" || r.cfg.PoolNamespace == "" || r.cfg.PoolName == "" {
 		return 0
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.PreflightTimeout)
 	defer cancel()
 	// PromQL string literals use Go escaping, so %q quotes the label values safely.
-	query := fmt.Sprintf(`sum(max by (atespace, scale_set) (ate_ci_runner_actors_active{pool_namespace=%q,pool=%q}))`,
-		r.cfg.PoolNamespace, r.cfg.PoolName)
+	// `or vector(0)` avoids a warning when no sibling releases share this pool.
+	query := fmt.Sprintf(`sum(max by (atespace, scale_set) (ate_ci_runner_actors_active{pool_namespace=%q,pool=%q,atespace!=%q})) or vector(0)`,
+		r.cfg.PoolNamespace, r.cfg.PoolName, r.cfg.Atespace)
 	count, err := r.queryScalar(ctx, r.cfg.ColdQueuePromURL, query)
 	if err == nil && count < 0 {
 		err = fmt.Errorf("prometheus returned negative count %g", count)

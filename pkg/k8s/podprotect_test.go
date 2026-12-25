@@ -406,11 +406,13 @@ func TestPodProtectorRereadsPodAfterConcurrentSiblingWrite(t *testing.T) {
 func TestPodProtectorLeaseOwnerKey(t *testing.T) {
 	long := strings.Repeat("a", 70)
 	valid := regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
-	seen := map[string]bool{}
+	seen := map[string]string{}
 	for owner, want := range map[string]string{
 		"repo-a":        "repo-a",
-		" My_Org/Repo ": "my-org-repo",
-		"--x.y--":       "x.y",
+		"repo_a":        "",
+		"Repo-A":        "",
+		" My_Org/Repo ": "",
+		"--x.y--":       "",
 		"":              "pool",
 		"___":           "pool",
 		long + "1":      "",
@@ -425,10 +427,12 @@ func TestPodProtectorLeaseOwnerKey(t *testing.T) {
 		if (want != "" && got != want) || len(namePart) > 63 || !valid.MatchString(got) {
 			t.Errorf("owner %q: got key suffix %q, want %q", owner, got, want)
 		}
-		if want == "" && seen[got] {
-			t.Errorf("long owners must not share key suffix %q", got)
+		if owner != "" && owner != "___" {
+			if prev, dup := seen[got]; dup {
+				t.Errorf("distinct owners %q and %q collided on key suffix %q", prev, owner, got)
+			}
+			seen[got] = owner
 		}
-		seen[got] = true
 	}
 	if _, err := NewPodProtector(PodProtectorConfig{Namespace: "ns", PoolName: "_", HTTPClient: http.DefaultClient}); err == nil {
 		t.Error("expected an error when neither owner nor pool name is usable")

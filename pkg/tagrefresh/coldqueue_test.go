@@ -151,6 +151,7 @@ func TestColdQueueGateCountsWholePool(t *testing.T) {
 		wantWarn     bool
 	}{
 		{name: "sibling runners make the pool busy", status: 200, body: fmt.Sprintf(okBody, "3"), pool: "pool", wantActive: 3, wantQuery: true},
+		{name: "local and sibling runners sum together", local: 2, status: 200, body: fmt.Sprintf(okBody, "2"), pool: "pool", wantActive: 4, wantQuery: true},
 		{name: "preflight URL is the default", status: 200, body: fmt.Sprintf(okBody, "3"), pool: "pool", viaPreflight: true, wantActive: 3, wantQuery: true},
 		{name: "fractional count rounds up", status: 200, body: fmt.Sprintf(okBody, "1.2"), pool: "pool", wantActive: 2, wantQuery: true},
 		{name: "scrape lag does not lower the local count", local: 2, status: 200, body: fmt.Sprintf(okBody, "0"), pool: "pool", wantActive: 2, wantQuery: true},
@@ -219,7 +220,7 @@ func TestColdQueueGateCountsWholePool(t *testing.T) {
 			}
 			var wantQueries []string
 			if tc.wantQuery {
-				wantQueries = []string{`sum(max by (atespace, scale_set) (ate_ci_runner_actors_active{pool_namespace="n\"s",pool="pool"}))`}
+				wantQueries = []string{`sum(max by (atespace, scale_set) (ate_ci_runner_actors_active{pool_namespace="n\"s",pool="pool",atespace!="ci-runners"})) or vector(0)`}
 			}
 			if !slices.Equal(queries, wantQueries) {
 				t.Errorf("queries = %q, want %q", queries, wantQueries)

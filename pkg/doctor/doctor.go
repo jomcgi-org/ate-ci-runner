@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -83,7 +84,7 @@ func Run(ctx context.Context, timeout time.Duration, checks []Check) Report {
 			res := Result{Name: check.Name, Status: StatusPass}
 			if err := check.Run(checkCtx, &res); err != nil {
 				res.Status = StatusFail
-				res.Message = err.Error()
+				res.Message = sanitizeErrorMessage(err.Error())
 			}
 			report.Checks[i] = res
 		})
@@ -138,7 +139,7 @@ func githubCheck(cfg github.Config, newFinder func() (ScaleSetFinder, error)) Ch
 		if err != nil {
 			return err
 		}
-		res.detail("registration_url", cfg.RegistrationURL)
+		res.detail("registration_url", github.SanitizeURL(cfg.RegistrationURL))
 		res.detail("runner_group", fmt.Sprintf("%s (id %d)", cfg.RunnerGroup, groupID))
 		if found == nil {
 			res.Message = fmt.Sprintf("GitHub credentials are valid; scale set %q does not exist yet and serve will create it", cfg.ScaleSetName)
@@ -350,4 +351,30 @@ func Kubernetes(connect func() (PodCounter, error), namespace, pool string) Chec
 		res.Message = fmt.Sprintf("listed %d pods of WorkerPool %s/%s", n, namespace, pool)
 		return nil
 	}}
+}
+
+var (
+	urlTokenPattern    = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	bearerTokenPattern = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
+)
+
+// sanitizeErrorMessage strips embedded URL credentials/query parameters and Bearer tokens
+// from diagnostic error messages before rendering them to text or JSON.
+func sanitizeErrorMessage(msg string) string {
+	msg = urlTokenPattern.ReplaceAllStringFunc(msg, func(raw string) string {
+		trimmed := strings.TrimRight(raw, ".,;:)")
+		trail := raw[len(trimmed):]
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return raw
+		}
+		if u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+			return raw
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String() + trail
+	})
+	return bearerTokenPattern.ReplaceAllString(msg, "Bearer [REDACTED]")
 }

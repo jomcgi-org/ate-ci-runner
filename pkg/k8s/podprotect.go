@@ -121,8 +121,9 @@ func NewPodProtector(cfg PodProtectorConfig) (*PodProtector, error) {
 	}, nil
 }
 
-// sanitizeLeaseOwner maps owner to a valid annotation key suffix. An owner that is too long
-// keeps a hash of its full name, so two long names with a common prefix stay distinct.
+// sanitizeLeaseOwner maps owner to a valid annotation key suffix. Whenever normalization
+// alters owner (e.g. case folding, punctuation replacement, trimming) or truncates it,
+// a short hash of the full owner is appended so distinct owners never collide.
 func sanitizeLeaseOwner(owner string) string {
 	clean := strings.Trim(strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.' {
@@ -130,12 +131,23 @@ func sanitizeLeaseOwner(owner string) string {
 		}
 		return '-'
 	}, strings.ToLower(strings.TrimSpace(owner))), "-.")
-	if len(clean) <= maxLeaseOwnerLen {
+	if clean == "" {
+		return ""
+	}
+	if clean == owner && len(clean) <= maxLeaseOwnerLen {
 		return clean
 	}
 	sum := sha256.Sum256([]byte(owner))
 	suffix := "-" + hex.EncodeToString(sum[:4])
-	return strings.TrimRight(clean[:maxLeaseOwnerLen-len(suffix)], "-.") + suffix
+	prefix := clean
+	if len(prefix) > maxLeaseOwnerLen-len(suffix) {
+		prefix = prefix[:maxLeaseOwnerLen-len(suffix)]
+	}
+	prefix = strings.TrimRight(prefix, "-.")
+	if prefix == "" {
+		return hex.EncodeToString(sum[:4])
+	}
+	return prefix + suffix
 }
 
 type podList struct {

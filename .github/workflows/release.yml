@@ -152,14 +152,23 @@ jobs:
       - name: Sign OCI Helm chart with Sigstore cosign
         run: cosign sign --yes "${{ steps.helm.outputs.name }}@${{ steps.helm.outputs.digest }}"
 
-      - name: Verify published attestations
+      - name: Verify published attestations and signatures
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          cert_identity="^https://github\.com/${REPO}/\.github/workflows/release\.yml@refs/tags/"
+          issuer="https://token.actions.githubusercontent.com"
           gh attestation verify "oci://${{ steps.meta.outputs.image_repo }}@${{ steps.ko.outputs.digest }}" --owner "${{ github.repository_owner }}"
           gh attestation verify "oci://${{ steps.meta.outputs.image_repo }}@${{ steps.ko.outputs.digest }}" --owner "${{ github.repository_owner }}" --predicate-type https://spdx.dev/Document
           gh attestation verify "oci://${{ steps.helm.outputs.name }}@${{ steps.helm.outputs.digest }}" --owner "${{ github.repository_owner }}"
+          cosign verify "${{ steps.meta.outputs.image_repo }}@${{ steps.ko.outputs.digest }}" \
+            --certificate-identity-regexp "${cert_identity}" \
+            --certificate-oidc-issuer "${issuer}"
+          cosign verify "${{ steps.helm.outputs.name }}@${{ steps.helm.outputs.digest }}" \
+            --certificate-identity-regexp "${cert_identity}" \
+            --certificate-oidc-issuer "${issuer}"
 
   base-image:
     name: Build, sign, attest & verify seed base image
@@ -195,7 +204,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute image tags
+      - name: Compute image repository
         id: meta
         env:
           TAG: ${{ needs.release.outputs.tag }}
@@ -204,13 +213,7 @@ jobs:
           repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ate-ci-runner-base"
           {
             echo "image_repo=${repo}"
-            echo "tags<<EOF"
-            echo "${repo}:${TAG}"
-            # A prerelease does not move the floating tag.
-            if [[ "${TAG}" != *-* ]]; then
-              echo "${repo}:ubuntu-24.04"
-            fi
-            echo "EOF"
+            echo "version_tag=${repo}:${TAG}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Build and push multi-arch base image
@@ -226,7 +229,7 @@ jobs:
           sbom: false
           build-args: |
             ATE_CI_RUNNER_IMAGE=${{ needs.release.outputs.image_repo }}@${{ needs.release.outputs.image_digest }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.meta.outputs.version_tag }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -258,14 +261,29 @@ jobs:
       - name: Sign base image with Sigstore cosign
         run: cosign sign --yes "${{ steps.meta.outputs.image_repo }}@${{ steps.build.outputs.digest }}"
 
-      - name: Verify published attestations
+      - name: Verify published attestations and signature
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          cert_identity="^https://github\.com/${REPO}/\.github/workflows/release\.yml@refs/tags/"
+          issuer="https://token.actions.githubusercontent.com"
           image="oci://${{ steps.meta.outputs.image_repo }}@${{ steps.build.outputs.digest }}"
           gh attestation verify "${image}" --owner "${{ github.repository_owner }}"
           gh attestation verify "${image}" --owner "${{ github.repository_owner }}" --predicate-type https://spdx.dev/Document
+          cosign verify "${{ steps.meta.outputs.image_repo }}@${{ steps.build.outputs.digest }}" \
+            --certificate-identity-regexp "${cert_identity}" \
+            --certificate-oidc-issuer "${issuer}"
+
+      - name: Promote floating ubuntu-24.04 tag after verification
+        if: ${{ !contains(needs.release.outputs.tag, '-') }}
+        env:
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE_REPO}:ubuntu-24.04" "${IMAGE_REPO}@${IMAGE_DIGEST}"
 
   github-release:
     name: Publish GitHub Release

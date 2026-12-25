@@ -9,10 +9,12 @@
 #   - ate_ci_runner_worker_pool_spare{pool_namespace, pool}
 #
 # Option A (single release per WorkerPool): sums per-controller worker demand + spare.
+# `resources.namespaced: false` lets an HPA in the WorkerPool namespace query controller
+# metrics scraped from another namespace (such as ate-system) using explicit pool selectors.
 externalRules:
   - seriesQuery: 'ate_ci_runner_worker_pool_demand{pool_namespace!="",pool!=""}'
     resources:
-      overrides: {}
+      namespaced: false
     name:
       matches: "^ate_ci_runner_worker_pool_demand$"
       as: "ate_ci_runner_worker_pool_workers_wanted"

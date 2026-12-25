@@ -50,11 +50,31 @@ type Config struct {
 	Version         string
 }
 
+// SanitizeURL returns rawURL with any userinfo, query parameters, and fragment removed
+// so logs and diagnostics never leak embedded credentials.
+func SanitizeURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "(invalid URL)"
+	}
+	clean := *u
+	clean.User = nil
+	clean.RawQuery = ""
+	clean.Fragment = ""
+	return clean.String()
+}
+
 // Validate checks static GitHub provider configuration.
 func (c Config) Validate() error {
 	u, err := url.Parse(c.RegistrationURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Path == "" || u.Path == "/" {
-		return fmt.Errorf("invalid github registration URL %q", c.RegistrationURL)
+		return fmt.Errorf("invalid github registration URL %q", SanitizeURL(c.RegistrationURL))
+	}
+	if u.User != nil {
+		return fmt.Errorf("github registration URL %q must not embed credentials", SanitizeURL(c.RegistrationURL))
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("github registration URL %q must not include query parameters or fragments", SanitizeURL(c.RegistrationURL))
 	}
 	if strings.TrimSpace(c.ScaleSetName) == "" {
 		return errors.New("github scale set name is required")
@@ -93,8 +113,9 @@ func IsOrgRegistrationURL(rawURL string) bool {
 // UsesOrgDefaultRunnerGroup reports whether the scale set is in the default runner group of
 // an organization, which every repository permitted by that group can target.
 func (c Config) UsesOrgDefaultRunnerGroup() bool {
+	group := strings.TrimSpace(c.RunnerGroup)
 	return IsOrgRegistrationURL(c.RegistrationURL) &&
-		(c.RunnerGroup == "" || c.RunnerGroup == scaleset.DefaultRunnerGroup)
+		(group == "" || strings.EqualFold(group, scaleset.DefaultRunnerGroup))
 }
 
 // EffectiveLabels returns scaleset.Label entries, defaulting to ScaleSetName.

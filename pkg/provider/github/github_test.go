@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/actions/scaleset"
@@ -39,10 +40,21 @@ func TestConfigValidate(t *testing.T) {
 		t.Fatalf("expected valid config, got %v", err)
 	}
 
-	bad := valid
-	bad.RegistrationURL = "http://github.com/example/repo"
-	if err := bad.Validate(); err == nil {
-		t.Fatal("expected error for non-https URL")
+	for _, badURL := range []string{
+		"http://github.com/example/repo",
+		"https://user:secret-pass@github.com/example/repo",
+		"https://github.com/example/repo?token=secret-query",
+		"https://github.com/example/repo#secret-frag",
+	} {
+		bad := valid
+		bad.RegistrationURL = badURL
+		err := bad.Validate()
+		if err == nil {
+			t.Fatalf("expected error for %q", badURL)
+		}
+		if strings.Contains(err.Error(), "secret-") {
+			t.Fatalf("validation error leaked secret: %v", err)
+		}
 	}
 
 	labels := valid.EffectiveLabels()
@@ -255,7 +267,7 @@ func TestIsOrgRegistrationURL(t *testing.T) {
 			t.Errorf("IsOrgRegistrationURL(%q) = %v, want %v", rawURL, got, want)
 		}
 	}
-	for group, want := range map[string]bool{"default": true, "": true, "internal-ci": false} {
+	for group, want := range map[string]bool{"default": true, "Default": true, "DEFAULT": true, "": true, "internal-ci": false} {
 		cfg := Config{RegistrationURL: "https://github.com/my-org", RunnerGroup: group}
 		if got := cfg.UsesOrgDefaultRunnerGroup(); got != want {
 			t.Errorf("group %q: UsesOrgDefaultRunnerGroup() = %v, want %v", group, got, want)

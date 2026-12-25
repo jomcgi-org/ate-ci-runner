@@ -101,6 +101,17 @@ func TestGitHubProviderCheck(t *testing.T) {
 	// The real constructor reads the secret directory.
 	cfg.SecretDir = t.TempDir()
 	wantResult(t, runOne(t, GitHubProvider(cfg)), StatusFail, "credentials")
+
+	// Embedded credentials in errors or URLs must never leak into reports.
+	leaked := runOne(t, Check{Name: "leak", Run: func(context.Context, *Result) error {
+		return errors.New("GET https://alice:supersecret@ghes.example.com/org?token=tok123 failed: Authorization Bearer ghp_secret999")
+	}})
+	if strings.Contains(leaked.Message, "supersecret") || strings.Contains(leaked.Message, "tok123") || strings.Contains(leaked.Message, "ghp_secret999") {
+		t.Fatalf("sanitized error leaked secret: %q", leaked.Message)
+	}
+	if !strings.Contains(leaked.Message, "https://ghes.example.com/org") || !strings.Contains(leaked.Message, "Bearer [REDACTED]") {
+		t.Fatalf("unexpected sanitized message: %q", leaked.Message)
+	}
 }
 
 func TestWebhookProviderCheck(t *testing.T) {

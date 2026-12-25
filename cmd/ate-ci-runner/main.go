@@ -269,14 +269,19 @@ func runServe(args []string, logger *slog.Logger) error {
 		return fmt.Errorf("create substrate client: %w", err)
 	}
 
+	sweepTimeout := max(30*time.Second, *spawnTimeout+30*time.Second)
+
 	var podProtector controller.PodProtector
 	if *protectBusyPods {
+		// Ensure half the lease TTL covers a full reap sweep (including spawn retries)
+		// plus one reap interval so a busy pod never expires mid-sweep.
+		leaseTTL := max(3**reapInterval, 2*(sweepTimeout+*reapInterval), 90*time.Second)
 		p, err := k8s.NewPodProtector(k8s.PodProtectorConfig{
 			APIBaseURL: *k8sAPIURL,
 			Namespace:  *poolNamespace,
 			PoolName:   *poolName,
 			Owner:      *atespace,
-			LeaseTTL:   max(3**reapInterval, 90*time.Second),
+			LeaseTTL:   leaseTTL,
 			TokenFile:  *k8sTokenFile,
 			CAFile:     *k8sCAFile,
 		})
@@ -346,7 +351,6 @@ func runServe(args []string, logger *slog.Logger) error {
 			defer ticker.Stop()
 			// Allow retryLevelDemand inside Reap to honor the full --spawn-timeout
 			// (e.g. cold-node snapshot download) instead of aborting ResumeActor at 15s.
-			sweepTimeout := max(30*time.Second, *spawnTimeout+30*time.Second)
 			for {
 				select {
 				case <-ctx.Done():
@@ -371,7 +375,7 @@ func warnSharedInternalEgress(logger *slog.Logger, cfg github.Config, egress sub
 	}
 	logger.Warn("internal egress rules are exposed to all repositories permitted by the organization's default runner group; "+
 		"create a dedicated GitHub Runner Group limited to trusted repositories and set --github-runner-group",
-		slog.String("github_url", cfg.RegistrationURL),
+		slog.String("github_url", github.SanitizeURL(cfg.RegistrationURL)),
 		slog.Int("http_rules", len(egress.HTTPRules)),
 		slog.Int("https_rules", len(egress.HTTPSRules)),
 	)
