@@ -19,17 +19,25 @@
 //     (separates local checkpoint from remote S3 upload so large DurableDir
 //     snapshots do not exceed the per-RPC atelet suspend deadline)
 //     and wait for SNAPSHOT_STORAGE_STATE_COMPLETED.
-//  7. Verify restore by spawning a temporary verify actor from the new tag and
-//     checking GET /healthz (ok=true, runner_started=false); delete the tag on
-//     verification failure.
-//  8. Prune old tags beyond --keep-tags, strictly skipping any tag still
-//     referenced by any existing actor in the atespace.
+//     The tag is a staging tag, whose name never matches --tag-prefix.
+//  7. Verify restore by spawning a temporary verify actor from the staging tag and
+//     checking GET /healthz (ok=true, runner_started=false), then delete the
+//     staging tag. Stop here on verification failure.
+//  8. Promote: create the --tag-prefix tag from the same suspended maintenance
+//     actor. The controller dispatches runners from any COMPLETED tag with this
+//     prefix, so it must not exist before step 7 passes. With --skip-verify,
+//     steps 6 and 7 create no staging tag.
+//  9. Prune old tags beyond --keep-tags and staging tags left by a crashed
+//     refresh, strictly skipping any tag still referenced by any existing actor
+//     in the atespace.
 package tagrefresh
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,6 +66,9 @@ const (
 	targetActorHeader  = "ate-target-actor"
 	maxTagNameLen      = 63
 	maxRestoreAttempts = 2
+
+	// maxStagingPrefixLen leaves 31 characters for "<gen>-<rev12>-<unix>": up to 7 generation digits.
+	maxStagingPrefixLen = 32
 )
 
 var (
@@ -82,8 +93,6 @@ type Config struct {
 	HTTPSEgress      []substrate.HTTPSEgressRule
 	TLSHosts         []string
 	ExtraEnv         map[string]string
-	RBEEndpoint      string
-	RBEInstance      string
 	KeepTags         int
 	MaxChainDepth    int
 	MaxBaseAge       time.Duration
@@ -185,6 +194,9 @@ func New(
 	}
 	if strings.TrimSpace(cfg.TagPrefix) == "" {
 		return nil, errors.New("tag prefix is required")
+	}
+	if err := substrate.ValidateTagPrefix(cfg.TagPrefix); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(cfg.MaintActorPrefix) == "" {
 		cfg.MaintActorPrefix = "tag-refresh-"
@@ -290,9 +302,17 @@ func New(
 	return r, nil
 }
 
-// FormatTagName formats a DNS-1123 compliant Substrate Tag name encoding the
-// incremental generation, 12-char revision prefix, and Unix timestamp.
+// FormatTagName formats a DNS-1123 compliant public Substrate Tag name encoding the
+// incremental generation, 12-char revision prefix, and Unix timestamp. It rejects a prefix that
+// overlaps the reserved staging prefix.
 func FormatTagName(prefix string, gen int, rev string, now time.Time) (string, error) {
+	if err := substrate.ValidateTagPrefix(prefix); err != nil {
+		return "", err
+	}
+	return formatTagName(prefix, gen, rev, now)
+}
+
+func formatTagName(prefix string, gen int, rev string, now time.Time) (string, error) {
 	cleanPrefix := strings.ToLower(strings.TrimSpace(prefix))
 	cleanRev := strings.ToLower(strings.TrimSpace(rev))
 	if !hexSHARe.MatchString(cleanRev) {
@@ -311,7 +331,7 @@ func FormatTagName(prefix string, gen int, rev string, now time.Time) (string, e
 	return name, nil
 }
 
-// ParseTagName parses a tag name produced by FormatTagName.
+// ParseTagName parses a tag name produced by FormatTagName or FormatStagingTagName.
 func ParseTagName(prefix, name string) (gen int, rev12 string, unixTS int64, ok bool) {
 	cleanPrefix := strings.ToLower(strings.TrimSpace(prefix))
 	if !strings.HasPrefix(name, cleanPrefix) {
@@ -334,6 +354,33 @@ func ParseTagName(prefix, name string) (gen int, rev12 string, unixTS int64, ok 
 		return 0, "", 0, false
 	}
 	return g, strings.ToLower(parts[1]), ts, true
+}
+
+// StagingTagPrefix returns the name prefix of the unverified tags that belong to the public tag
+// prefix. It always starts with substrate.ReservedStagingTagPrefix, which no valid public prefix
+// matches. A long prefix is shortened and gets a hash of the full prefix, so two releases in one
+// atespace do not share a staging prefix.
+func StagingTagPrefix(prefix string) string {
+	const marker = substrate.ReservedStagingTagPrefix
+	cleanPrefix := strings.ToLower(strings.TrimSpace(prefix))
+	if len(marker)+len(cleanPrefix) <= maxStagingPrefixLen {
+		return marker + cleanPrefix
+	}
+	sum := sha256.Sum256([]byte(cleanPrefix))
+	hash := "-" + hex.EncodeToString(sum[:4]) + "-"
+	return marker + cleanPrefix[:maxStagingPrefixLen-len(marker)-len(hash)] + hash
+}
+
+// FormatStagingTagName formats the name of the staging tag that is verified before the public
+// tag FormatTagName(prefix, gen, rev, now) is created.
+func FormatStagingTagName(prefix string, gen int, rev string, now time.Time) (string, error) {
+	if strings.TrimSpace(prefix) == "" {
+		return "", errors.New("tag prefix is required")
+	}
+	if err := substrate.ValidateTagPrefix(prefix); err != nil {
+		return "", err
+	}
+	return formatTagName(StagingTagPrefix(prefix), gen, rev, now)
 }
 
 func (r *Reconciler) defaultResolveRevision(ctx context.Context) (string, error) {
@@ -499,7 +546,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		return Result{}, fmt.Errorf("active template %q has empty UID", tplName)
 	}
 
-	readyTags, stalePending, err := r.listTemplateTags(ctx, tplUID)
+	readyTags, staleTags, err := r.listTemplateTags(ctx, tplUID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -533,7 +580,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 	}
 
 	if !r.cfg.Force && !needsRebase && newestTag != nil && newestParsed && newestRev12 == rev12 {
-		pruned, pruneErr := r.pruneTags(ctx, readyTags, stalePending, "")
+		pruned, pruneErr := r.pruneTags(ctx, readyTags, staleTags, "")
 		if pruneErr != nil {
 			r.logger.Warn("tag prune failed on no-op", slog.String("error", pruneErr.Error()))
 		}
@@ -590,6 +637,10 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 	}
 
 	newTagName, err := FormatTagName(r.cfg.TagPrefix, nextGen, rev, now)
+	if err != nil {
+		return Result{}, err
+	}
+	stagingTagName, err := FormatStagingTagName(r.cfg.TagPrefix, nextGen, rev, now)
 	if err != nil {
 		return Result{}, err
 	}
@@ -651,43 +702,30 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		return Result{}, err
 	}
 
-	tagCtx, tagCancel := context.WithTimeout(ctx, r.cfg.SuspendTimeout)
-	tagObj, err := r.control.CreateTag(tagCtx, &ateapi.CreateTagRequest{
-		Tag: &ateapi.Tag{
-			Metadata: &ateapi.ResourceMetadata{
-				Atespace: r.cfg.Atespace,
-				Name:     newTagName,
-			},
-			Scope:       ateapi.TagScope_TAG_SCOPE_ATESPACE,
-			SourceActor: maintRef,
-		},
-	})
-	tagCancel()
-	if err != nil {
-		return Result{}, fmt.Errorf("create tag %s: %w", newTagName, err)
-	}
-	newTagUID := tagObj.GetMetadata().GetUid()
-
-	if err := r.waitForTagReady(ctx, newTagName); err != nil {
-		r.cleanupBrokenTag(ctx, newTagName, newTagUID)
-		return Result{}, err
-	}
-
 	if !r.cfg.SkipVerify {
-		if err := r.verifyTagRestore(ctx, tplName, newTagName); err != nil {
-			r.cleanupBrokenTag(ctx, newTagName, newTagUID)
-			return Result{}, fmt.Errorf("verify restored tag %s: %w", newTagName, err)
+		if err := r.verifySnapshot(ctx, tplName, stagingTagName, maintRef); err != nil {
+			return Result{}, err
 		}
 	}
 
+	// Promotion: from here on, runners can be dispatched from newTagName.
+	newTagUID, err := r.createTag(ctx, newTagName, maintRef)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := r.waitForTagReady(ctx, newTagName); err != nil {
+		r.cleanupBrokenTag(ctx, newTagName, newTagUID, maintActor)
+		return Result{}, err
+	}
+
 	// Re-list ready tags so pruning includes the newly verified tag at position 0.
-	updatedReady, updatedPending, err := r.listTemplateTags(ctx, tplUID)
+	updatedReady, updatedStale, err := r.listTemplateTags(ctx, tplUID)
 	if err != nil {
 		r.logger.Warn("list tags for pruning failed", slog.String("error", err.Error()))
 	}
 	var pruned []string
 	if err == nil {
-		pruned, err = r.pruneTags(ctx, updatedReady, updatedPending, newTagName)
+		pruned, err = r.pruneTags(ctx, updatedReady, updatedStale, newTagName)
 		if err != nil {
 			r.logger.Warn("prune old tags failed", slog.String("error", err.Error()))
 		}
@@ -715,6 +753,48 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		slog.Int("pruned_tags", len(pruned)),
 	)
 	return res, nil
+}
+
+// createTag copies the durable snapshot of the suspended sourceActor into a new tag.
+func (r *Reconciler) createTag(ctx context.Context, name string, sourceActor *ateapi.ObjectRef) (uid string, err error) {
+	tagCtx, cancel := context.WithTimeout(ctx, r.cfg.SuspendTimeout)
+	defer cancel()
+	tag, err := r.control.CreateTag(tagCtx, &ateapi.CreateTagRequest{
+		Tag: &ateapi.Tag{
+			Metadata: &ateapi.ResourceMetadata{
+				Atespace: r.cfg.Atespace,
+				Name:     name,
+			},
+			Scope:       ateapi.TagScope_TAG_SCOPE_ATESPACE,
+			SourceActor: sourceActor,
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("create tag %s: %w", name, err)
+	}
+	return tag.GetMetadata().GetUid(), nil
+}
+
+// verifySnapshot checks that sourceActor's snapshot restores, through a staging tag that
+// runners are never dispatched from. The staging tag is deleted before it returns, after
+// verifyTagRestore has deleted the actors that reference it.
+func (r *Reconciler) verifySnapshot(ctx context.Context, tplName, stagingTag string, sourceActor *ateapi.ObjectRef) error {
+	uid, err := r.createTag(ctx, stagingTag, sourceActor)
+	if status.Code(err) == codes.AlreadyExists {
+		return err // another refresh owns this tag
+	}
+	// Also runs when CreateTag failed: a timed-out create can leave a tag behind.
+	defer func() { r.cleanupBrokenTag(ctx, stagingTag, uid, sourceActor.GetName()) }()
+	if err != nil {
+		return err
+	}
+	if err := r.waitForTagReady(ctx, stagingTag); err != nil {
+		return err
+	}
+	if err := r.verifyTagRestore(ctx, tplName, stagingTag); err != nil {
+		return fmt.Errorf("verify restored tag %s: %w", stagingTag, err)
+	}
+	return nil
 }
 
 func (r *Reconciler) activeTemplate(ctx context.Context) (*ateapi.ActorTemplate, error) {
@@ -760,7 +840,11 @@ func (r *Reconciler) activeTemplate(ctx context.Context) (*ateapi.ActorTemplate,
 	return best, nil
 }
 
-func (r *Reconciler) listTemplateTags(ctx context.Context, tplUID string) (ready []*ateapi.Tag, stalePending []*ateapi.Tag, err error) {
+// listTemplateTags returns the COMPLETED public tags of the template, newest first, and the
+// stale tags to delete: public tags stuck before COMPLETED, and staging tags in any state that
+// a crashed refresh of this template left behind. Tags of other templates are never returned,
+// because they can belong to another release in the atespace.
+func (r *Reconciler) listTemplateTags(ctx context.Context, tplUID string) (ready []*ateapi.Tag, stale []*ateapi.Tag, err error) {
 	var all []*ateapi.Tag
 	var pageToken string
 	for {
@@ -778,11 +862,13 @@ func (r *Reconciler) listTemplateTags(ctx context.Context, tplUID string) (ready
 		}
 	}
 	now := r.nowFn()
+	isStale := func(meta *ateapi.ResourceMetadata) bool {
+		created := meta.GetCreateTime()
+		return created != nil && now.Sub(created.AsTime()) >= r.cfg.StalePendingAge
+	}
+	stagingPrefix := StagingTagPrefix(r.cfg.TagPrefix)
 	for _, tag := range all {
 		meta := tag.GetMetadata()
-		if !strings.HasPrefix(meta.GetName(), r.cfg.TagPrefix) {
-			continue
-		}
 		if meta.GetDeleteTime() != nil {
 			continue
 		}
@@ -790,14 +876,23 @@ func (r *Reconciler) listTemplateTags(ctx context.Context, tplUID string) (ready
 		if st.GetActorTemplateUid() != tplUID {
 			continue
 		}
+		if substrate.IsStagingTag(meta.GetName()) {
+			// Parse the full name: another release's staging prefix can start with this one.
+			if _, _, _, own := ParseTagName(stagingPrefix, meta.GetName()); own && isStale(meta) {
+				stale = append(stale, tag)
+			}
+			continue
+		}
+		if !strings.HasPrefix(meta.GetName(), r.cfg.TagPrefix) {
+			continue
+		}
 		state := st.GetSnapshot().GetDurableSnapshot().GetState()
 		switch state {
 		case ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED:
 			ready = append(ready, tag)
 		case ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING, ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_UNSPECIFIED:
-			created := meta.GetCreateTime().AsTime()
-			if !created.IsZero() && now.Sub(created) >= r.cfg.StalePendingAge {
-				stalePending = append(stalePending, tag)
+			if isStale(meta) {
+				stale = append(stale, tag)
 			}
 		}
 	}
@@ -809,7 +904,7 @@ func (r *Reconciler) listTemplateTags(ctx context.Context, tplUID string) (ready
 		}
 		return ti.After(tj)
 	})
-	return ready, stalePending, nil
+	return ready, stale, nil
 }
 
 // chainOriginTime estimates when the current incremental lineage started by looking
@@ -840,25 +935,12 @@ func chainOriginTime(readyDesc []*ateapi.Tag, prefix string) time.Time {
 }
 
 func (r *Reconciler) invokeWarm(ctx context.Context, actorName, rev string) error {
-	env := make(map[string]string, len(r.cfg.ExtraEnv)+4)
-	for k, v := range r.cfg.ExtraEnv {
-		env[k] = v
-	}
-	if r.cfg.RBEEndpoint != "" {
-		env["RBE_ENDPOINT"] = r.cfg.RBEEndpoint
-		env["NATIVELINK_ENDPOINT"] = r.cfg.RBEEndpoint
-	}
-	if r.cfg.RBEInstance != "" {
-		env["RBE_INSTANCE"] = r.cfg.RBEInstance
-		env["NATIVELINK_INSTANCE"] = r.cfg.RBEInstance
-	}
-
 	payload, err := json.Marshal(struct {
 		Revision string            `json:"revision"`
 		Env      map[string]string `json:"env,omitempty"`
 	}{
 		Revision: rev,
-		Env:      env,
+		Env:      r.cfg.ExtraEnv,
 	})
 	if err != nil {
 		return err
@@ -1122,6 +1204,12 @@ func (r *Reconciler) verifyTagRestoreOnce(ctx context.Context, tplName, tagName 
 		},
 	})
 	if err != nil {
+		// The create can have succeeded on the server, for example after a client timeout. The
+		// random name belongs to this call, so delete by name: a leftover actor would keep the
+		// staging tag referenced.
+		if code := status.Code(err); code != codes.AlreadyExists && code != codes.InvalidArgument {
+			r.cleanupActor(ctx, "verify", verifyActor, "")
+		}
 		return fmt.Errorf("create verify actor %s: %w", verifyActor, err), false
 	}
 	verifyUID := created.GetMetadata().GetUid()
@@ -1182,7 +1270,7 @@ func (r *Reconciler) verifyTagRestoreOnce(ctx context.Context, tplName, tagName 
 	return lastErr, false
 }
 
-func (r *Reconciler) pruneTags(ctx context.Context, readyDesc []*ateapi.Tag, stalePending []*ateapi.Tag, protectTag string) ([]string, error) {
+func (r *Reconciler) pruneTags(ctx context.Context, readyDesc []*ateapi.Tag, staleTags []*ateapi.Tag, protectTag string) ([]string, error) {
 	inUse, err := r.referencedTagNames(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list actors before tag pruning: %w", err)
@@ -1191,7 +1279,7 @@ func (r *Reconciler) pruneTags(ctx context.Context, readyDesc []*ateapi.Tag, sta
 	if len(readyDesc) > r.cfg.KeepTags {
 		candidates = append(candidates, readyDesc[r.cfg.KeepTags:]...)
 	}
-	candidates = append(candidates, stalePending...)
+	candidates = append(candidates, staleTags...)
 
 	var pruned []string
 	for _, tag := range candidates {
@@ -1254,12 +1342,32 @@ func (r *Reconciler) listActors(ctx context.Context) ([]*ateapi.Actor, error) {
 	}
 }
 
-func (r *Reconciler) cleanupBrokenTag(ctx context.Context, name, uid string) {
+// cleanupBrokenTag deletes a tag that this refresh created from sourceActor. An empty uid means
+// that CreateTag failed and its outcome is unknown. The tag is then deleted only if it exists and
+// has sourceActor as its source, because another refresh can own the same name.
+func (r *Reconciler) cleanupBrokenTag(ctx context.Context, name, uid, sourceActor string) {
 	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	req := &ateapi.DeleteTagRequest{
-		Tag: &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: name},
+	ref := &ateapi.ObjectRef{Atespace: r.cfg.Atespace, Name: name}
+	if uid == "" {
+		tag, err := r.control.GetTag(delCtx, &ateapi.GetTagRequest{Tag: ref})
+		if status.Code(err) == codes.NotFound {
+			return
+		}
+		if err != nil {
+			r.logger.Warn("cleanup broken tag skipped; owner unknown", slog.String("tag", name), slog.String("error", err.Error()))
+			return
+		}
+		if owner := tag.GetSourceActor().GetName(); owner != sourceActor {
+			r.logger.Warn("cleanup broken tag skipped; tag has another source actor",
+				slog.String("tag", name),
+				slog.String("source_actor", owner),
+			)
+			return
+		}
+		uid = tag.GetMetadata().GetUid()
 	}
+	req := &ateapi.DeleteTagRequest{Tag: ref}
 	if uid != "" {
 		req.Options = &ateapi.DeleteOptions{Uid: uid}
 	}

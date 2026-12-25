@@ -345,7 +345,7 @@ spec:
           protocol: TCP
 {{- end }}
 {{- else if eq .Values.networkPolicy.mode "cilium" }}
-# Cilium FQDN-aware CiliumNetworkPolicies with strict per-component isolation (H7, H8, M10).
+# Cilium FQDN-aware CiliumNetworkPolicies with strict per-component isolation.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:

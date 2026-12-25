@@ -89,7 +89,7 @@ func TestWebhookVersionedHMACReplayAndLifecycle(t *testing.T) {
 		t.Fatalf("expected spawned runner, resp=%+v spawned=%v", resp, rt.spawned)
 	}
 
-	// 3. Replay of same delivery ID rejected with 409 Conflict (H3)
+	// 3. Replay of same delivery ID rejected with 409 Conflict
 	replayReq := httptest.NewRequest(http.MethodPost, "/v1/jobs", bytes.NewReader(payload))
 	signReq(replayReq, "hmac-key", nowTS, "delivery-1", payload)
 	rrReplay := httptest.NewRecorder()
@@ -98,7 +98,7 @@ func TestWebhookVersionedHMACReplayAndLifecycle(t *testing.T) {
 		t.Fatalf("expected 409 on replay, got %d", rrReplay.Code)
 	}
 
-	// 4. Stale timestamp (>5m old) rejected with 401 (H3)
+	// 4. Stale timestamp (>5m old) rejected with 401
 	staleTS := strconv.FormatInt(time.Now().Add(-10*time.Minute).Unix(), 10)
 	staleReq := httptest.NewRequest(http.MethodPost, "/v1/jobs", bytes.NewReader(payload))
 	signReq(staleReq, "hmac-key", staleTS, "delivery-stale", payload)
@@ -108,7 +108,7 @@ func TestWebhookVersionedHMACReplayAndLifecycle(t *testing.T) {
 		t.Fatalf("expected 401 on stale timestamp, got %d", rrStale.Code)
 	}
 
-	// 5. Oversized body returns 413 (H9)
+	// 5. Oversized body returns 413
 	bigBody := bytes.Repeat([]byte("a"), maxJobBodyBytes+10)
 	bigReq := httptest.NewRequest(http.MethodPost, "/v1/jobs", bytes.NewReader(bigBody))
 	bigReq.Header.Set("Authorization", "Bearer secret-token")
@@ -127,7 +127,7 @@ func TestWebhookVersionedHMACReplayAndLifecycle(t *testing.T) {
 		t.Fatalf("expected 429 at capacity, got %d: %s", rr2.Code, rr2.Body.String())
 	}
 
-	// 7. Malformed JSON on /complete rejected with 400 (M8)
+	// 7. Malformed JSON on /complete rejected with 400
 	badComp := httptest.NewRequest(http.MethodPost, "/v1/jobs/"+resp.RunnerName+"/complete", bytes.NewBufferString("{bad"))
 	badComp.Header.Set("Authorization", "Bearer secret-token")
 	rrBad := httptest.NewRecorder()

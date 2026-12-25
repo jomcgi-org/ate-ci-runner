@@ -2,7 +2,6 @@ package agent
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -75,27 +74,6 @@ func TestAgentRejectsWorkDirOutsideTmp(t *testing.T) {
 	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/dispatch", bytes.NewReader(body)))
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for non-/tmp work_dir, got %d", rr.Code)
-	}
-}
-
-func TestAgentRunJITValidation(t *testing.T) {
-	srv := New(DefaultConfig(), nil)
-	badPayload := `{"jit_config":"not-base64!!!"}`
-	rr := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/run-jit", bytes.NewBufferString(badPayload)))
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid base64 jit_config, got %d", rr.Code)
-	}
-
-	goodJIT := base64.StdEncoding.EncodeToString([]byte(`{"runner":"ok"}`))
-	cfg := DefaultConfig()
-	cfg.RunnerBinary = filepath.Join(t.TempDir(), "missing-runner")
-	srv2 := New(cfg, nil)
-	okPayload := `{"jit_config":"` + goodJIT + `","runner_name":"ci-runner-1"}`
-	rr2 := httptest.NewRecorder()
-	srv2.Handler().ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, "/run-jit", bytes.NewBufferString(okPayload)))
-	if rr2.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 when runner binary missing, got %d", rr2.Code)
 	}
 }
 

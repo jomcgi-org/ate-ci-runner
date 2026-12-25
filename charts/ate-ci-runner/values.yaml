@@ -1,5 +1,5 @@
 # Default values for ate-ci-runner.
-# Every security-relevant setting (image digest, egress hosts, RBE endpoints, RBAC)
+# Every security-relevant setting (image digest, egress hosts, RBAC)
 # is explicit here so reviewers can audit what runs in their cluster before installing.
 
 image:
@@ -62,11 +62,11 @@ runners:
   memory: 4Gi
   # Maximum concurrent ephemeral CI jobs for this Helm release.
   max: 4
-  # Idle runner actors (0 recommended; golden snapshots restore in ~500ms on demand).
+  # Idle standby runner actors (0 for compact snapshots; set > 0 for large multi-GiB snapshots; see docs/performance.md).
   min: 0
   # Concurrent runner actors packed onto one Substrate WorkerPool pod.
   perWorker: 2
-  # Idle ~12MiB WorkerPool host pods kept warm for ~500ms restores & seed refreshes (0 = scale to zero).
+  # Idle ~12MiB WorkerPool host pods kept warm for fast restores & seed refreshes (0 = scale to zero).
   warmWorkers: 1
   workDir: /tmp/runner-work
   spawnTimeout: 60s
@@ -75,7 +75,7 @@ runners:
   # Keep active CI jobs running across controller upgrades (set true only to abort on exit).
   deleteOnShutdown: false
   # Additional non-secret environment variables injected into runner /dispatch payloads
-  # (e.g. ACTIONS_CACHE_URL, CUSTOM_ACTIONS_RESULTS_URL, NATIVELINK_OIDC_AUDIENCE).
+  # (e.g. ACTIONS_CACHE_URL, CUSTOM_ACTIONS_RESULTS_URL).
   # Never put static secrets here; use Substrate egress header injection (actorJwt / credentialUri) instead.
   extraEnv: {}
 
@@ -92,16 +92,15 @@ substrate:
   # Optional Substrate Tag prefix for same-template incremental snapshots (set alongside tagRefresh.enabled=true).
   tagPrefix: ""
   actorPrefix: ""
-  # "dispatch" uses POST /dispatch (ate-ci-runner agent); "run-jit" uses POST /run-jit (legacy compat).
-  dispatchMode: dispatch
   # Optional Kubernetes cluster DNS domain (e.g. "cluster.local") appended to short ".svc"
-  # hostnames in egress.httpRules / httpsRules and rbe.endpoint for sandboxes without search domains.
+  # hostnames in egress rules (httpRules, httpsRules and TLS hosts). Use fully qualified
+  # hostnames in extraEnv when sandboxes have no DNS search domains.
   clusterDomain: ""
 
 # Per-actor default-deny EgressPolicy attached to every spawned sandbox runner.
 # Provider defaults (e.g. github-actions minimal hosts) are added automatically.
 egress:
-  # Named presets: github-actions, bazel-bcr, oci-registries, go-proxy, pypi, npm, alpine, rust,
+  # Example presets: github-actions, oci-registries, go-proxy, pypi, npm, alpine, rust,
   # and any name defined in extraPresets.
   presets: []
   # Your own reusable presets (name -> TLS hostnames, "*." wildcard allowed). List a name in
@@ -111,17 +110,11 @@ egress:
   extraPresets: {}
   # Additional TLS (port 443) SNI hostnames allowed from inside runner sandboxes.
   allowedHosts: []
-  # Optional plaintext HTTP/h2c rules (e.g. in-cluster NativeLink / BuildBuddy / Buildbarn RBE)
+  # Plaintext HTTP/h2c rules for services such as in-cluster caches
   # with optional gateway header injection (`effects.replaceHeaders[].actorJwt` or `credentialUri`).
   httpRules: []
   # Optional MITM-intercepted HTTPS rules with optional gateway header injection.
   httpsRules: []
-
-# Optional Remote Build Execution endpoint & instance passed to runners via
-# RBE_ENDPOINT / NATIVELINK_ENDPOINT and RBE_INSTANCE / NATIVELINK_INSTANCE.
-rbe:
-  endpoint: ""
-  instance: ""
 
 # Optional: manage a vanilla Agent Substrate WorkerPool ("gvisor" or "microvm").
 # Leave resources.limits.cpu/memory empty to auto-size:
@@ -149,7 +142,7 @@ workerPool:
   # Optional gVisor platform ("systrap" or "kvm"); ignored/omitted for microvm.
   sandboxClassPlatform: ""
   # Upstream Agent Substrate worker image (pin by digest in production).
-  workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.1@sha256:97ca74cd2cabc3fd28ac67790ed3b1f25b7b4247709a316ff374a428822c420e
+  workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.1.0@sha256:f2743fde2cf0a479ea4e0e058c62e4a3ca6ac09b3054384c1b3ce34aced9f6ca
   sandboxClassConfigRef: gvisor-default
   createServiceAccount: true
   # Defaults to "<workerPool.name>-worker" when empty.
@@ -226,10 +219,10 @@ seedRefresh:
   snapshotFidelity: memory
   goldenSnapshotMode: enabled
   containerCommand: []
-  # Extra environment variables passed into the ActorTemplate (e.g. WARMUP_CMD or BAZEL_WARM_TARGETS).
+  # Extra environment variables passed into the ActorTemplate (e.g. WARMUP_CMD).
   containerEnv: {}
   # Environment variables applied identically to the agent's warm commands (startup warmup and
-  # POST /warm) and to the CI runner (POST /dispatch and /run-jit), so client-environment drift
+  # POST /warm) and to the CI runner (POST /dispatch), so client-environment drift
   # does not invalidate build caches across a snapshot. Values must be strings. Per-request
   # variables (e.g. runners.extraEnv, tagRefresh.extraEnv) override them; CA and runner-internal
   # keys are rejected. Works with any containerCommand that runs `ate-ci-runner agent`; the
@@ -273,17 +266,14 @@ tagRefresh:
     appSecret: ""
     appApiUrl: ""
   # Dedicated maintenance actor egress policy (kept separate from untrusted PR runner egress
-  # so trusted maintenance can reach writable RBE/AC endpoints without exposing them to PRs).
+  # so trusted maintenance can reach writable caches without exposing them to PRs).
   egress:
     presets: []
     extraPresets: {}
     allowedHosts: []
     httpRules: []
     httpsRules: []
-  # Optional dedicated RBE endpoint & instance for maintenance /warm runs (e.g. writable AC).
-  rbe:
-    endpoint: ""
-    instance: ""
+  # Non-secret environment variables passed to the maintenance hook via POST /warm.
   extraEnv: {}
   keepTags: 2
   maxChainDepth: 24
@@ -336,7 +326,7 @@ trigger:
 # Optional: Kubernetes-native, Docker-free 3-layer warm seed builder CronJob.
 # Runs in strictly isolated containers to protect credentials:
 #   1. initContainer "checkout"      — mounts gitTokenSecret or gitAppSecret ONLY (no registry auth, no repo code)
-#   2. initContainer "warm"          — mounts ZERO Secrets and ZERO registry auth (runs Bazel/toolchain warmup safely)
+#   2. initContainer "warm"          — mounts ZERO Secrets and ZERO registry auth (runs toolchain warmup hooks)
 #   3. initContainer "registry-auth" — optional cloud registry auth hook writing `/var/run/registry/.dockerconfigjson`
 #   4. container     "publish"       — mounts registry auth ONLY (executes ZERO repo code)
 seedBuilder:
@@ -366,10 +356,10 @@ seedBuilder:
   # running AFTER `warm` to write `.dockerconfigjson` into `/var/run/registry` for `publish`.
   registryAuthInitContainer: null
   insecureRegistry: false
-  lockFiles:
-    - .bazelversion
-    - MODULE.bazel
-    - MODULE.bazel.lock
+  # Path to the toolchain cache in the published image.
+  cacheMount: /cache
+  # Workspace files whose contents determine when to rebuild the cache layer.
+  lockFiles: []
   warmTargets: ""
   prefetchTargets: ""
   preLayer2Cmd: ""
@@ -421,7 +411,6 @@ networkPolicy:
       - github.com
       - ghcr.io
       - pkg-containers.githubusercontent.com
-      - bcr.bazel.build
     seedBuilderDnsPatterns: []
     tagRefreshDnsHostnames:
       - github.com

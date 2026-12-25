@@ -25,7 +25,7 @@ func TestBuildTemplateFingerprintIncludesConfig(t *testing.T) {
 		t.Fatalf("expected GOLDEN_SNAPSHOT_MODE_ENABLED")
 	}
 
-	// Changing memory must change template fingerprint/name (M1).
+	// Changing memory must change template fingerprint/name.
 	cfg2 := cfg1
 	cfg2.MemoryBytes = 8 * 1024 * 1024 * 1024
 	_, name2, err := BuildTemplate(cfg2, digest)

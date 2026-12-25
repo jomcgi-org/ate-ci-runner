@@ -4,8 +4,9 @@
 # Instead of rebuilding OCI workspace images on every commit, keep the base
 # runtime image immutable (only rebuilt on toolchain/runner upgrades) and let
 # `tagRefresh` maintain a rolling chain of warm memory+rootfs Substrate Tags
-# tracking `main`. Ephemeral PR runners fork from the newest verified tag in
-# ~500ms with a hot build-tool JVM and a strictly read-only RBE Action Cache.
+# tracking `main`. Ephemeral PR runners fork from the newest verified tag with
+# a hot build-tool JVM and a strictly read-only RBE Action Cache (set
+# `runners.min > 0` for ~0s job-facing wait on multi-GiB snapshots; see docs/performance.md).
 
 provider:
   type: github
@@ -23,13 +24,15 @@ runners:
   min: 0
   perWorker: 1
   warmWorkers: 1
+  extraEnv:
+    RBE_ENDPOINT: grpc://nativelink.nativelink.svc.cluster.local:50051
+    NATIVELINK_ENDPOINT: grpc://nativelink.nativelink.svc.cluster.local:50051
 
 substrate:
   atespace: ci-incremental
   templatePrefix: ci-base-gs-
   tagPrefix: ci-warm-t-
   actorPrefix: gh-ci-
-  dispatchMode: dispatch
   clusterDomain: cluster.local
 
 # PR runners get read-only RBE Action Cache access.
@@ -47,9 +50,6 @@ egress:
         - nativelink.nativelink.svc
       ports:
         - 50051
-
-rbe:
-  endpoint: grpc://nativelink.nativelink.svc:50051
 
 workerPool:
   enabled: true
@@ -109,8 +109,9 @@ tagRefresh:
           - nativelink-trusted.nativelink.svc
         ports:
           - 50052
-  rbe:
-    endpoint: grpc://nativelink-trusted.nativelink.svc:50052
+  extraEnv:
+    RBE_ENDPOINT: grpc://nativelink-trusted.nativelink.svc.cluster.local:50052
+    NATIVELINK_ENDPOINT: grpc://nativelink-trusted.nativelink.svc.cluster.local:50052
   keepTags: 2
   maxChainDepth: 24
   maxBaseAge: "24h"

@@ -438,3 +438,51 @@ func TestPodProtectorLeaseOwnerKey(t *testing.T) {
 		t.Error("expected an error when neither owner nor pool name is usable")
 	}
 }
+
+func TestPodProtectorCustomLeasePrefix(t *testing.T) {
+	const prefix = "workers.example.org/CI_busy-"
+	now := time.Unix(1_800_000_000, 0)
+	p, err := NewPodProtector(PodProtectorConfig{
+		Namespace: "ns", PoolName: "pool", Owner: "runner",
+		LeaseAnnotationPrefix: prefix, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := strconv.FormatInt(now.Add(defaultLeaseTTL).Unix(), 10)
+	if got := p.annotationChanges(nil, true); got[prefix+"runner"] != fresh {
+		t.Fatalf("custom lease not renewed: %v", got)
+	}
+	changes := p.annotationChanges(map[string]string{
+		prefix + "sibling":                      fresh,
+		prefix + "expired":                      "0",
+		BusyLeaseAnnotationPrefix + "unrelated": "0",
+	}, false)
+	if v, ok := changes[prefix+"expired"]; !ok || v != nil || changes[DeletionCostAnnotation] != "1" || len(changes) != 2 {
+		t.Fatalf("expected only expired custom lease removal and sibling protection: %v", changes)
+	}
+}
+
+func TestPodProtectorLeasePrefixValidation(t *testing.T) {
+	cfg := PodProtectorConfig{Namespace: "ns", PoolName: "pool", Owner: strings.Repeat("x", 70)}
+	for _, prefix := range []string{
+		"busy-", "/busy-", "example.org/", "example.org/-bad", "example.org/a/b",
+		"example.org/bad!", "Bad.domain/busy-", "a..b/busy-", "example.org/" + strings.Repeat("a", 56),
+	} {
+		cfg.LeaseAnnotationPrefix = prefix
+		if _, err := NewPodProtector(cfg); err == nil {
+			t.Errorf("accepted invalid prefix %q", prefix)
+		}
+	}
+	for _, n := range []int{1, 30, 55} {
+		cfg.LeaseAnnotationPrefix = "example.org/" + strings.Repeat("a", n)
+		p, err := NewPodProtector(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, name, _ := strings.Cut(p.leaseKey, "/")
+		if len(name) != 63 || !strings.HasPrefix(p.leaseKey, cfg.LeaseAnnotationPrefix) {
+			t.Errorf("unexpected lease key %q", p.leaseKey)
+		}
+	}
+}

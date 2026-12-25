@@ -47,7 +47,6 @@ func runDoctor(args []string, stdout io.Writer) error {
 		egressConfigFile = fs.String("egress-config", "", "Optional YAML file defining presets, extraPresets, allowedHosts, and httpRules")
 		egressPresetsCSV = fs.String("egress-presets", "", "Comma-separated egress preset names")
 		egressHostsCSV   = fs.String("egress-hosts", "", "Comma-separated extra TLS allowed hostnames")
-		rbeService       = fs.String("rbe-http-host", "", "Optional in-cluster HTTP/h2c host:port added to actor EgressPolicy")
 		protectBusyPods  = fs.Bool("protect-busy-pods", false, "Also check that the ServiceAccount may list the WorkerPool pods")
 		poolNamespace    = fs.String("pool-namespace", "substrate-ci-runners", "Substrate WorkerPool namespace")
 		poolName         = fs.String("pool-name", "ci-runners", "Substrate WorkerPool name")
@@ -65,7 +64,7 @@ func runDoctor(args []string, stdout io.Writer) error {
 	var providerCheck doctor.Check
 	egress := doctor.EgressOptions{
 		Load: func() (substrate.EgressConfig, error) {
-			return loadEgressConfig(*egressConfigFile, splitCSV(*egressPresetsCSV), splitCSV(*egressHostsCSV), *rbeService)
+			return loadEgressConfig(*egressConfigFile, splitCSV(*egressPresetsCSV), splitCSV(*egressHostsCSV))
 		},
 		ClusterDomain: *clusterDomain,
 	}

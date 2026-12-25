@@ -23,6 +23,9 @@ type PodProtector interface {
 	ProtectBusyWorkers(ctx context.Context, busyPods map[string]struct{}) error
 }
 
+// DefaultMaxConcurrentSpawns is used when Config.MaxConcurrentSpawns is not positive.
+const DefaultMaxConcurrentSpawns = 4
+
 // Config configures the provider-agnostic runner controller.
 type Config struct {
 	MinRunners       int
@@ -30,6 +33,10 @@ type Config struct {
 	RunnersPerWorker int
 	ActorPrefix      string
 	SpawnTimeout     time.Duration
+	// MaxConcurrentSpawns bounds how many runners the controller starts at the same time,
+	// across all overlapping scale-ups.
+	// Defaults to DefaultMaxConcurrentSpawns.
+	MaxConcurrentSpawns int
 	// DeleteOnShutdown controls whether running jobs are deleted when the controller exits.
 	// Defaults to false so routine controller upgrades do not abort active CI jobs.
 	DeleteOnShutdown bool
@@ -53,8 +60,16 @@ type runnerRecord struct {
 	state      runnerState
 	uid        string
 	sourceTag  string
-	createdAt  time.Time
-	edgeDriven bool // true for webhook/edge spawns; false for level-triggered scale sets
+	createdAt  time.Time // when the slot was reserved, or the actor's create time when adopted
+	readyAt    time.Time // when stateCreating became stateIdle; zero until then and when adopted
+	edgeDriven bool      // true for webhook/edge spawns; false for level-triggered scale sets
+}
+
+// startedDuringSweep reports whether the runner was still starting at some point since
+// sweepStart. A cluster listing from that sweep can predate the start, so it is no evidence that
+// the runner exited or vanished.
+func (r *runnerRecord) startedDuringSweep(sweepStart time.Time) bool {
+	return r.state == stateCreating || (!r.readyAt.IsZero() && !r.readyAt.Before(sweepStart))
 }
 
 // Controller reconciles CI job demand from any provider.Provider onto Agent Substrate actors.
@@ -69,6 +84,8 @@ type Controller struct {
 	runnersPerWorker     int
 	actorPrefix          string
 	spawnTimeout         time.Duration
+	maxConcurrentSpawns  int
+	spawnSem             chan struct{} // one element per spawn in flight, controller-wide
 	deleteOnShutdown     bool
 	suspendedGracePeriod time.Duration
 	provider             provider.Provider
@@ -101,6 +118,9 @@ func New(
 	if cfg.SuspendedGracePeriod <= 0 {
 		cfg.SuspendedGracePeriod = 2 * time.Minute
 	}
+	if cfg.MaxConcurrentSpawns <= 0 {
+		cfg.MaxConcurrentSpawns = DefaultMaxConcurrentSpawns
+	}
 	return &Controller{
 		runners:              make(map[string]*runnerRecord),
 		minRunners:           cfg.MinRunners,
@@ -108,6 +128,8 @@ func New(
 		runnersPerWorker:     cfg.RunnersPerWorker,
 		actorPrefix:          cfg.ActorPrefix,
 		spawnTimeout:         cfg.SpawnTimeout,
+		maxConcurrentSpawns:  cfg.MaxConcurrentSpawns,
+		spawnSem:             make(chan struct{}, cfg.MaxConcurrentSpawns),
 		deleteOnShutdown:     cfg.DeleteOnShutdown,
 		suspendedGracePeriod: cfg.SuspendedGracePeriod,
 		provider:             prov,
@@ -120,9 +142,9 @@ func New(
 
 // HandleEvent processes a batch of job lifecycle and demand notifications from the provider.
 func (c *Controller) HandleEvent(ctx context.Context, ev provider.Event) error {
-	for _, started := range ev.Started {
-		c.handleJobStarted(started)
-	}
+	// Record the new demand before the blocking deletes below. Otherwise a concurrent Reap
+	// replaces the completed runners for jobs that no longer exist.
+	c.applyStartedAndDemand(ev)
 	var firstDeleteErr error
 	for _, completed := range ev.Completed {
 		if err := c.handleJobCompleted(ctx, completed); err != nil && firstDeleteErr == nil {
@@ -134,11 +156,7 @@ func (c *Controller) HandleEvent(ctx context.Context, ev provider.Event) error {
 			return err
 		}
 	}
-	if ev.AssignedJobs != nil {
-		if err := c.reconcileLevelDemand(ctx, *ev.AssignedJobs); err != nil {
-			return err
-		}
-	} else if ev.RetryPending {
+	if ev.AssignedJobs != nil || ev.RetryPending {
 		if err := c.retryLevelDemand(ctx); err != nil {
 			return err
 		}
@@ -159,16 +177,27 @@ func normalizeResult(raw string) string {
 	}
 }
 
-func (c *Controller) handleJobStarted(job provider.JobStarted) {
+// applyStartedAndDemand records the started jobs and the assigned-job count of ev in one step.
+func (c *Controller) applyStartedAndDemand(ev provider.Event) {
 	c.mu.Lock()
-	if rec, ok := c.runners[job.RunnerName]; ok && rec.state == stateIdle {
-		rec.state = stateBusy
+	for _, job := range ev.Started {
+		if rec, ok := c.runners[job.RunnerName]; ok && rec.state == stateIdle {
+			rec.state = stateBusy
+		}
+	}
+	if ev.AssignedJobs != nil {
+		c.hasLevelDemand = true
+		c.levelAssignedJobs = max(0, *ev.AssignedJobs)
+		c.publishMetricsLocked()
 	}
 	c.mu.Unlock()
-	c.logger.Info("job started",
-		slog.String("job_id", job.JobID),
-		slog.String("runner", job.RunnerName),
-	)
+
+	for _, job := range ev.Started {
+		c.logger.Info("job started",
+			slog.String("job_id", job.JobID),
+			slog.String("runner", job.RunnerName),
+		)
+	}
 }
 
 func (c *Controller) handleJobCompleted(ctx context.Context, job provider.JobCompleted) error {
@@ -242,73 +271,216 @@ func (c *Controller) handleJobCompleted(ctx context.Context, job provider.JobCom
 }
 
 func (c *Controller) spawnEdge(ctx context.Context, count int) error {
-	for range count {
-		if err := c.reserveAndStartRunner(ctx, true); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *Controller) reconcileLevelDemand(ctx context.Context, assignedJobs int) error {
 	c.mu.Lock()
-	c.hasLevelDemand = true
-	c.levelAssignedJobs = max(0, assignedJobs)
-	effectiveMax := c.effectiveMaxRunnersLocked()
-	desired := min(effectiveMax, c.minRunners+c.levelAssignedJobs)
-	current := c.nonDeletingCountLocked()
-	// Level demand is clamped to effectiveMax and never reaches reserveAndStartRunner's limit
-	// check, so count jobs that wait for a slot here (idle standbys alone do not count).
-	if current >= effectiveMax && c.levelAssignedJobs > effectiveMax {
-		c.metrics.capacityExhausted.WithLabelValues(capacityReasonMaxRunners).Inc()
-	}
-	c.publishMetricsLocked()
+	free := max(0, c.effectiveMaxRunnersLocked()-c.nonDeletingCountLocked())
+	names := c.reserveRunnersLocked(min(count, free), true)
 	c.mu.Unlock()
 
-	if desired <= current {
-		return nil
+	fatal, retryable := c.startReservedRunners(ctx, names)
+	if fatal != nil {
+		return fatal
 	}
-
-	scaleUp := desired - current
-	c.logger.Info("scaling up ephemeral runners",
-		slog.Int("current", current),
-		slog.Int("desired", desired),
-		slog.Int("scale_up", scaleUp),
-	)
-
-	for range scaleUp {
-		if err := c.reserveAndStartRunner(ctx, false); err != nil {
-			if errors.Is(err, provider.ErrAtCapacity) || isResourceExhausted(err) {
-				c.logger.Warn("worker pool at capacity; keeping active runners and retrying later",
-					slog.Int("active_runners", c.activeCount()),
-					slog.Int("desired", desired),
-					slog.String("error", err.Error()),
-				)
-				return nil
-			}
-			if isTransientActorRPCError(ctx, err) {
-				c.logger.Warn("transient runner spawn failure; keeping session alive and retrying on reap",
-					slog.Int("active_runners", c.activeCount()),
-					slog.Int("desired", desired),
-					slog.String("error", err.Error()),
-				)
-				return nil
-			}
-			return err
-		}
+	if retryable != nil {
+		return retryable
+	}
+	if len(names) < count {
+		c.metrics.capacityExhausted.WithLabelValues(capacityReasonMaxRunners).Inc()
+		return provider.ErrAtCapacity
 	}
 	return nil
 }
 
+// retryLevelDemand starts the runners missing from the last known demand. It reads the demand
+// and reserves under one lock, so it always uses the newest value.
 func (c *Controller) retryLevelDemand(ctx context.Context) error {
 	c.mu.Lock()
 	if !c.hasLevelDemand {
 		c.mu.Unlock()
 		return nil
 	}
-	assigned := c.levelAssignedJobs
+	plan := c.reserveLevelDemandLocked()
 	c.mu.Unlock()
-	return c.reconcileLevelDemand(ctx, assigned)
+	return c.startLevelScaleUp(ctx, plan)
+}
+
+// levelScaleUp is the outcome of one locked level-demand reservation.
+type levelScaleUp struct {
+	current int
+	desired int
+	names   []string // reserved in stateCreating, not started yet
+}
+
+// reserveLevelDemandLocked reserves every runner missing from the current level demand. All
+// slots are taken before the lock is released, so a concurrent reconcile counts them and does
+// not spawn for the same jobs.
+func (c *Controller) reserveLevelDemandLocked() levelScaleUp {
+	effectiveMax := c.effectiveMaxRunnersLocked()
+	plan := levelScaleUp{
+		current: c.nonDeletingCountLocked(),
+		desired: min(effectiveMax, c.minRunners+c.levelAssignedJobs),
+	}
+	// Level demand is clamped to effectiveMax, so count jobs that wait for a slot here
+	// (idle standbys alone do not count).
+	if plan.current >= effectiveMax && c.levelAssignedJobs > effectiveMax {
+		c.metrics.capacityExhausted.WithLabelValues(capacityReasonMaxRunners).Inc()
+	}
+	plan.names = c.reserveRunnersLocked(plan.desired-plan.current, false)
+	return plan
+}
+
+func (c *Controller) startLevelScaleUp(ctx context.Context, plan levelScaleUp) error {
+	if len(plan.names) == 0 {
+		return nil
+	}
+	c.logger.Info("scaling up ephemeral runners",
+		slog.Int("current", plan.current),
+		slog.Int("desired", plan.desired),
+		slog.Int("scale_up", len(plan.names)),
+	)
+
+	fatal, retryable := c.startReservedRunners(ctx, plan.names)
+	if fatal != nil {
+		return fatal
+	}
+	if retryable != nil {
+		msg := "transient runner spawn failure; keeping session alive and retrying on reap"
+		if isAtCapacity(retryable) {
+			msg = "worker pool at capacity; keeping active runners and retrying later"
+		}
+		c.logger.Warn(msg,
+			slog.Int("active_runners", c.activeCount()),
+			slog.Int("desired", plan.desired),
+			slog.String("error", retryable.Error()),
+		)
+	}
+	return nil
+}
+
+// reserveRunnersLocked records n new runners in stateCreating and returns their names. Callers
+// must pass the names to startReservedRunners, which starts or releases each of them.
+func (c *Controller) reserveRunnersLocked(n int, edgeDriven bool) []string {
+	var names []string
+	for range n {
+		name := c.actorPrefix + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+		c.runners[name] = &runnerRecord{
+			state:      stateCreating,
+			createdAt:  time.Now(),
+			edgeDriven: edgeDriven,
+		}
+		names = append(names, name)
+	}
+	c.publishMetricsLocked()
+	return names
+}
+
+func (c *Controller) releaseReservations(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, name := range names {
+		delete(c.runners, name)
+	}
+	c.publishMetricsLocked()
+}
+
+// acquireSpawnSlot waits for a controller-wide spawn slot. It returns false, without a slot, once
+// ctx is done.
+func (c *Controller) acquireSpawnSlot(ctx context.Context) bool {
+	select {
+	case c.spawnSem <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+	// select picks at random when both cases are ready.
+	if ctx.Err() != nil {
+		c.releaseSpawnSlot()
+		return false
+	}
+	return true
+}
+
+func (c *Controller) releaseSpawnSlot() { <-c.spawnSem }
+
+// startReservedRunners starts reserved runners. Overlapping calls share maxConcurrentSpawns
+// slots. The first error, or a cancelled ctx, releases every reservation that has not started.
+// Spawns already in flight run to completion before the call returns. It reports the first
+// fatal error and the first error that a later retry can clear.
+func (c *Controller) startReservedRunners(ctx context.Context, names []string) (fatal, retryable error) {
+	var (
+		mu   sync.Mutex // guards next, fatal, and retryable
+		next int
+		wg   sync.WaitGroup
+	)
+	// claimCtx ends when ctx does or when no reservation is left to claim, so that workers do
+	// not wait for a slot they cannot use.
+	claimCtx, stopClaims := context.WithCancel(ctx)
+	defer stopClaims()
+
+	claim := func() (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if next == len(names) {
+			return "", false
+		}
+		name := names[next]
+		next++
+		if next == len(names) {
+			stopClaims()
+		}
+		return name, true
+	}
+	// releaseUnstarted reports whether any reservation was left to release.
+	releaseUnstarted := func() bool {
+		mu.Lock()
+		unstarted := names[next:]
+		next = len(names)
+		mu.Unlock()
+		stopClaims()
+		c.releaseReservations(unstarted)
+		return len(unstarted) > 0
+	}
+	record := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if isAtCapacity(err) || isTransientActorRPCError(ctx, err) {
+			if retryable == nil {
+				retryable = err
+			}
+		} else if fatal == nil {
+			fatal = err
+		}
+	}
+	for range min(c.maxConcurrentSpawns, len(names)) {
+		wg.Go(func() {
+			for {
+				if !c.acquireSpawnSlot(claimCtx) {
+					// Reservations can only be left here when ctx itself was cancelled.
+					if releaseUnstarted() {
+						record(fmt.Errorf("start reserved runners: %w", ctx.Err()))
+					}
+					return
+				}
+				name, ok := claim()
+				if !ok {
+					c.releaseSpawnSlot()
+					return
+				}
+				err := c.startRunner(ctx, name)
+				if err != nil {
+					record(err)
+					releaseUnstarted()
+				}
+				c.releaseSpawnSlot()
+				if err != nil {
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return fatal, retryable
 }
 
 func (c *Controller) nonDeletingCountLocked() int {
@@ -373,6 +545,11 @@ func isResourceExhausted(err error) bool {
 	return ok && code == codes.ResourceExhausted
 }
 
+// isAtCapacity reports whether err means that no runner slot or worker is free right now.
+func isAtCapacity(err error) bool {
+	return errors.Is(err, provider.ErrAtCapacity) || isResourceExhausted(err)
+}
+
 // isTransientActorRPCError reports whether err is a transient per-actor RPC
 // timeout or contention error (DeadlineExceeded, Aborted, ResourceExhausted, or
 // a local context.DeadlineExceeded while parentCtx is still live) that should
@@ -396,31 +573,13 @@ func isTransientActorRPCError(parentCtx context.Context, err error) bool {
 	return errors.Is(err, context.DeadlineExceeded)
 }
 
-func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool) error {
-	name := c.actorPrefix + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
-
-	// Reserve capacity & runner name BEFORE any remote calls (fixes H5 & H6 races).
-	c.mu.Lock()
-	if c.nonDeletingCountLocked() >= c.effectiveMaxRunnersLocked() {
-		c.mu.Unlock()
-		c.metrics.capacityExhausted.WithLabelValues(capacityReasonMaxRunners).Inc()
-		return provider.ErrAtCapacity
-	}
-	c.runners[name] = &runnerRecord{
-		state:      stateCreating,
-		createdAt:  time.Now(),
-		edgeDriven: edgeDriven,
-	}
-	c.publishMetricsLocked()
-	c.mu.Unlock()
-
+// startRunner spawns the runner reserved as name. On failure it releases the reservation, or
+// keeps it in stateDeleting when the actor may still exist.
+func (c *Controller) startRunner(ctx context.Context, name string) error {
 	releaseReservation := true
 	defer func() {
 		if releaseReservation {
-			c.mu.Lock()
-			delete(c.runners, name)
-			c.publishMetricsLocked()
-			c.mu.Unlock()
+			c.releaseReservations([]string{name})
 		}
 	}()
 
@@ -471,6 +630,7 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 	c.mu.Lock()
 	if rec, ok := c.runners[name]; ok {
 		rec.state = stateIdle
+		rec.readyAt = time.Now()
 		rec.uid = res.UID
 		rec.sourceTag = seed.SourceTag
 	}
@@ -493,9 +653,10 @@ func (c *Controller) reserveAndStartRunner(ctx context.Context, edgeDriven bool)
 	return nil
 }
 
-// Reap deletes exited/crashed actors (never killing in-flight creating actors), retries
-// failed deletions, adopts running actors after controller restart, prunes vanished runners
-// created before the sweep began, and retries unsatisfied level-triggered demand.
+// Reap deletes exited/crashed actors (never killing actors that were still starting when the
+// sweep began), retries failed deletions, adopts running actors after controller restart, prunes
+// vanished runners that were ready before the sweep began, and retries unsatisfied
+// level-triggered demand.
 func (c *Controller) Reap(ctx context.Context) {
 	sweepStart := time.Now()
 	reapCtx, reapCancel := context.WithTimeout(ctx, 15*time.Second)
@@ -538,17 +699,17 @@ func (c *Controller) Reap(ctx context.Context) {
 		}
 	}
 
-	// Delete exited/crashed/old-suspended actors, skipping anything currently being created
-	// or already handled by retryDeletes in this sweep.
+	// Delete exited/crashed/old-suspended actors, skipping anything that was still starting
+	// when the sweep began or already handled by retryDeletes in this sweep.
 	for _, info := range exited {
 		if _, handled := handledDeletes[info.Name]; handled {
 			continue
 		}
 		c.mu.Lock()
 		rec, tracked := c.runners[info.Name]
-		isCreating := tracked && rec.state == stateCreating
+		starting := tracked && rec.startedDuringSweep(sweepStart)
 		c.mu.Unlock()
-		if isCreating {
+		if starting {
 			continue
 		}
 		if !tracked && !info.CreateTime.IsZero() && sweepStart.Sub(info.CreateTime) < c.suspendedGracePeriod {
@@ -571,7 +732,7 @@ func (c *Controller) Reap(ctx context.Context) {
 	}
 
 	c.mu.Lock()
-	// Adopt running actors left over from a previous controller pod instance (H6),
+	// Adopt running actors left over from a previous controller pod instance,
 	// skipping any actor already handled by retryDeletes in this sweep.
 	for name, info := range activeOnCluster {
 		if _, handled := handledDeletes[name]; handled {
@@ -591,9 +752,9 @@ func (c *Controller) Reap(ctx context.Context) {
 			c.logger.Info("adopted running runner actor", slog.String("runner", name))
 		}
 	}
-	// Prune only runners created BEFORE sweepStart that are absent from cluster state (H5).
+	// Prune only runners created and ready BEFORE sweepStart that are absent from cluster state.
 	for name, rec := range c.runners {
-		if rec.state == stateCreating || rec.state == stateDeleting {
+		if rec.state == stateDeleting || rec.startedDuringSweep(sweepStart) {
 			continue
 		}
 		if !rec.createdAt.Before(sweepStart) {
@@ -613,7 +774,7 @@ func (c *Controller) Reap(ctx context.Context) {
 	}
 
 	// Retry unsatisfied level-triggered demand in case HPA added worker capacity
-	// or a stale idle runner was just recycled onto a newer warm tag (H12).
+	// or a stale idle runner was just recycled onto a newer warm tag.
 	if err := c.retryLevelDemand(ctx); err != nil {
 		c.logger.Warn("reap retry demand failed", slog.String("error", err.Error()))
 	}

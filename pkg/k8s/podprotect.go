@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -26,18 +27,21 @@ const (
 
 	// BusyLeaseAnnotationPrefix prefixes the per-owner lease annotations on worker pods.
 	// The value is the Unix time in seconds at which the lease expires.
-	BusyLeaseAnnotationPrefix = "ate-ci-runner.jomcgi.dev/busy-"
+	BusyLeaseAnnotationPrefix = "ate-ci-runner.io/busy-"
 
 	defaultLeaseTTL = 90 * time.Second
 
-	// Kubernetes limits the name part of an annotation key (after "/") to 63 characters.
-	maxLeaseOwnerLen = 63 - len("busy-")
+	leaseOwnerHashBytes = 4
 
 	// patchAttempts bounds the re-reads after another writer changed the pod.
 	patchAttempts = 3
 )
 
-var errConflict = errors.New("pod changed since it was read")
+var (
+	errConflict      = errors.New("pod changed since it was read")
+	leaseDomainLabel = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+	leaseNamePrefix  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+)
 
 // PodProtectorConfig configures a lightweight in-cluster Kubernetes PodProtector.
 //
@@ -56,6 +60,9 @@ type PodProtectorConfig struct {
 	// Owner identifies this controller among those that share the pool, normally its
 	// Substrate atespace. Defaults to PoolName.
 	Owner string
+	// LeaseAnnotationPrefix defaults to BusyLeaseAnnotationPrefix. All controllers
+	// sharing a pool must use the same prefix and leave room for an 8-digit owner hash.
+	LeaseAnnotationPrefix string
 	// LeaseTTL is how long a busy lease outlives its last refresh (default 90s). It must be
 	// longer than the interval between ProtectBusyWorkers calls.
 	LeaseTTL time.Duration
@@ -72,14 +79,15 @@ type PodProtectorConfig struct {
 // PodProtector updates busy leases and pod-deletion-cost annotations on WorkerPool pods
 // so HPA/KEDA scale-downs evict idle workers before workers hosting active CI or refresh actors.
 type PodProtector struct {
-	apiBaseURL string
-	namespace  string
-	poolName   string
-	leaseKey   string
-	leaseTTL   time.Duration
-	tokenFile  string
-	client     *http.Client
-	now        func() time.Time
+	apiBaseURL  string
+	namespace   string
+	poolName    string
+	leasePrefix string
+	leaseKey    string
+	leaseTTL    time.Duration
+	tokenFile   string
+	client      *http.Client
+	now         func() time.Time
 }
 
 // NewPodProtector constructs a PodProtector targeting a single WorkerPool namespace and name.
@@ -89,9 +97,27 @@ func NewPodProtector(cfg PodProtectorConfig) (*PodProtector, error) {
 	if ns == "" || pool == "" {
 		return nil, errors.New("pod protector requires non-empty namespace and pool name")
 	}
-	owner := sanitizeLeaseOwner(cfg.Owner)
+	prefix := cfg.LeaseAnnotationPrefix
+	if prefix == "" {
+		prefix = BusyLeaseAnnotationPrefix
+	}
+	domain, name, ok := strings.Cut(prefix, "/")
+	if !ok || len(domain) > 253 || !leaseNamePrefix.MatchString(name) {
+		return nil, fmt.Errorf("invalid lease annotation prefix %q: expected domain/name", prefix)
+	}
+	for label := range strings.SplitSeq(domain, ".") {
+		if !leaseDomainLabel.MatchString(label) {
+			return nil, fmt.Errorf("invalid lease annotation domain %q", domain)
+		}
+	}
+	// Kubernetes limits the name after "/" to 63 characters.
+	maxLeaseOwnerLen := 63 - len(name)
+	if maxLeaseOwnerLen < hex.EncodedLen(leaseOwnerHashBytes) {
+		return nil, fmt.Errorf("lease annotation prefix %q leaves too little space for the owner hash", prefix)
+	}
+	owner := sanitizeLeaseOwner(cfg.Owner, maxLeaseOwnerLen)
 	if owner == "" {
-		owner = sanitizeLeaseOwner(pool)
+		owner = sanitizeLeaseOwner(pool, maxLeaseOwnerLen)
 	}
 	if owner == "" {
 		return nil, fmt.Errorf("pod protector owner %q and pool name %q have no valid annotation characters", cfg.Owner, pool)
@@ -110,21 +136,22 @@ func NewPodProtector(cfg PodProtectorConfig) (*PodProtector, error) {
 	}
 
 	return &PodProtector{
-		apiBaseURL: resolveAPIBaseURL(cfg.APIBaseURL),
-		namespace:  ns,
-		poolName:   pool,
-		leaseKey:   BusyLeaseAnnotationPrefix + owner,
-		leaseTTL:   ttl,
-		tokenFile:  strings.TrimSpace(cfg.TokenFile),
-		client:     httpClient,
-		now:        now,
+		apiBaseURL:  resolveAPIBaseURL(cfg.APIBaseURL),
+		namespace:   ns,
+		poolName:    pool,
+		leasePrefix: prefix,
+		leaseKey:    prefix + owner,
+		leaseTTL:    ttl,
+		tokenFile:   strings.TrimSpace(cfg.TokenFile),
+		client:      httpClient,
+		now:         now,
 	}, nil
 }
 
 // sanitizeLeaseOwner maps owner to a valid annotation key suffix. Whenever normalization
 // alters owner (e.g. case folding, punctuation replacement, trimming) or truncates it,
-// a short hash of the full owner is appended so distinct owners never collide.
-func sanitizeLeaseOwner(owner string) string {
+// a short hash of the full owner distinguishes otherwise identical suffixes.
+func sanitizeLeaseOwner(owner string, maxLeaseOwnerLen int) string {
 	clean := strings.Trim(strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.' {
 			return r
@@ -138,16 +165,13 @@ func sanitizeLeaseOwner(owner string) string {
 		return clean
 	}
 	sum := sha256.Sum256([]byte(owner))
-	suffix := "-" + hex.EncodeToString(sum[:4])
-	prefix := clean
-	if len(prefix) > maxLeaseOwnerLen-len(suffix) {
-		prefix = prefix[:maxLeaseOwnerLen-len(suffix)]
+	hash := hex.EncodeToString(sum[:leaseOwnerHashBytes])
+	keep := maxLeaseOwnerLen - len(hash) - 1
+	if keep <= 0 {
+		return hash
 	}
-	prefix = strings.TrimRight(prefix, "-.")
-	if prefix == "" {
-		return hex.EncodeToString(sum[:4])
-	}
-	return prefix + suffix
+	prefix := strings.TrimRight(clean[:min(keep, len(clean))], "-.")
+	return prefix + "-" + hash
 }
 
 type podList struct {
@@ -229,7 +253,7 @@ func (p *PodProtector) annotationChanges(current map[string]string, busy bool) m
 	changes := map[string]any{}
 	protected := busy
 	for key, value := range current {
-		if !strings.HasPrefix(key, BusyLeaseAnnotationPrefix) || key == p.leaseKey {
+		if !strings.HasPrefix(key, p.leasePrefix) || key == p.leaseKey {
 			continue
 		}
 		if leaseRemaining(value, now) > 0 {

@@ -22,7 +22,7 @@ type Provider interface {
    - `Env`: extra environment variables for the runner process.
    - `WorkDir`: working directory under `/tmp/`.
 3. **`DefaultEgressHosts()`** returns only the minimal TLS hostnames the provider's runner binary needs to talk back to the CI control plane.
-4. The controller handles everything else: choosing the newest ready golden-snapshot `ActorTemplate`, creating the actor with its default-deny `EgressPolicy`, resuming it in ~500ms, posting `Bootstrap` to `POST /dispatch` over mTLS `atenet-router`, reaping exited actors, and emitting Prometheus HPA metrics.
+4. The controller handles everything else: choosing the newest ready golden-snapshot `ActorTemplate`, creating the actor with its default-deny `EgressPolicy`, resuming it from the snapshot, posting `Bootstrap` to `POST /dispatch` over mTLS `atenet-router`, reaping exited actors, and emitting Prometheus HPA metrics.
 
 ## Candidate providers
 

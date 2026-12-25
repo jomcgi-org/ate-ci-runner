@@ -209,10 +209,9 @@ func TestSpawnRunnerDispatchesGenericAndReturnsUID(t *testing.T) {
 		Atespace:            "ci-runners",
 		TemplatePref:        "ci-runner-",
 		ActorPrefix:         "ci-runner-",
-		DispatchMode:        DispatchModeGeneric,
-		HTTPEgress:          []HTTPEgressRule{{Hostnames: []string{"rbe.svc.cluster.local"}, Ports: []int32{50051}}},
+		HTTPEgress:          []HTTPEgressRule{{Hostnames: []string{"cache.ci.svc.cluster.local"}, Ports: []int32{50051}}},
 		TLSHosts:            []string{"github.com"},
-		RBEEndpoint:         "grpc://rbe.svc.cluster.local:50051",
+		ExtraEnv:            map[string]string{"CACHE_URL": "grpc://cache.ci.svc.cluster.local:50051", "MODE": "default"},
 		AllowInsecureRouter: true,
 	}, nil)
 	if err != nil {
@@ -225,6 +224,7 @@ func TestSpawnRunnerDispatchesGenericAndReturnsUID(t *testing.T) {
 		SourceTag:    "ci-runner-t-2-abcdef123456-1700000000",
 	}, provider.Bootstrap{
 		Command: []string{"/opt/actions-runner/bin/Runner.Listener", "run", "--jitconfig", "xyz"},
+		Env:     map[string]string{"MODE": "provider"},
 		WorkDir: "/tmp/runner-work",
 	})
 	if err != nil {
@@ -239,8 +239,8 @@ func TestSpawnRunnerDispatchesGenericAndReturnsUID(t *testing.T) {
 	if receivedHeader != "ci-runners/ci-runner-abc" {
 		t.Fatalf("unexpected target header: %q", receivedHeader)
 	}
-	if received.Env["RBE_ENDPOINT"] != "grpc://rbe.svc.cluster.local:50051" {
-		t.Fatalf("expected RBE_ENDPOINT injected, got %+v", received.Env)
+	if received.RunnerName != "ci-runner-abc" || received.Env["MODE"] != "provider" || received.Env["CACHE_URL"] != "grpc://cache.ci.svc.cluster.local:50051" {
+		t.Fatalf("unexpected dispatch payload: %+v", received)
 	}
 	pol := fake.egressPolicies["ci-runner-abc"]
 	if pol == nil || len(pol.Rules) != 2 {
@@ -417,19 +417,16 @@ func TestActiveSeedTemplateFallsBackToNonGoldenTemplate(t *testing.T) {
 }
 
 func TestQualifyClusterDomainExpandsShortSvcHosts(t *testing.T) {
-	got := QualifyClusterEndpoint("grpc://nativelink.nativelink.svc:50051", "cluster.local")
-	if got != "grpc://nativelink.nativelink.svc.cluster.local:50051" {
-		t.Fatalf("unexpected endpoint %q", got)
-	}
-	if unchanged := QualifyClusterEndpoint("grpc://rbe.example.com:443", "cluster.local"); unchanged != "grpc://rbe.example.com:443" {
-		t.Fatalf("expected non-.svc endpoint unchanged, got %q", unchanged)
-	}
 	cfg := QualifyEgressConfig(EgressConfig{
-		HTTPRules:    []HTTPEgressRule{{Hostnames: []string{"nativelink.nativelink.svc"}, Ports: []int32{50051}}},
+		HTTPRules:    []HTTPEgressRule{{Hostnames: []string{"build.ci.svc"}, Ports: []int32{50051}}},
+		HTTPSRules:   []HTTPSEgressRule{{Hostnames: []string{"registry.ci.svc"}, Ports: []int32{443}}},
 		AllowedHosts: []string{"cache.ci.svc", "github.com"},
 	}, "cluster.local")
-	if cfg.HTTPRules[0].Hostnames[0] != "nativelink.nativelink.svc.cluster.local" {
+	if cfg.HTTPRules[0].Hostnames[0] != "build.ci.svc.cluster.local" {
 		t.Fatalf("unexpected qualified host %v", cfg.HTTPRules[0].Hostnames)
+	}
+	if cfg.HTTPSRules[0].Hostnames[0] != "registry.ci.svc.cluster.local" {
+		t.Fatalf("unexpected qualified HTTPS host %v", cfg.HTTPSRules[0].Hostnames)
 	}
 	if cfg.AllowedHosts[0] != "cache.ci.svc.cluster.local" || cfg.AllowedHosts[1] != "github.com" {
 		t.Fatalf("unexpected qualified allowed hosts %v", cfg.AllowedHosts)
@@ -474,6 +471,14 @@ func TestActiveSeedSelectsNewestCompletedSameTemplateTag(t *testing.T) {
 				Status: &ateapi.TagStatus{
 					ActorTemplateUid: "uid-tpl-1",
 					Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING}},
+				},
+			},
+			// Newer completed staging tag (not verified yet) must be ignored.
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "stg-ci-runner-t-3-cccc-3", CreateTime: timestamppb.New(t3)},
+				Status: &ateapi.TagStatus{
+					ActorTemplateUid: "uid-tpl-1",
+					Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED}},
 				},
 			},
 			// Newer completed tag from a different template UID must be ignored.
@@ -648,6 +653,76 @@ func TestListActiveRunnersSurfacesDeletingRunnersForReap(t *testing.T) {
 	for _, info := range state.Exited {
 		if !info.CreateTime.IsZero() {
 			t.Fatalf("deleting actor %s must have zero CreateTime to bypass suspended grace period", info.Name)
+		}
+	}
+}
+
+func TestValidateTagPrefixReservesStagingPrefix(t *testing.T) {
+	conn := startFakeControl(t, &fakeControl{})
+	for prefix, wantOK := range map[string]bool{
+		"":             true,
+		"ci-":          true,
+		"ci-stg-":      true,
+		"stage-":       true,
+		"sta-":         true,
+		"stg-":         false,
+		"stg-ci-":      false,
+		"STG-ci-":      false,
+		"  Stg-ci-t- ": false,
+		// These match every staging tag, because "stg-" starts with them.
+		"s":   false,
+		"st":  false,
+		"stg": false,
+	} {
+		if err := ValidateTagPrefix(prefix); (err == nil) != wantOK {
+			t.Errorf("ValidateTagPrefix(%q) = %v, want ok %t", prefix, err, wantOK)
+		}
+		_, err := NewClient(conn, "http://unused", nil, ClientConfig{
+			Atespace:            "ci-runners",
+			TemplatePref:        "ci-runner-gs-",
+			TagPrefix:           prefix,
+			ActorPrefix:         "ci-runner-",
+			AllowInsecureRouter: true,
+		}, nil)
+		if (err == nil) != wantOK {
+			t.Errorf("NewClient with tag prefix %q: error %v, want ok %t", prefix, err, wantOK)
+		}
+	}
+}
+
+// TestActiveSeedSkipsStagingTagsForAnyPrefix bypasses the check in NewClient: even with a prefix
+// that matches staging tags, an unverified tag is not dispatched.
+func TestActiveSeedSkipsStagingTagsForAnyPrefix(t *testing.T) {
+	now := time.Now()
+	fake := &fakeControl{
+		templates: []*ateapi.ActorTemplate{{
+			Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-gs-v1", Uid: "uid-tpl-1", CreateTime: timestamppb.New(now)},
+			Status: &ateapi.ActorTemplateStatus{
+				GoldenSnapshotStatus: &ateapi.GoldenSnapshotStatus{GoldenTag: &ateapi.ObjectRef{Name: "golden-1"}},
+			},
+		}},
+		tags: []*ateapi.Tag{{
+			Metadata: &ateapi.ResourceMetadata{Name: "stg-ci-1-aaaaaaaaaaaa-1797978000", CreateTime: timestamppb.New(now)},
+			Status: &ateapi.TagStatus{
+				ActorTemplateUid: "uid-tpl-1",
+				Snapshot:         &ateapi.Snapshot{DurableSnapshot: &ateapi.SnapshotStorage{State: ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED}},
+			},
+		}},
+	}
+	client, err := NewClient(startFakeControl(t, fake), "http://unused", nil, ClientConfig{
+		Atespace:            "ci-runners",
+		TemplatePref:        "ci-runner-gs-",
+		ActorPrefix:         "ci-runner-",
+		AllowInsecureRouter: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"stg-ci-", "s"} {
+		client.cfg.TagPrefix = prefix
+		seed, err := client.ActiveSeed(context.Background())
+		if err != nil || seed.TemplateName != "ci-runner-gs-v1" || seed.SourceTag != "" {
+			t.Errorf("prefix %q: ActiveSeed = %+v, %v; want the base golden snapshot", prefix, seed, err)
 		}
 	}
 }

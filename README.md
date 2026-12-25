@@ -2,9 +2,9 @@
 
 Ephemeral, gVisor-sandboxed CI runners powered by **Agent Substrate** (`ate.dev`) golden snapshots.
 
-Instead of cold-booting a Kubernetes Pod (and a cold JVM/toolchain/cache) per CI job, `ate-ci-runner` restores a pre-warmed **Agent Substrate** golden memory snapshot in ~500ms, attaches a default-deny per-actor `EgressPolicy`, runs exactly one CI job, and deletes the actor when the job finishes.
+Instead of cold-booting a Kubernetes Pod (and a cold JVM/toolchain/cache) per CI job, `ate-ci-runner` restores a pre-warmed **Agent Substrate** golden snapshot (sub-second p50 on compact base images, ~12–18s p50 on 14 GiB warm caches, or ~0s job-facing wait with a standby pool), attaches a default-deny per-actor `EgressPolicy`, runs exactly one CI job, and deletes the actor when the job finishes. See [Performance](#performance) and [docs/performance.md](docs/performance.md) for measured p50/p95/p99 numbers.
 
-Works on **vanilla Agent Substrate** (`v1.0.1+` Systrap gVisor with `GOLDEN_SNAPSHOT_MODE_ENABLED`) — no custom runtime fork and no `kubectl-ate` CLI image required.
+Works on **vanilla Agent Substrate** (`v1.0.1+`, default worker image pinned to `v1.1.0` Systrap gVisor with `GOLDEN_SNAPSHOT_MODE_ENABLED`) — no custom runtime fork and no `kubectl-ate` CLI image required.
 
 ## Architecture
 
@@ -18,7 +18,7 @@ Works on **vanilla Agent Substrate** (`v1.0.1+` Systrap gVisor with `GOLDEN_SNAP
   └─────────────────────────┘                          │  - Per-actor EgressPolicy    │
              ▲                                         │  - Systrap gVisor WorkerPool │
              │ Prometheus HPA demand metric            └──────────────┬───────────────┘
-             ▼                                                        │ ~500ms restore
+             ▼                                                        │ snapshot restore
   ┌─────────────────────────┐                          ┌──────────────▼───────────────┐
   │ HorizontalPodAutoscaler │                          │ Single-use Runner Actor      │
   └─────────────────────────┘                          │ (ate-ci-runner agent)        │
@@ -32,12 +32,27 @@ Works on **vanilla Agent Substrate** (`v1.0.1+` Systrap gVisor with `GOLDEN_SNAP
 One static distroless Go binary covers the full lifecycle with **zero Docker daemon and zero CI-provider lock-in**:
 
 - **`ate-ci-runner serve`** — Pluggable CI runner controller (`pkg/provider.Provider`) bridging CI job demand to Agent Substrate actors + Prometheus HPA/KEDA metrics. Supports optional `--tag-prefix` to spawn runners from the newest verified same-template Substrate `Tag` (falling back to the template's base golden snapshot). Ships with **GitHub Actions Runner Scale Sets** (`github`) and a neutral authenticated HTTP API (**`webhook`**) built in; see [docs/providers.md](docs/providers.md). An opt-in loopback endpoint (`trigger.enabled`) runs the refresh CronJobs on demand; see [On-demand refresh](#on-demand-refresh).
-- **`ate-ci-runner agent`** — In-sandbox actor entrypoint that runs an optional warmup command before snapshot capture, configures Substrate's egress-mitm CA trust bundle, serves `GET /healthz`, `POST /warm` (trusted incremental snapshot refresh, permanently locked out once a job starts), `POST /dispatch` (and `/run-jit` for GitHub Actions compatibility), and exits when the single-use runner finishes. `--warm-env KEY=VALUE` and `--sanitize-env` (Helm: `seedRefresh.warmEnv`, `seedRefresh.sanitizeEnv`) give the warm commands and the runner the same environment, so caches keyed on client environment survive the snapshot.
-- **`ate-ci-runner refresh-tag`** — Incremental Substrate `Tag` chain reconciler on an immutable `ActorTemplate`: polls a Git ref via pure-Go Smart HTTP, optionally enforces fail-closed Prometheus disk/headroom pre-flight checks before starting an actor, optionally skips while CI runners are active (`--skip-when-busy`, Helm: `tagRefresh.coldQueue`), resumes an isolated maintenance actor from the newest ready tag, runs `POST /warm` with a dedicated maintenance `EgressPolicy`, asynchronously suspends (`SuspendActor`) before `CreateTag` (splitting local checkpointing from remote object-store upload), verifies restore via `/healthz`, and safely prunes old tags without touching tags referenced by existing actors.
+- **`ate-ci-runner agent`** — In-sandbox actor entrypoint that runs an optional warmup command before snapshot capture, configures Substrate's egress-mitm CA trust bundle, serves `GET /healthz`, `POST /warm` (trusted incremental snapshot refresh, permanently locked out once a job starts), `POST /dispatch`, and exits when the single-use runner finishes. `--warm-env KEY=VALUE` and `--sanitize-env` (Helm: `seedRefresh.warmEnv`, `seedRefresh.sanitizeEnv`) give the warm commands and the runner the same environment, so caches keyed on client environment survive the snapshot.
+- **`ate-ci-runner refresh-tag`** — Incremental Substrate `Tag` chain reconciler on an immutable `ActorTemplate`: polls a Git ref via pure-Go Smart HTTP, optionally enforces fail-closed Prometheus disk/headroom pre-flight checks before starting an actor, optionally skips while CI runners are active (`--skip-when-busy`, Helm: `tagRefresh.coldQueue`), resumes an isolated maintenance actor from the newest ready tag, runs `POST /warm` with a dedicated maintenance `EgressPolicy`, asynchronously suspends (`SuspendActor`), verifies restore via `/healthz` on a staging tag before promoting the public `TagPrefix` tag, and safely prunes old tags without touching tags referenced by existing actors.
 - **`ate-ci-runner seed-build`** — Pure-Go, Docker-free 3-layer OCI warm seed builder (`google/go-containerregistry`). Runs in Kubernetes across **3 credential-isolated containers** (`checkout` -> secret-free `warm` -> `publish`) so repository warmup code never sees git or registry push credentials.
 - **`ate-ci-runner refresh`** — Native gRPC golden-snapshot reconciler: resolves a mutable seed image tag (e.g. `:main`) to its immutable `sha256` digest via `google/go-containerregistry` and performs blue/green `ActorTemplate` rollovers directly over `ate-api-server` (zero `kubectl-ate` binary and zero Kubernetes API RBAC).
 - **`ate-ci-runner doctor`** — Read-only checks of the provider credentials, runner group and labels, egress config, `ate-api-server`, `atenet-router` mTLS, and optional pod RBAC. See [Check an installation](#check-an-installation).
 - **`ate-ci-runner cleanup-scaleset`** — Deletes the GitHub runner scale set of a release. With `provider.github.deleteScaleSetOnUninstall: true`, a pre-delete hook runs it on `helm uninstall`.
+
+## Performance
+
+Restore latency scales with snapshot filesystem state and node cache warmth (measured on a live k3s + Agent Substrate gVisor cluster over 14 days of Prometheus telemetry and untruncated controller logs):
+
+| Scenario | Sample | Job-facing wait | Spawn p50 | p95 | p99 |
+|---|---:|---:|---:|---:|---:|
+| **Cold Kubernetes pod** (no snapshot) | Live pool pods + warm log | Pod Ready (1–19s) + cold toolchain warm (minutes) | — | — | — |
+| **Warm base image / small snapshot** (`min: 0`) | `n = 214` (14d Prom) | Same as restore | **0.39s** | **23.4s** | >30s* |
+| **14 GiB Bazel `DurableDir` snapshot** (on-demand) | `n = 107` (exact pod logs) | Same as restore | **11.5s** | **125.9s** | **259.4s** |
+| **Standby pool** (`min: 4`, `warmWorkers: 4`, 14 GiB) | `n = 105` jobs | **~0s** (up to `runners.min`) | 11.5s (background) | 125.9s (background) | 259.4s (background) |
+
+\* 14d Prometheus buckets were capped at 30s before extending `ate_ci_runner_spawn_duration_seconds` to 300s; across the full 14d large-snapshot cohort (`n = 909`), p50 was 17.5s and mean was 31.7s.
+
+See [docs/performance.md](docs/performance.md) for the `atelet` phase breakdown (`download` vs. `worker_restore`), why sub-second memory restores become 12–20s+ on multi-gigabyte filesystem state, and how standby pools, lazy tag recycling, and cache eviction interact.
 
 ## Prerequisites (vanilla Agent Substrate v1.0.1+)
 
@@ -73,6 +88,7 @@ See:
 - [examples/webhook-values.yaml](examples/webhook-values.yaml) — Neutral HTTP `webhook` provider + credential-isolated Kubernetes `seedBuilder` CronJob.
 - [examples/bazel-seed/](examples/bazel-seed/) — Optional external 3-layer warm Bazel seed builder (`docker` + `crane`).
 - [examples/prometheus-adapter-rules.yaml](examples/prometheus-adapter-rules.yaml) — Prometheus Adapter external metric rules for WorkerPool HPA (when not using KEDA).
+- [docs/performance.md](docs/performance.md) — Measured restore latency (cold pod vs. small base snapshot vs. 14 GiB cache snapshot vs. standby pool) and `atelet` phase breakdown.
 - [docs/multi-repo.md](docs/multi-repo.md) — Runner sizing, autoscaling (HPA & KEDA), and multi-repo / GitHub Org topologies.
 - [docs/providers.md](docs/providers.md) — Built-in `github` & `webhook` providers and implementing additional CI/SCM providers.
 - [docs/rendered/](docs/rendered/) — Rendered Kubernetes manifests (CI-checked) for direct security review.

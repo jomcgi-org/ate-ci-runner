@@ -23,10 +23,10 @@ metadata:
 automountServiceAccountToken: {{ .Values.seedBuilder.automountServiceAccountToken | default false }}
 ---
 {{- end }}
-# Credential-isolated, Docker-free OCI seed builder (C1 + M9):
+# Credential-isolated, Docker-free OCI seed builder:
 #   initContainer 1 (copy-bin):      copies static ate-ci-runner binary into emptyDir (works on any K8s version)
 #   initContainer 2 (checkout):      mounts gitTokenSecret or gitAppSecret ONLY; clones clean tree with credential-free .git/config
-#   initContainer 3 (warm):          mounts ZERO secrets and ZERO registry auth; runs repo warmup/Bazel hooks safely
+#   initContainer 3 (warm):          mounts ZERO secrets and ZERO registry auth; runs repository warmup hooks
 #   initContainer 4 (registry-auth): optional cloud registry auth hook writing /var/run/registry/.dockerconfigjson AFTER warm
 #   container       (publish):       mounts registry auth ONLY; executes ZERO repo code; appends OCI layers
 apiVersion: batch/v1
@@ -220,6 +220,7 @@ spec:
                 - {{ printf "--base-image=%s" .Values.seedBuilder.baseImage | quote }}
                 - {{ printf "--target-repo=%s" (required "seedBuilder.targetRepo is required when seedBuilder.enabled=true" .Values.seedBuilder.targetRepo) | quote }}
                 - {{ printf "--target-tag=%s" .Values.seedBuilder.targetTag | quote }}
+                - {{ printf "--cache-mount=%s" .Values.seedBuilder.cacheMount | quote }}
                 {{- if .Values.seedBuilder.cacheRepo }}
                 - {{ printf "--cache-repo=%s" .Values.seedBuilder.cacheRepo | quote }}
                 {{- end }}

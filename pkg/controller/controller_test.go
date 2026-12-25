@@ -3,7 +3,9 @@ package controller
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,7 +53,10 @@ type fakeRuntime struct {
 	extActive     int
 	busyPods      map[string]struct{}
 	onSpawn       func(name string)
-	trackActive   bool // when true, SpawnRunner adds to activeList and DeleteRunner removes from activeList
+	spawnFn       func(name string) error       // called without the lock; a non-nil error fails the spawn
+	listFn        func() substrate.ClusterState // called without the lock; replaces the default listing
+	deleteFn      func(name string)             // called without the lock, before the delete
+	trackActive   bool                          // when true, SpawnRunner adds to activeList and DeleteRunner removes from activeList
 }
 
 func (r *fakeRuntime) ActiveSeed(context.Context) (substrate.SeedRef, error) {
@@ -70,6 +75,11 @@ func (r *fakeRuntime) ActiveSeed(context.Context) (substrate.SeedRef, error) {
 func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName string, seed substrate.SeedRef, _ provider.Bootstrap) (substrate.SpawnResult, error) {
 	if r.onSpawn != nil {
 		r.onSpawn(actorName)
+	}
+	if r.spawnFn != nil {
+		if err := r.spawnFn(actorName); err != nil {
+			return substrate.SpawnResult{}, err
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -97,6 +107,9 @@ func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName string, seed subs
 }
 
 func (r *fakeRuntime) DeleteRunner(_ context.Context, actorName, _ string) error {
+	if r.deleteFn != nil {
+		r.deleteFn(actorName)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.deleteErr != nil {
@@ -110,6 +123,9 @@ func (r *fakeRuntime) DeleteRunner(_ context.Context, actorName, _ string) error
 }
 
 func (r *fakeRuntime) ListActiveRunners(context.Context) (substrate.ClusterState, error) {
+	if r.listFn != nil {
+		return r.listFn(), nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	activeCopy := make(map[string]substrate.ActorInfo, len(r.activeList))
@@ -143,7 +159,7 @@ func TestControllerScaleUpCompletionAndDeleteRetry(t *testing.T) {
 		t.Fatalf("expected 2 spawned runners, got %d", len(rt.spawned))
 	}
 
-	// Simulate transient DeleteRunner failure: actor stays in stateDeleting and retries on Reap (H6).
+	// Simulate transient DeleteRunner failure: actor stays in stateDeleting and retries on Reap.
 	done := rt.spawned[0]
 	rt.deleteErr = errors.New("transient rpc error")
 	assignedAfter := 1
@@ -170,7 +186,7 @@ func TestControllerReapDoesNotKillInFlightCreatingActor(t *testing.T) {
 	rt := &fakeRuntime{seed: "ci-runner-gs-1"}
 	ctrl := New(Config{MaxRunners: 4, RunnersPerWorker: 2, ActorPrefix: "ci-runner-"}, prov, rt, nil, nil)
 
-	// Simulate Reap running concurrently while SpawnRunner is mid-flight and actor is SUSPENDED (H5).
+	// Simulate Reap running concurrently while SpawnRunner is mid-flight and actor is SUSPENDED.
 	rt.onSpawn = func(name string) {
 		rt.mu.Lock()
 		rt.exitedList = []substrate.ActorInfo{{Name: name, UID: "uid-" + name, CreateTime: time.Now()}}
@@ -197,7 +213,7 @@ func TestControllerReapAdoptsExistingActorsAndRetriesResourceExhausted(t *testin
 		activeList: map[string]substrate.ActorInfo{"ci-runner-adopted": {Name: "ci-runner-adopted", UID: "uid-adopted"}},
 	}
 	metrics := NewMetrics("ns", "pool")
-	ctrl := New(Config{MaxRunners: 4, RunnersPerWorker: 2, ActorPrefix: "ci-runner-"}, prov, rt, metrics, nil)
+	ctrl := New(Config{MaxRunners: 4, RunnersPerWorker: 2, ActorPrefix: "ci-runner-", MaxConcurrentSpawns: 1}, prov, rt, metrics, nil)
 
 	assigned := 2
 	if err := ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: &assigned}); err != nil {
@@ -230,7 +246,7 @@ func TestControllerReapAdoptsExistingActorsAndRetriesResourceExhausted(t *testin
 		t.Fatalf("ResourceExhausted should record at_capacity=1 spawn_error=0, got at_capacity=%v spawn_error=%v", atCap, spawnErr)
 	}
 
-	// Clear ResourceExhausted and run Reap: should adopt existing actor AND spawn the remaining 1 (H6 + H12).
+	// Clear ResourceExhausted and run Reap: should adopt existing actor AND spawn the remaining 1.
 	rt.spawnErr = nil
 	ctrl.Reap(context.Background())
 	if ctrl.activeCount() != 2 {
@@ -443,10 +459,11 @@ func TestControllerTransientSpawnRPCErrorsKeepSessionAliveAndRetryOnReap(t *test
 			}
 			metrics := NewMetrics("ns", "pool")
 			ctrl := New(Config{
-				MinRunners:       0,
-				MaxRunners:       4,
-				RunnersPerWorker: 1,
-				ActorPrefix:      "ci-runner-",
+				MinRunners:          0,
+				MaxRunners:          4,
+				RunnersPerWorker:    1,
+				MaxConcurrentSpawns: 1,
+				ActorPrefix:         "ci-runner-",
 			}, prov, rt, metrics, nil)
 
 			assigned := 2
@@ -768,7 +785,7 @@ func TestControllerRecycleRespectsCapacityAndDeleteFailures(t *testing.T) {
 			sourceTag:   "bazel-rbe-t-4-aaaa-1",
 			trackActive: true,
 		}
-		ctrl := New(Config{MinRunners: 2, MaxRunners: 4, ActorPrefix: "gh-bazel-"}, &fakeProvider{}, rt, nil, nil)
+		ctrl := New(Config{MinRunners: 2, MaxRunners: 4, ActorPrefix: "gh-bazel-", MaxConcurrentSpawns: 1}, &fakeProvider{}, rt, nil, nil)
 		// Spawn 1 runner, then simulate 2nd runner hitting ResourceExhausted so current(1) < desired(2).
 		calls := 0
 		rt.onSpawn = func(string) {
@@ -881,6 +898,469 @@ func TestControllerRecycleRespectsCapacityAndDeleteFailures(t *testing.T) {
 		ctrl.Reap(context.Background())
 		if len(rt.deleted) != 2 || rt.deleted[0] != r1 || rt.deleted[1] != r2 {
 			t.Fatalf("expected r1 retried then r2 recycled, got %v", rt.deleted)
+		}
+	})
+}
+
+func (r *fakeRuntime) spawnedCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.spawned)
+}
+
+// stateCounts returns the number of tracked runners in each state.
+func stateCounts(c *Controller) map[runnerState]int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	counts := make(map[runnerState]int)
+	for _, rec := range c.runners {
+		counts[rec.state]++
+	}
+	return counts
+}
+
+const testWait = 5 * time.Second
+
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(testWait):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
+func TestControllerConcurrentReapDoesNotOverSpawn(t *testing.T) {
+	entered := make(chan string, 20)
+	gate := make(chan struct{})
+	rt := &fakeRuntime{seed: "ci-runner-gs-1", trackActive: true}
+	rt.onSpawn = func(name string) {
+		entered <- name
+		<-gate
+	}
+	ctrl := New(Config{MinRunners: 0, MaxRunners: 10, ActorPrefix: "ci-runner-"}, &fakeProvider{}, rt, nil, nil)
+	ctx := context.Background()
+
+	reconciled := make(chan error, 1)
+	go func() { reconciled <- ctrl.HandleEvent(ctx, provider.Event{AssignedJobs: new(5)}) }()
+	recvWithin(t, entered, "first spawn")
+
+	// Sweep while the scale-up is blocked in SpawnRunner. The sweep must see all 5 slots as
+	// taken. The timeout only bounds a regression, in which Reap blocks in its own spawns.
+	reaped := make(chan struct{})
+	go func() {
+		defer close(reaped)
+		ctrl.Reap(ctx)
+	}()
+	select {
+	case <-reaped:
+	case <-time.After(250 * time.Millisecond):
+	}
+	if got := ctrl.activeCount(); got != 5 {
+		t.Errorf("expected 5 reserved runners during the scale-up, got %d", got)
+	}
+
+	close(gate)
+	if err := recvWithin(t, reconciled, "HandleEvent"); err != nil {
+		t.Fatalf("HandleEvent: %v", err)
+	}
+	recvWithin(t, reaped, "Reap")
+	if got := rt.spawnedCount(); got != 5 {
+		t.Fatalf("expected exactly 5 spawned runners for 5 jobs, got %d", got)
+	}
+	if got := stateCounts(ctrl); got[stateIdle] != 5 || len(got) != 1 {
+		t.Fatalf("expected 5 idle runners, got states %v", got)
+	}
+}
+
+func TestControllerBoundsConcurrentSpawns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ev   provider.Event
+	}{
+		{"level", provider.Event{AssignedJobs: new(6)}},
+		{"edge", provider.Event{SpawnRequests: 6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var inFlight, peak atomic.Int32
+			entered := make(chan struct{}, 6)
+			gate := make(chan struct{})
+			rt := &fakeRuntime{seed: "ci-runner-gs-1"}
+			rt.onSpawn = func(string) {
+				n := inFlight.Add(1)
+				defer inFlight.Add(-1)
+				for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+				}
+				entered <- struct{}{}
+				<-gate
+			}
+			ctrl := New(Config{MaxRunners: 10, ActorPrefix: "ci-runner-", MaxConcurrentSpawns: 3}, &fakeProvider{}, rt, nil, nil)
+
+			done := make(chan error, 1)
+			go func() { done <- ctrl.HandleEvent(context.Background(), tc.ev) }()
+			for range 3 {
+				recvWithin(t, entered, "3 concurrent spawns")
+			}
+			if got := stateCounts(ctrl)[stateCreating]; got != 6 {
+				t.Errorf("expected all 6 slots reserved up front, got %d", got)
+			}
+			select {
+			case <-entered:
+				t.Error("a 4th spawn started while 3 were in flight")
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(gate)
+
+			if err := recvWithin(t, done, "HandleEvent"); err != nil {
+				t.Fatalf("HandleEvent: %v", err)
+			}
+			if got := peak.Load(); got != 3 {
+				t.Errorf("expected peak concurrency 3, got %d", got)
+			}
+			if got := stateCounts(ctrl); rt.spawnedCount() != 6 || got[stateIdle] != 6 {
+				t.Errorf("expected 6 idle runners, spawned=%d states=%v", rt.spawnedCount(), got)
+			}
+		})
+	}
+}
+
+func TestNewDefaultsMaxConcurrentSpawns(t *testing.T) {
+	for in, want := range map[int]int{-1: DefaultMaxConcurrentSpawns, 0: DefaultMaxConcurrentSpawns, 7: 7} {
+		if got := New(Config{MaxConcurrentSpawns: in}, &fakeProvider{}, &fakeRuntime{}, nil, nil).maxConcurrentSpawns; got != want {
+			t.Errorf("MaxConcurrentSpawns %d: got %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestControllerSpawnFailureReleasesUnstartedReservations(t *testing.T) {
+	exhausted := status.Error(codes.ResourceExhausted, "pool full")
+	deadline := status.Error(codes.DeadlineExceeded, "resume actor timed out")
+	denied := status.Error(codes.PermissionDenied, "forbidden")
+
+	for _, tc := range []struct {
+		name         string
+		edge         bool
+		first        error // returned while the second spawn is in flight
+		second       error // returned after the first failure was handled
+		wantErr      error
+		wantDeleting int
+	}{
+		{name: "resource_exhausted", first: exhausted},
+		{name: "at_capacity", first: provider.ErrAtCapacity},
+		{name: "transient_timeout", first: deadline, wantDeleting: 1},
+		{name: "fatal", first: denied, wantErr: denied},
+		{name: "fatal_after_retryable", first: exhausted, second: denied, wantErr: denied},
+		{name: "edge_resource_exhausted", edge: true, first: exhausted, wantErr: exhausted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			secondEntered := make(chan struct{})
+			gate := make(chan struct{})
+			rt := &fakeRuntime{seed: "ci-runner-gs-1", trackActive: true}
+			rt.spawnFn = func(string) error {
+				switch calls.Add(1) {
+				case 1:
+					<-secondEntered
+					return tc.first
+				case 2:
+					close(secondEntered)
+					<-gate
+					return tc.second
+				default:
+					return nil
+				}
+			}
+			ctrl := New(Config{MaxRunners: 10, ActorPrefix: "ci-runner-", MaxConcurrentSpawns: 2}, &fakeProvider{}, rt, nil, nil)
+			ev := provider.Event{AssignedJobs: new(6)}
+			if tc.edge {
+				ev = provider.Event{SpawnRequests: 6}
+			}
+			done := make(chan error, 1)
+			go func() { done <- ctrl.HandleEvent(context.Background(), ev) }()
+
+			// The 4 unstarted slots are released at once, not when the slow spawn returns.
+			for deadline := time.Now().Add(testWait); ; time.Sleep(time.Millisecond) {
+				got := stateCounts(ctrl)
+				if calls.Load() == 2 && got[stateCreating] == 1 && got[stateDeleting] == tc.wantDeleting {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("expected only the in-flight reservation to remain, got states %v", got)
+				}
+			}
+			wantSeries(t, ctrl.metrics, `ate_ci_runner_actors_active{atespace="ci-runners",pool="ci-runners",pool_namespace="substrate-ci-runners",scale_set="default"} 1`)
+			close(gate)
+
+			if err := recvWithin(t, done, "HandleEvent"); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got error %v, want %v", err, tc.wantErr)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Errorf("expected no spawn after the first failure, got %d calls", got)
+			}
+			wantIdle := 1
+			if tc.second != nil {
+				wantIdle = 0
+			}
+			got := stateCounts(ctrl)
+			if got[stateCreating] != 0 || got[stateIdle] != wantIdle || got[stateDeleting] != tc.wantDeleting {
+				t.Errorf("unexpected states after the scale-up: %v", got)
+			}
+			if tc.edge {
+				return
+			}
+			// The released slots are free again: the next sweep satisfies the demand.
+			ctrl.Reap(context.Background())
+			if got := stateCounts(ctrl); got[stateIdle] != 6 || len(got) != 1 {
+				t.Errorf("expected Reap to fill demand to 6 idle runners, got states %v", got)
+			}
+		})
+	}
+}
+
+// TestControllerReapIgnoresStaleListingOfStartedRunner finishes a spawn after the sweep listed
+// the cluster, so the listing still shows the runner as SUSPENDED or does not show it at all.
+func TestControllerReapIgnoresStaleListingOfStartedRunner(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		exited bool
+	}{
+		{"listed_as_suspended", true},
+		{"absent_from_listing", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			entered := make(chan string, 2)
+			gate := make(chan struct{})
+			rt := &fakeRuntime{seed: "ci-runner-gs-1", trackActive: true}
+			rt.onSpawn = func(name string) {
+				entered <- name
+				<-gate
+			}
+			ctrl := New(Config{MaxRunners: 4, ActorPrefix: "ci-runner-"}, &fakeProvider{}, rt, nil, nil)
+
+			done := make(chan error, 1)
+			go func() { done <- ctrl.HandleEvent(ctx, provider.Event{AssignedJobs: new(1)}) }()
+			name := recvWithin(t, entered, "spawn")
+
+			stale := substrate.ClusterState{Active: map[string]substrate.ActorInfo{}}
+			if tc.exited {
+				stale.Exited = []substrate.ActorInfo{{Name: name, UID: "uid-" + name, CreateTime: time.Now()}}
+			}
+			rt.listFn = func() substrate.ClusterState {
+				close(gate)
+				if err := recvWithin(t, done, "HandleEvent"); err != nil {
+					t.Errorf("HandleEvent: %v", err)
+				}
+				return stale
+			}
+			ctrl.Reap(ctx)
+			if len(rt.deleted) != 0 {
+				t.Errorf("Reap deleted a runner that just started: %v", rt.deleted)
+			}
+			if got := stateCounts(ctrl); got[stateIdle] != 1 || len(got) != 1 {
+				t.Errorf("expected the started runner to stay idle, got states %v", got)
+			}
+			if got := rt.spawnedCount(); got != 1 {
+				t.Fatalf("expected no duplicate runner, got %d spawns", got)
+			}
+
+			// The same listing from a later sweep is real evidence: the runner is replaced.
+			rt.listFn = func() substrate.ClusterState { return stale }
+			ctrl.Reap(ctx)
+			if got := rt.spawnedCount(); got != 2 {
+				t.Errorf("expected the next sweep to replace the lost runner, got %d spawns", got)
+			}
+			if wantDeleted := tc.exited; (len(rt.deleted) == 1) != wantDeleted {
+				t.Errorf("deleted=%v, want a delete: %t", rt.deleted, wantDeleted)
+			}
+		})
+	}
+}
+
+// blockFirstDelete makes the first DeleteRunner call send its runner on entered and wait for gate.
+func blockFirstDelete(rt *fakeRuntime) (entered chan string, gate chan struct{}) {
+	entered, gate = make(chan string, 1), make(chan struct{})
+	var calls atomic.Int32
+	rt.deleteFn = func(name string) {
+		if calls.Add(1) == 1 {
+			entered <- name
+			<-gate
+		}
+	}
+	return entered, gate
+}
+
+func TestControllerCompletionDoesNotRefillObsoleteDemand(t *testing.T) {
+	ctx := context.Background()
+	rt := &fakeRuntime{seed: "ci-runner-gs-1", trackActive: true}
+	ctrl := New(Config{MaxRunners: 4, ActorPrefix: "ci-runner-"}, &fakeProvider{}, rt, nil, nil)
+	if err := ctrl.HandleEvent(ctx, provider.Event{AssignedJobs: new(2)}); err != nil {
+		t.Fatal(err)
+	}
+	ev := provider.Event{AssignedJobs: new(0)}
+	for _, name := range rt.spawned {
+		ev.Completed = append(ev.Completed, provider.JobCompleted{RunnerName: name, Result: "succeeded"})
+	}
+
+	entered, gate := blockFirstDelete(rt)
+	done := make(chan error, 1)
+	go func() { done <- ctrl.HandleEvent(ctx, ev) }()
+	recvWithin(t, entered, "first delete")
+
+	ctrl.Reap(ctx)
+	if got := rt.spawnedCount(); got != 2 {
+		t.Errorf("Reap started %d replacements for completed jobs", got-2)
+	}
+	close(gate)
+	if err := recvWithin(t, done, "HandleEvent"); err != nil {
+		t.Fatalf("HandleEvent: %v", err)
+	}
+	if got := stateCounts(ctrl); len(got) != 0 || rt.spawnedCount() != 2 {
+		t.Errorf("expected no runners left and no new spawns, got states %v, %d spawns", got, rt.spawnedCount())
+	}
+}
+
+func TestControllerCompletionKeepsNewerDemand(t *testing.T) {
+	ctx := context.Background()
+	rt := &fakeRuntime{seed: "ci-runner-gs-1", trackActive: true}
+	ctrl := New(Config{MaxRunners: 4, ActorPrefix: "ci-runner-"}, &fakeProvider{}, rt, nil, nil)
+	if err := ctrl.HandleEvent(ctx, provider.Event{AssignedJobs: new(1)}); err != nil {
+		t.Fatal(err)
+	}
+
+	entered, gate := blockFirstDelete(rt)
+	done := make(chan error, 1)
+	go func() {
+		done <- ctrl.HandleEvent(ctx, provider.Event{
+			Completed:    []provider.JobCompleted{{RunnerName: rt.spawned[0]}},
+			AssignedJobs: new(0),
+		})
+	}()
+	recvWithin(t, entered, "delete")
+	if err := ctrl.HandleEvent(ctx, provider.Event{AssignedJobs: new(3)}); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	if err := recvWithin(t, done, "HandleEvent"); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if ctrl.levelAssignedJobs != 3 {
+		t.Errorf("the older event overwrote the demand: got %d assigned jobs, want 3", ctrl.levelAssignedJobs)
+	}
+}
+
+func TestControllerBoundsSpawnsAcrossOverlappingScaleUps(t *testing.T) {
+	const limit = 3
+	var inFlight, peak atomic.Int32
+	entered := make(chan struct{}, 12)
+	gate := make(chan struct{})
+	rt := &fakeRuntime{seed: "ci-runner-gs-1"}
+	rt.onSpawn = func(string) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		entered <- struct{}{}
+		<-gate
+	}
+	ctrl := New(Config{MaxRunners: 20, ActorPrefix: "ci-runner-", MaxConcurrentSpawns: limit}, &fakeProvider{}, rt, nil, nil)
+
+	done := make(chan error, 3)
+	// The level demand counts the edge runners too, so it is reserved first.
+	go func() { done <- ctrl.HandleEvent(context.Background(), provider.Event{AssignedJobs: new(4)}) }()
+	waitForStates(t, ctrl, map[runnerState]int{stateCreating: 4})
+	for range 2 {
+		go func() { done <- ctrl.HandleEvent(context.Background(), provider.Event{SpawnRequests: 4}) }()
+	}
+	waitForStates(t, ctrl, map[runnerState]int{stateCreating: 12})
+	for range limit {
+		recvWithin(t, entered, "spawns up to the limit")
+	}
+	select {
+	case <-entered:
+		t.Errorf("more than %d spawns in flight across scale-ups", limit)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(gate)
+	for range 3 {
+		if err := recvWithin(t, done, "HandleEvent"); err != nil {
+			t.Errorf("HandleEvent: %v", err)
+		}
+	}
+	if got := peak.Load(); got != limit {
+		t.Errorf("expected peak concurrency %d, got %d", limit, got)
+	}
+	waitForStates(t, ctrl, map[runnerState]int{stateIdle: 12})
+	if got := len(ctrl.spawnSem); got != 0 {
+		t.Errorf("%d spawn slots leaked", got)
+	}
+}
+
+func waitForStates(t *testing.T, ctrl *Controller, want map[runnerState]int) {
+	t.Helper()
+	for deadline := time.Now().Add(testWait); ; time.Sleep(time.Millisecond) {
+		got := stateCounts(ctrl)
+		if maps.Equal(got, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("got runner states %v, want %v", got, want)
+		}
+	}
+}
+
+func TestControllerCancelledContextReleasesUnstartedReservations(t *testing.T) {
+	t.Run("before_first_spawn", func(t *testing.T) {
+		rt := &fakeRuntime{seed: "ci-runner-gs-1"}
+		ctrl := New(Config{MaxRunners: 10, ActorPrefix: "ci-runner-", MaxConcurrentSpawns: 2}, &fakeProvider{}, rt, nil, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := ctrl.HandleEvent(ctx, provider.Event{SpawnRequests: 6}); !errors.Is(err, context.Canceled) {
+			t.Errorf("got error %v, want %v", err, context.Canceled)
+		}
+		if got := stateCounts(ctrl); len(got) != 0 || rt.spawnedCount() != 0 || len(ctrl.spawnSem) != 0 {
+			t.Errorf("states=%v spawned=%d slots=%d, want none", got, rt.spawnedCount(), len(ctrl.spawnSem))
+		}
+	})
+
+	t.Run("while_spawns_are_in_flight", func(t *testing.T) {
+		entered := make(chan string, 12)
+		gate := make(chan struct{})
+		rt := &fakeRuntime{seed: "ci-runner-gs-1"}
+		rt.onSpawn = func(name string) {
+			entered <- name
+			<-gate
+		}
+		ctrl := New(Config{MaxRunners: 20, ActorPrefix: "ci-runner-", MaxConcurrentSpawns: 2}, &fakeProvider{}, rt, nil, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		holder := make(chan error, 1)
+		go func() { holder <- ctrl.HandleEvent(ctx, provider.Event{SpawnRequests: 6}) }()
+		for range 2 {
+			recvWithin(t, entered, "2 spawns in flight")
+		}
+		// This batch gets no slot. It must return on cancel, before the first batch frees one.
+		waiter := make(chan error, 1)
+		go func() { waiter <- ctrl.HandleEvent(ctx, provider.Event{SpawnRequests: 4}) }()
+		waitForStates(t, ctrl, map[runnerState]int{stateCreating: 10})
+		cancel()
+		if err := recvWithin(t, waiter, "waiting HandleEvent"); !errors.Is(err, context.Canceled) {
+			t.Errorf("waiting batch: got error %v, want %v", err, context.Canceled)
+		}
+		waitForStates(t, ctrl, map[runnerState]int{stateCreating: 6})
+
+		// The spawns in flight complete; the other 4 reservations of their batch are released.
+		close(gate)
+		if err := recvWithin(t, holder, "HandleEvent"); !errors.Is(err, context.Canceled) {
+			t.Errorf("got error %v, want %v", err, context.Canceled)
+		}
+		if got := stateCounts(ctrl); got[stateIdle] != 2 || len(got) != 1 || rt.spawnedCount() != 2 || len(ctrl.spawnSem) != 0 {
+			t.Errorf("states=%v spawned=%d slots=%d, want only the 2 started runners", got, rt.spawnedCount(), len(ctrl.spawnSem))
 		}
 	})
 }

@@ -25,7 +25,7 @@ automountServiceAccountToken: {{ .Values.seedRefresh.automountServiceAccountToke
 ---
 {{- end }}
 # Native gRPC ActorTemplate reconciler: zero kubectl-ate binary, zero OCI image
-# volume dependency, and zero Kubernetes API RBAC required (H1 + M9).
+# volume dependency, and zero Kubernetes API RBAC required.
 apiVersion: batch/v1
 kind: CronJob
 metadata:

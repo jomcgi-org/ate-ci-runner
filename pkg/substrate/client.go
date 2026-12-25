@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -29,16 +30,28 @@ const (
 	egressPolicyName  = "default"
 )
 
-// DispatchMode selects the HTTP contract used to start the ephemeral runner inside a restored actor.
-type DispatchMode string
+// ReservedStagingTagPrefix starts the name of every tag whose restore is not verified yet. No
+// public tag prefix may overlap it, so runners are never dispatched from such a tag.
+const ReservedStagingTagPrefix = "stg-"
 
-const (
-	// DispatchModeGeneric posts a provider-agnostic Bootstrap payload to POST /dispatch.
-	DispatchModeGeneric DispatchMode = "dispatch"
-	// DispatchModeRunJIT posts a GitHub Actions JIT payload to POST /run-jit for backwards
-	// compatibility with legacy seed_entrypoint.py images.
-	DispatchModeRunJIT DispatchMode = "run-jit"
-)
+// IsStagingTag reports whether name belongs to an unverified staging tag.
+func IsStagingTag(name string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), ReservedStagingTagPrefix)
+}
+
+// ValidateTagPrefix rejects a public tag prefix that can match a staging tag: one that starts
+// with ReservedStagingTagPrefix, or that is itself the start of it, like "s". An empty prefix is
+// valid and means that tags are not used.
+func ValidateTagPrefix(prefix string) error {
+	clean := strings.ToLower(strings.TrimSpace(prefix))
+	if clean == "" {
+		return nil
+	}
+	if IsStagingTag(clean) || strings.HasPrefix(ReservedStagingTagPrefix, clean) {
+		return fmt.Errorf("tag prefix %q overlaps %q, which is reserved for unverified staging tags", prefix, ReservedStagingTagPrefix)
+	}
+	return nil
+}
 
 // ActorInfo describes an actor observed on Agent Substrate.
 type ActorInfo struct {
@@ -89,13 +102,10 @@ type ClientConfig struct {
 	ActorPrefix         string
 	PoolNamespace       string
 	PoolName            string
-	DispatchMode        DispatchMode
 	HTTPEgress          []HTTPEgressRule
 	HTTPSEgress         []HTTPSEgressRule
 	TLSHosts            []string
 	ExtraEnv            map[string]string
-	RBEEndpoint         string
-	RBEInstance         string
 	AllowInsecureRouter bool // only for local httptest unit tests
 }
 
@@ -147,6 +157,9 @@ func NewClient(
 	if strings.TrimSpace(cfg.ActorPrefix) == "" {
 		return nil, errors.New("substrate actor prefix is required")
 	}
+	if err := ValidateTagPrefix(cfg.TagPrefix); err != nil {
+		return nil, err
+	}
 	if !cfg.AllowInsecureRouter {
 		serverName := ""
 		if routerTLS != nil {
@@ -158,9 +171,6 @@ func NewClient(
 	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
-	}
-	if cfg.DispatchMode == "" {
-		cfg.DispatchMode = DispatchModeGeneric
 	}
 	transport := &http.Transport{
 		Proxy:               nil,
@@ -256,6 +266,11 @@ func (c *Client) listAllTags(ctx context.Context) ([]*ateapi.Tag, error) {
 // with the newest COMPLETED same-template Tag matching TagPrefix (if TagPrefix is set).
 // When no ready tag exists for the active template UID, SourceTag is empty and actors
 // fall back cleanly to the template's base golden snapshot.
+//
+// TagPrefix is the promotion boundary: a tag with this prefix is dispatched as soon as it is
+// COMPLETED, because COMPLETED only means "snapshot uploaded" and Substrate has no field for
+// "restore verified". Package tagrefresh therefore verifies a staging tag, whose name starts
+// with ReservedStagingTagPrefix, and creates the TagPrefix tag only after that check passes.
 func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 	templates, err := c.listAllActorTemplates(ctx)
 	if err != nil {
@@ -269,7 +284,7 @@ func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 		if !strings.HasPrefix(name, c.cfg.TemplatePref) {
 			continue
 		}
-		// Exclude templates marked for deletion (M3).
+		// Exclude templates marked for deletion.
 		if meta.GetDeleteTime() != nil {
 			continue
 		}
@@ -326,7 +341,9 @@ func (c *Client) ActiveSeed(ctx context.Context) (SeedRef, error) {
 			for _, tag := range tags {
 				meta := tag.GetMetadata()
 				name := meta.GetName()
-				if !strings.HasPrefix(name, c.cfg.TagPrefix) {
+				// NewClient rejects a TagPrefix that matches staging tags; check again here,
+				// because an unverified tag must never be dispatched.
+				if IsStagingTag(name) || !strings.HasPrefix(name, c.cfg.TagPrefix) {
 					continue
 				}
 				if meta.GetDeleteTime() != nil {
@@ -382,13 +399,6 @@ func (c *Client) ActiveSeedTemplate(ctx context.Context) (string, error) {
 // BuildChildEgressPolicy builds the per-actor EgressPolicy attached to each spawned runner.
 func (c *Client) BuildChildEgressPolicy() *ateapi.EgressPolicy {
 	return BuildEgressPolicy(c.cfg.Atespace, c.cfg.HTTPEgress, c.cfg.HTTPSEgress, c.cfg.TLSHosts)
-}
-
-type runJITPayload struct {
-	JITConfig          string `json:"jit_config"`
-	RunnerName         string `json:"runner_name"`
-	NativeLinkEndpoint string `json:"nativelink_endpoint,omitempty"`
-	WorkDir            string `json:"work_dir,omitempty"`
 }
 
 // SpawnRunner creates a single-use actor (seeded from seed.SourceTag when set, or
@@ -447,54 +457,20 @@ func (c *Client) SpawnRunner(ctx context.Context, actorName string, seed SeedRef
 }
 
 func (c *Client) dispatch(ctx context.Context, actorName string, bootstrap provider.Bootstrap) error {
-	var (
-		path    string
-		payload []byte
-		err     error
-	)
-
-	switch c.cfg.DispatchMode {
-	case DispatchModeRunJIT:
-		if bootstrap.JITConfig == "" {
-			return errors.New("dispatch mode run-jit requires non-empty JITConfig")
-		}
-		path = "/run-jit"
-		payload, err = json.Marshal(runJITPayload{
-			JITConfig:          bootstrap.JITConfig,
-			RunnerName:         actorName,
-			NativeLinkEndpoint: c.cfg.RBEEndpoint,
-			WorkDir:            bootstrap.WorkDir,
-		})
-	default:
-		path = "/dispatch"
-		merged := bootstrap
-		merged.RunnerName = actorName
-		if len(c.cfg.ExtraEnv) > 0 || c.cfg.RBEEndpoint != "" || c.cfg.RBEInstance != "" {
-			env := make(map[string]string, len(bootstrap.Env)+len(c.cfg.ExtraEnv)+4)
-			for k, v := range c.cfg.ExtraEnv {
-				env[k] = v
-			}
-			if c.cfg.RBEEndpoint != "" {
-				env["RBE_ENDPOINT"] = c.cfg.RBEEndpoint
-				env["NATIVELINK_ENDPOINT"] = c.cfg.RBEEndpoint
-			}
-			if c.cfg.RBEInstance != "" {
-				env["RBE_INSTANCE"] = c.cfg.RBEInstance
-				env["NATIVELINK_INSTANCE"] = c.cfg.RBEInstance
-			}
-			for k, v := range bootstrap.Env {
-				env[k] = v
-			}
-			merged.Env = env
-		}
-		payload, err = json.Marshal(merged)
+	bootstrap.RunnerName = actorName
+	if len(c.cfg.ExtraEnv) > 0 {
+		env := maps.Clone(c.cfg.ExtraEnv)
+		// Provider-supplied variables take precedence over runner defaults.
+		maps.Copy(env, bootstrap.Env)
+		bootstrap.Env = env
 	}
+	payload, err := json.Marshal(bootstrap)
 	if err != nil {
 		return err
 	}
 
 	target := c.cfg.Atespace + "/" + actorName
-	endpoint := c.routerBaseURL + path
+	endpoint := c.routerBaseURL + "/dispatch"
 	var lastErr error
 	for attempt := range 5 {
 		if attempt > 0 {
@@ -574,7 +550,7 @@ func IsActiveActor(actor *ateapi.Actor) bool {
 // Any actor in the atespace stuck in ACTOR_STATE_DELETING (or carrying a
 // DeleteTime) — including both runner and maintenance actors — is returned in
 // Exited with a zero CreateTime so the controller reaper retries DeleteActor
-// until Substrate releases the worker slot (HOME-2594).
+// until Substrate releases the worker slot.
 func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 	actors, err := c.listAllActors(ctx)
 	if err != nil {
@@ -610,7 +586,7 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 		if deleting {
 			// Retry stuck DeleteActor RPCs for any actor in this atespace (e.g.
 			// timed-out spawn rollback or failed tagRefresh cleanup while atelet
-			// was busy) without waiting for suspendedGracePeriod (HOME-2594).
+			// was busy) without waiting for suspendedGracePeriod.
 			res.Exited = append(res.Exited, ActorInfo{
 				Name: name,
 				UID:  meta.GetUid(),

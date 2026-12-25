@@ -39,6 +39,11 @@ seedBuilder:
   gitRef: main
   targetRepo: ghcr.io/my-org/my-repo/bazel-seed
   registryPushSecret: registry-push-secret
+  cacheMount: /bazel-out
+  lockFiles:
+    - .bazelversion
+    - MODULE.bazel
+    - MODULE.bazel.lock
   warmTargets: "//..."
   warmCmd: >-
     bazel --install_base=/bazel-install --output_user_root="$SEED_CACHE_DIR"
@@ -56,3 +61,9 @@ seedRefresh:
 
 networkPolicy:
   mode: kubernetes
+  cilium:
+    seedBuilderDnsHostnames:
+      - github.com
+      - ghcr.io
+      - pkg-containers.githubusercontent.com
+      - bcr.bazel.build

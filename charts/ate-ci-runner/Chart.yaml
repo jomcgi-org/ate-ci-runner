@@ -13,7 +13,6 @@ keywords:
   - gvisor
   - ci
   - github-actions
-  - bazel
   - sandbox
 maintainers:
   - name: jomcgi-org
