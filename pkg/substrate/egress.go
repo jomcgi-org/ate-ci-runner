@@ -230,6 +230,48 @@ func QualifyClusterServiceHost(host, clusterDomain string) string {
 	return host + "." + clusterDomain
 }
 
+// QualifyClusterEndpoint appends ".<clusterDomain>" to the host portion of a URL
+// (e.g. "grpc://cache.ci.svc:50051") when its host ends in ".svc".
+func QualifyClusterEndpoint(rawURL, clusterDomain string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	clusterDomain = strings.Trim(strings.TrimSpace(clusterDomain), ".")
+	if trimmed == "" || clusterDomain == "" {
+		return rawURL
+	}
+	scheme, rest, ok := strings.Cut(trimmed, "://")
+	if !ok || scheme == "" {
+		return rawURL
+	}
+	hostPort, suffix, hasPath := strings.Cut(rest, "/")
+	host, port, hasPort := strings.Cut(hostPort, ":")
+	qualified := QualifyClusterServiceHost(host, clusterDomain)
+	if qualified == host {
+		return rawURL
+	}
+	out := scheme + "://" + qualified
+	if hasPort {
+		out += ":" + port
+	}
+	if hasPath {
+		out += "/" + suffix
+	}
+	return out
+}
+
+// QualifyExtraEnv expands short ".svc" URL hostnames in extraEnv values using
+// clusterDomain, leaving non-URL values and non-".svc" URLs unchanged.
+func QualifyExtraEnv(extra map[string]string, clusterDomain string) map[string]string {
+	clusterDomain = strings.Trim(strings.TrimSpace(clusterDomain), ".")
+	if len(extra) == 0 || clusterDomain == "" {
+		return extra
+	}
+	out := make(map[string]string, len(extra))
+	for k, v := range extra {
+		out[k] = QualifyClusterEndpoint(v, clusterDomain)
+	}
+	return out
+}
+
 // QualifyEgressConfig expands short ".svc" hostnames in egress rules, allowed hosts, and
 // custom presets using clusterDomain so in-sandbox DNS lookups match the Substrate EgressPolicy.
 func QualifyEgressConfig(cfg EgressConfig, clusterDomain string) EgressConfig {

@@ -431,6 +431,32 @@ func TestQualifyClusterDomainExpandsShortSvcHosts(t *testing.T) {
 	if cfg.AllowedHosts[0] != "cache.ci.svc.cluster.local" || cfg.AllowedHosts[1] != "github.com" {
 		t.Fatalf("unexpected qualified allowed hosts %v", cfg.AllowedHosts)
 	}
+
+	gotEnv := QualifyExtraEnv(map[string]string{
+		"CACHE_URL":     "grpc://build.ci.svc:50051",
+		"API_URL":       "https://api.ci.svc/v1",
+		"ALREADY_FQDN":  "grpc://build.ci.svc.cluster.local:50051",
+		"EXTERNAL_URL":  "https://example.com:443/path",
+		"PLAIN_SETTING": "enabled",
+	}, "cluster.local")
+	if gotEnv["CACHE_URL"] != "grpc://build.ci.svc.cluster.local:50051" {
+		t.Fatalf("CACHE_URL = %q, want qualified", gotEnv["CACHE_URL"])
+	}
+	if gotEnv["API_URL"] != "https://api.ci.svc.cluster.local/v1" {
+		t.Fatalf("API_URL = %q, want qualified", gotEnv["API_URL"])
+	}
+	if gotEnv["ALREADY_FQDN"] != "grpc://build.ci.svc.cluster.local:50051" {
+		t.Fatalf("ALREADY_FQDN = %q, want unchanged", gotEnv["ALREADY_FQDN"])
+	}
+	if gotEnv["EXTERNAL_URL"] != "https://example.com:443/path" {
+		t.Fatalf("EXTERNAL_URL = %q, want unchanged", gotEnv["EXTERNAL_URL"])
+	}
+	if gotEnv["PLAIN_SETTING"] != "enabled" {
+		t.Fatalf("PLAIN_SETTING = %q, want unchanged", gotEnv["PLAIN_SETTING"])
+	}
+	if unchanged := QualifyExtraEnv(map[string]string{"CACHE_URL": "grpc://build.ci.svc:50051"}, ""); unchanged["CACHE_URL"] != "grpc://build.ci.svc:50051" {
+		t.Fatalf("empty clusterDomain should not rewrite extraEnv: %v", unchanged)
+	}
 }
 
 func TestActiveSeedSelectsNewestCompletedSameTemplateTag(t *testing.T) {

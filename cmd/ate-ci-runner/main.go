@@ -123,7 +123,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		templatePrefix   = fs.String("template-prefix", "ci-runner-", "ActorTemplate name prefix for active warm seeds")
 		tagPrefix        = fs.String("tag-prefix", "", "Optional Substrate Tag name prefix for same-template incremental snapshots")
 		actorPrefix      = fs.String("actor-prefix", "ci-runner-", "Prefix for single-use ephemeral runner actors")
-		clusterDomain    = fs.String("cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules")
+		clusterDomain    = fs.String("cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules and extraEnv URLs")
 		egressConfigFile = fs.String("egress-config", "", "Optional YAML file defining presets, extraPresets, allowedHosts, httpRules, and httpsRules")
 		egressPresetsCSV = fs.String("egress-presets", "", "Comma-separated egress preset names (e.g. github-actions,go-proxy,oci-registries)")
 		egressHostsCSV   = fs.String("egress-hosts", "", "Comma-separated extra TLS allowed hostnames")
@@ -226,6 +226,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		return err
 	}
 	egressCfg = substrate.QualifyEgressConfig(egressCfg, *clusterDomain)
+	extraEnv = substrate.QualifyExtraEnv(extraEnv, *clusterDomain)
 	tlsHosts, err := substrate.ResolveTLSHosts(egressCfg, prov.DefaultEgressHosts())
 	if err != nil {
 		return err
@@ -674,7 +675,7 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	fs.StringVar(&cfg.GitAppDir, "git-github-app-dir", "", "Optional directory holding a read-only GitHub App secret (client-id/app-id, installation-id, private-key)")
 	fs.StringVar(&cfg.GitAppAPIURL, "git-github-api-url", "", "Optional GitHub API base URL for GitHub App revision polling")
 	fs.StringVar(&cfg.Revision, "revision", "", "Optional explicit Git SHA override (skips git ls-remote)")
-	fs.StringVar(&clusterDomain, "cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules")
+	fs.StringVar(&clusterDomain, "cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules and extraEnv URLs")
 	fs.StringVar(&egressConfigFile, "egress-config", "", "Optional YAML file defining maintenance actor egress presets, allowedHosts, and httpRules/httpsRules")
 	fs.StringVar(&egressPresetsCSV, "egress-presets", "", "Comma-separated maintenance egress preset names")
 	fs.StringVar(&egressHostsCSV, "egress-hosts", "", "Comma-separated extra maintenance TLS allowed hostnames")
@@ -707,7 +708,7 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	cfg.ExtraEnv = extraEnv
+	cfg.ExtraEnv = substrate.QualifyExtraEnv(extraEnv, clusterDomain)
 
 	for _, spec := range preflightSpecs {
 		chk, err := tagrefresh.ParsePreflightCheck(spec)

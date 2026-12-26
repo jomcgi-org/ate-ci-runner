@@ -93,8 +93,8 @@ substrate:
   tagPrefix: ""
   actorPrefix: ""
   # Optional Kubernetes cluster DNS domain (e.g. "cluster.local") appended to short ".svc"
-  # hostnames in egress rules (httpRules, httpsRules and TLS hosts). Use fully qualified
-  # hostnames in extraEnv when sandboxes have no DNS search domains.
+  # hostnames in egress rules (httpRules, httpsRules and TLS hosts) and URL values in extraEnv
+  # so sandboxes without Kubernetes DNS search domains can resolve in-cluster Services.
   clusterDomain: ""
 
 # Per-actor default-deny EgressPolicy attached to every spawned sandbox runner.
