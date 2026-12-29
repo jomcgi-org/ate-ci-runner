@@ -59,6 +59,9 @@ type ActorInfo struct {
 	UID        string
 	SourceTag  string
 	CreateTime time.Time
+	// Suspended is true for an actor that can be resumed, as opposed to a crashed or a
+	// deleting one.
+	Suspended bool
 }
 
 // SpawnResult reports the outcome of spawning a single-use runner actor.
@@ -135,6 +138,7 @@ func ValidateRouterEndpoint(routerURL, serverName string) error {
 type Client struct {
 	control       ateapi.ControlClient
 	httpClient    *http.Client
+	sessionHTTP   *http.Client // no client timeout; every session request has its own
 	routerBaseURL string
 	cfg           ClientConfig
 	logger        *slog.Logger
@@ -181,15 +185,11 @@ func NewClient(
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     30 * time.Second,
 	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Client{
-		control: ateapi.NewControlClient(conn),
-		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   30 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		control:       ateapi.NewControlClient(conn),
+		httpClient:    &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: noRedirect},
+		sessionHTTP:   &http.Client{Transport: transport, CheckRedirect: noRedirect},
 		routerBaseURL: strings.TrimRight(routerURL, "/"),
 		cfg:           cfg,
 		logger:        logger,
@@ -406,8 +406,28 @@ func (c *Client) BuildChildEgressPolicy() *ateapi.EgressPolicy {
 // resumes it, and dispatches the ephemeral bootstrap over the mTLS router.
 func (c *Client) SpawnRunner(ctx context.Context, actorName string, seed SeedRef, bootstrap provider.Bootstrap) (SpawnResult, error) {
 	start := time.Now()
-	actorRef := &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: actorName}
+	uid, rollback, err := c.createActor(ctx, actorName, seed)
+	if err != nil {
+		return SpawnResult{}, err
+	}
+	if _, err := c.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: c.actorRef(actorName)}); err != nil {
+		rollback()
+		return SpawnResult{}, fmt.Errorf("resume actor %s: %w", actorName, err)
+	}
+	if err := c.dispatch(ctx, actorName, bootstrap); err != nil {
+		rollback()
+		return SpawnResult{}, fmt.Errorf("dispatch to %s: %w", actorName, err)
+	}
+	return SpawnResult{UID: uid, Duration: time.Since(start)}, nil
+}
 
+func (c *Client) actorRef(actorName string) *ateapi.ObjectRef {
+	return &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: actorName}
+}
+
+// createActor creates a suspended actor from seed and attaches its EgressPolicy. The returned
+// rollback deletes the actor again; on error createActor has already called it.
+func (c *Client) createActor(ctx context.Context, actorName string, seed SeedRef) (uid string, rollback func(), err error) {
 	actor := &ateapi.Actor{
 		Metadata:      &ateapi.ResourceMetadata{Atespace: c.cfg.Atespace, Name: actorName},
 		ActorTemplate: &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: seed.TemplateName},
@@ -420,40 +440,25 @@ func (c *Client) SpawnRunner(ctx context.Context, actorName string, seed SeedRef
 		Actor: actor,
 	})
 	if err != nil {
-		return SpawnResult{}, fmt.Errorf("create actor %s: %w", actorName, err)
+		return "", nil, fmt.Errorf("create actor %s: %w", actorName, err)
 	}
-	uid := created.GetMetadata().GetUid()
-
-	cleanup := true
-	defer func() {
-		if cleanup {
-			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			defer cancel()
-			if err := c.DeleteRunner(delCtx, actorName, uid); err != nil {
-				c.logger.Warn("rollback delete actor failed", slog.String("actor", actorName), slog.String("error", err.Error()))
-			}
+	uid = created.GetMetadata().GetUid()
+	rollback = func() {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if err := c.DeleteRunner(delCtx, actorName, uid); err != nil {
+			c.logger.Warn("rollback delete actor failed", slog.String("actor", actorName), slog.String("error", err.Error()))
 		}
-	}()
+	}
 
 	if _, err := c.control.CreateActorEgressPolicy(ctx, &ateapi.CreateActorEgressPolicyRequest{
-		Actor:        actorRef,
+		Actor:        c.actorRef(actorName),
 		EgressPolicy: c.BuildChildEgressPolicy(),
 	}); err != nil {
-		return SpawnResult{}, fmt.Errorf("create egress policy for %s: %w", actorName, err)
+		rollback()
+		return "", nil, fmt.Errorf("create egress policy for %s: %w", actorName, err)
 	}
-
-	if _, err := c.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{
-		Actor: actorRef,
-	}); err != nil {
-		return SpawnResult{}, fmt.Errorf("resume actor %s: %w", actorName, err)
-	}
-
-	if err := c.dispatch(ctx, actorName, bootstrap); err != nil {
-		return SpawnResult{}, fmt.Errorf("dispatch to %s: %w", actorName, err)
-	}
-
-	cleanup = false
-	return SpawnResult{UID: uid, Duration: time.Since(start)}, nil
+	return uid, rollback, nil
 }
 
 func (c *Client) dispatch(ctx context.Context, actorName string, bootstrap provider.Bootstrap) error {
@@ -541,6 +546,24 @@ func IsActiveActor(actor *ateapi.Actor) bool {
 	}
 }
 
+// isParked reports whether a suspended actor was checkpointed after it ran and its snapshot is
+// in durable storage. Such an actor, for example an idle remote session, holds no worker and
+// does not wait for one. A new actor that waits for its first ResumeActor has no snapshot of
+// its own.
+func isParked(actor *ateapi.Actor) bool {
+	st := actor.GetStatus()
+	if st.GetState() != ateapi.ActorState_ACTOR_STATE_SUSPENDED || st.GetLastAssignedGeneration() == 0 {
+		return false
+	}
+	for _, snap := range st.GetSnapshots() {
+		if snap.GetGeneration() == st.GetLastAssignedGeneration() {
+			return snap.GetOwner() == ateapi.SnapshotOwner_SNAPSHOT_OWNER_ACTOR &&
+				snap.GetDurableSnapshot().GetState() == ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+		}
+	}
+	return false
+}
+
 // ListActiveRunners returns runner actors matching ActorPrefix split into active
 // (RESUMING/RUNNING/SUSPENDING) and exited (CRASHED/SUSPENDED/DELETING), a count
 // of active non-runner actors in the same atespace (such as tagRefresh
@@ -600,6 +623,9 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 			case ateapi.ActorState_ACTOR_STATE_CRASHED:
 				continue
 			case ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_UNSPECIFIED:
+				if isParked(actor) {
+					continue
+				}
 				created := meta.GetCreateTime().AsTime()
 				if !created.IsZero() && now.Sub(created) < 20*time.Minute {
 					res.ExternalActive++
@@ -616,6 +642,7 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 			UID:        meta.GetUid(),
 			SourceTag:  actor.GetSourceTag().GetName(),
 			CreateTime: meta.GetCreateTime().AsTime(),
+			Suspended:  state == ateapi.ActorState_ACTOR_STATE_SUSPENDED,
 		}
 		if !IsActiveActor(actor) {
 			res.Exited = append(res.Exited, info)
