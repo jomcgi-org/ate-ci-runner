@@ -504,6 +504,9 @@ func runAgent(args []string, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if os.Getpid() == 1 {
+		agent.StartZombieReaper(ctx, logger)
+	}
 	srv := agent.New(cfg, logger.With("component", "agent"))
 	if err := srv.RunWarmup(ctx); err != nil {
 		return err

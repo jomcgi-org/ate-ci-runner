@@ -192,10 +192,10 @@ func (s *Server) syncAndRun(ctx context.Context, log *execLog, req execapi.Reque
 	cmd.Env = env
 	cmd.Stdout = logWriter{log, execapi.StreamOut}
 	cmd.Stderr = logWriter{log, execapi.StreamErr}
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
 		return infra(err)
 	}
-	err = cmd.Wait()
+	err = waitCommand(cmd)
 	if cmd.ProcessState == nil {
 		return infra(err)
 	}
