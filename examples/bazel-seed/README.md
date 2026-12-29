@@ -1,21 +1,30 @@
-# Warm Bazel Seed Image (3-Layer Pipeline)
+# Bazel seed image
 
-This example builds a compact (<1 GiB EROFS) warm Bazel seed OCI image for Agent Substrate golden snapshots using a **3-layer `crane append` pipeline**:
+[build-seed.sh](build-seed.sh) builds a warm Bazel seed image in three layers, with `docker build` and `crane append`. It rebuilds a layer only when that layer's inputs change:
 
-1. **Layer 1 (Base)** — OS packages + `ate-ci-runner` binary + pre-extracted Bazel `/bazel-install` + CI runner binary (e.g. GitHub Actions `Runner.Listener`). Rebuilt only when Bazel or runner versions change.
-2. **Layer 2 (Repo cache)** — Pre-materialized `/bazel-out` (`repo-contents-cache` + pruned `repo-cache` + `MODULE.bazel.lock`), verified offline with `docker run --network=none --cap-drop=ALL --nofetch`. Rebuilt only when lockfiles change.
-3. **Layer 3 (Workspace)** — Tracked repository + shallow `.git` + `/etc/ate-ci-seed-meta.json`. Appended directly onto Layer 2 in-registry in seconds whenever `main` advances.
+| Layer | Contents | Rebuilt when |
+|---|---|---|
+| 1. Base | OS packages, `ate-ci-runner`, pre-extracted Bazel in `/bazel-install`, GitHub Actions `Runner.Listener` | The Bazel version or `BASE_SCHEMA_VERSION` changes |
+| 2. Cache | `/bazel-out` with `repo-contents-cache` and a pruned `repo-cache` | A file in `LOCK_FILES`, the target lists or a schema version changes |
+| 3. Workspace | The checkout except `.git/hooks`, and `/etc/ate-ci-seed-meta.json` | `HEAD` or `WARM_TARGETS` changes |
 
-When Agent Substrate creates a golden snapshot from the resulting digest-pinned `ActorTemplate`, `ate-ci-runner agent` executes `WARMUP_CMD` once to load the Bazel Skyframe JVM heap offline, then serves `GET /healthz`. Every subsequent ephemeral CI job restores that warm snapshot and only fetches the PR delta (see [docs/performance.md](../../docs/performance.md) for measured restore times by snapshot size).
+**Build from a fresh, credential-free checkout.** Layer 3 includes ignored files and `.git/config`, so every fork can read them.
+
+`ATE_RUNNER_IMAGE` defaults to `v0.1.0`, which lacks `/warm` and `/exec`. For incremental tags or remote sessions, set it to a current release image. If the base tag already exists, also change `BASE_SCHEMA_VERSION` to pick up a new `ate-ci-runner` or GitHub Actions runner version.
+
+Before the script publishes layer 2, it runs `bazel build --nobuild --nofetch` on `WARM_TARGETS` without network. A missing external dependency fails the seed build.
+
+When Substrate creates the golden snapshot, the agent runs `WARMUP_CMD` once to load the Bazel server and its analysis graph. Set it in `seedRefresh.containerEnv`, as in [bazel-values.yaml](../bazel-values.yaml).
 
 ## Usage
 
-Run locally or in any CI system (GitHub Actions, GitLab CI, Buildkite):
+Run it from your repository root. It needs `docker`, `crane`, `jq` and `sudo`.
 
 ```bash
 IMAGE_REPO=ghcr.io/my-org/my-repo/bazel-seed \
+ATE_RUNNER_IMAGE=ghcr.io/jomcgi-org/ate-ci-runner:v0.9.0 \
 WARM_TARGETS="//..." \
 ./examples/bazel-seed/build-seed.sh
 ```
 
-See [workflow.yml](workflow.yml) for a scheduled GitHub Actions workflow that exits in ~5s when `main` has not changed.
+[workflow.yml](workflow.yml) runs it on a schedule in GitHub Actions. The script exits early if the published image already matches `HEAD` and `WARM_TARGETS`. `FORCE_REBUILD=true` bypasses that exit. It still reuses the existing base and cache tags unless their inputs change.

@@ -1,38 +1,14 @@
-# A running PostgreSQL database + pytest
+# PostgreSQL + pytest
 
-Start a Python 3.12 project with `uv init --bare --python 3.12` and `uv add pytest 'psycopg[binary]'`.
-Commit `uv.lock`, ignore `.venv/` and add these files:
+[Warmup](warm.sh) starts PostgreSQL 16, loads the `hello` test database, runs `uv sync --frozen` and exits **with the server running**. Substrate checkpoints the process memory, so each job or new session forks its own running database. The server's data and Unix socket (`PGHOST`) are in `/pgdata`, the Python environment in `/ws/.venv` and the uv cache in `/uv-cache`.
 
-```sql
--- migrations/001.sql
-CREATE TABLE greetings (message text);
+- **Commit the SQL files and `uv.lock`.** Warmup applies `migrations/*.sql` in name order, then `fixtures.sql`.
+- **Ignore `.venv/` in Git.** Workspace sync deletes untracked files that Git does not ignore.
+- **Apply your branch's new migrations before the tests.** The snapshot has the schema of `main`. `PGHOST`, `PGUSER` and `PGDATABASE` are already set, so `psql -X -v ON_ERROR_STOP=1 -f migrations/<new>.sql` works.
+- **Commands in one session share writes.** CI jobs each get a new fork.
+- **Each refresh recreates `hello`.** It reuses the running server. The server has no TCP listener.
 
--- fixtures.sql
-INSERT INTO greetings VALUES ('hello');
-```
-
-```python
-# test_hello.py
-import psycopg
-
-def test_greeting():
-    with psycopg.connect() as db:
-        assert db.execute("SELECT message FROM greetings").fetchall() == [("hello",)]
-```
-
-[Warmup](warm.sh) starts PostgreSQL on a private Unix socket. Each refresh
-reuses the server, recreates the disposable `hello` database, applies the SQL
-files in name order, loads the fixtures and runs `uv sync --frozen`.
-
-The script exits **with PostgreSQL running**. Substrate checkpoints process
-memory along with `/pgdata`, `/ws` and `/uv-cache`. Each job or new session
-forks its own running database. A compact restore can target about two seconds
-without database startup or migrations. [Restore time varies](../../docs/performance.md)
-with snapshot size and worker cache state.
-
-[Build and install](../../README.md#run-a-stack-example) from this directory
-with [values.yaml](values.yaml). Use `ghcr.io/example-org/hello/postgres-integration:main`
-as the image name, replacing `example-org/hello` with your public repository.
+To build and install, follow [Run a stack example](../../README.md#run-a-stack-example) with [values.yaml](values.yaml) and the image name `ghcr.io/example-org/hello/postgres-integration:main`.
 
 ## GitHub Actions
 
@@ -53,13 +29,14 @@ jobs:
 
 ## Remote session
 
-With the [second release](../../README.md#run-a-stack-example) running, try
-your local changes from the application worktree:
+[Install the second release](../../docs/providers.md#install-a-second-release) and set its server and token. Then run this from the application worktree:
 
 ```bash
 ate-ci-runner exec -- uv run pytest
 ```
 
-Commands in one session share writes. Use `ate-ci-runner exec --refresh -- uv run pytest`
-to fork a clean database. The snapshot has the schema of `main`. Apply any new
-branch migrations before testing a schema change.
+To discard the session's writes, fork a new database from the snapshot:
+
+```bash
+ate-ci-runner exec --refresh -- uv run pytest
+```
