@@ -129,7 +129,7 @@ spec:
                 {{- if and .Values.tagRefresh.coldQueue .Values.tagRefresh.coldQueue.enabled }}
                 - --skip-when-busy=true
                 - {{ printf "--max-idle-runners=%d" (int .Values.tagRefresh.coldQueue.maxIdleRunners) | quote }}
-                - {{ printf "--runner-actor-prefix=%s" (include "ate-ci-runner.actorPrefix" .) | quote }}
+                - {{ printf "--runner-actor-prefix=%s" (ternary "" (include "ate-ci-runner.actorPrefix" .) (default false .Values.tagRefresh.coldQueue.countAllActors)) | quote }}
                 {{- if .Values.tagRefresh.coldQueue.maxTagAge }}
                 - {{ printf "--max-tag-age=%s" .Values.tagRefresh.coldQueue.maxTagAge | quote }}
                 {{- end }}

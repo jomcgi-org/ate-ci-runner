@@ -2,6 +2,7 @@
 package controller
 
 import (
+	"maps"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -13,6 +14,7 @@ import (
 // Metrics holds Prometheus metrics and readiness state for ate-ci-runner.
 type Metrics struct {
 	registry          *prometheus.Registry
+	identity          prometheus.Labels
 	runnersActive     prometheus.Gauge
 	runnersDesired    prometheus.Gauge
 	externalActive    prometheus.Gauge
@@ -65,6 +67,7 @@ func NewMetricsWithIdentity(poolNamespace, poolName, atespace, scaleSet string) 
 	reg := prometheus.NewRegistry()
 	m := &Metrics{
 		registry: reg,
+		identity: identity,
 		runnersActive: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name:        "ate_ci_runner_actors_active",
 			Help:        "Number of active ephemeral CI runner actors tracked by the controller.",
@@ -146,6 +149,32 @@ func NewMetricsWithIdentity(poolNamespace, poolName, atespace, scaleSet string) 
 	m.capacityExhausted.WithLabelValues(capacityReasonWorkerPool)
 	m.SetWarmTagTimestamp(time.Time{})
 	return m
+}
+
+// Identity returns a copy of the labels that every series of this release carries.
+func (m *Metrics) Identity() prometheus.Labels { return maps.Clone(m.identity) }
+
+// MustRegister adds collectors of another component to the same /metrics endpoint.
+func (m *Metrics) MustRegister(collectors ...prometheus.Collector) {
+	m.registry.MustRegister(collectors...)
+}
+
+// ObserveSpawn records one actor start. The duration counts only for the result "ok".
+func (m *Metrics) ObserveSpawn(result string, duration time.Duration) {
+	m.spawnsTotal.WithLabelValues(result).Inc()
+	if result == "ok" {
+		m.spawnDuration.Observe(duration.Seconds())
+	}
+}
+
+// ObserveCapacityExhausted records a request that found no free runner slot (workerPool false)
+// or no free worker (workerPool true).
+func (m *Metrics) ObserveCapacityExhausted(workerPool bool) {
+	reason := capacityReasonMaxRunners
+	if workerPool {
+		reason = capacityReasonWorkerPool
+	}
+	m.capacityExhausted.WithLabelValues(reason).Inc()
 }
 
 // SetActorCounts publishes active and desired actor counts labelled by target WorkerPool,

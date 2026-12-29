@@ -31,8 +31,10 @@ externalRules:
 
 # Option B (multiple repos/orgs sharing ONE WorkerPool): compute exact packed workers
 # from total actors across all releases (replace `2` with your runnersPerWorker).
-# Grouping by (atespace, scale_set) counts each release once, and external actors are tagRefresh
-# maintenance and golden-snapshot actors, which also occupy worker slots.
+# Grouping by (atespace, scale_set) counts each release once. The external actors of a release are
+# tagRefresh maintenance and golden-snapshot actors, which also occupy worker slots, and the actors
+# of other releases in its atespace, such as remote sessions. Those releases report them too, so the
+# query adds only the external actors that no release owns.
 # Uses a single metric regex selector so zero-valued active series never mask nonzero desired demand:
 #   metricsQuery: >-
 #     ceil(
@@ -44,8 +46,21 @@ externalRules:
 #         )
 #         + on(pool_namespace, pool)
 #         sum by (pool_namespace, pool) (
-#           max by (pool_namespace, pool, atespace, scale_set) (
-#             ate_ci_runner_external_actors_active{<<.LabelMatchers>>}
+#           clamp_min(
+#             max by (pool_namespace, pool, atespace) (
+#               max by (pool_namespace, pool, atespace, scale_set) (
+#                 ate_ci_runner_external_actors_active{<<.LabelMatchers>>}
+#               )
+#               + max by (pool_namespace, pool, atespace, scale_set) (
+#                 ate_ci_runner_actors_active{<<.LabelMatchers>>}
+#               )
+#             )
+#             - sum by (pool_namespace, pool, atespace) (
+#               max by (pool_namespace, pool, atespace, scale_set) (
+#                 ate_ci_runner_actors_active{<<.LabelMatchers>>}
+#               )
+#             ),
+#             0
 #           )
 #         )
 #       ) / 2

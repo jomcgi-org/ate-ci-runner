@@ -510,6 +510,15 @@ func TestReconcilerNeverTagsOnWarmFailureAndCleansUpOnVerifyFailure(t *testing.T
 	if len(fake.tags) != 0 || len(fake.deletedTags) != 1 {
 		t.Fatalf("expected broken tag deleted after verify failure, remaining=%d deleted=%v", len(fake.tags), fake.deletedTags)
 	}
+
+	// 3. The same holds for a snapshot of an actor that ran remote session commands.
+	healthzBody = `{"ok":true,"runner_started":false,"exec_used":true}`
+	if _, err := rec.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "exec_used") {
+		t.Fatalf("expected an exec_used error, got %v", err)
+	}
+	if len(fake.tags) != 0 || len(fake.deletedTags) != 2 {
+		t.Fatalf("expected tainted tag deleted, remaining=%d deleted=%v", len(fake.tags), fake.deletedTags)
+	}
 	assertOnlyStagingTagsCreated(t, fake, cfg.TagPrefix)
 }
 

@@ -11,6 +11,10 @@
 //     Permanently returns 409 Conflict once /dispatch has started.
 //     - POST /dispatch  Starts one provider-agnostic ephemeral runner command, returns 202 Accepted,
 //     and exits the actor when the runner process finishes.
+//     - POST /exec      Syncs the workspace and starts one command of a remote session, returns
+//     202 Accepted, and keeps the actor alive for the next one. Poll GET /exec/{id}/logs for
+//     output and the exit code; POST /exec/{id}/cancel kills it. The first /exec permanently
+//     locks out /warm and /dispatch.
 package agent
 
 import (
@@ -32,6 +36,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jomcgi-org/ate-ci-runner/pkg/execapi"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider"
 )
 
@@ -102,6 +107,8 @@ type Config struct {
 	// SanitizeEnv starts both processes from a minimal deterministic baseline instead
 	// of inheriting the full container environment.
 	SanitizeEnv bool
+	// MaxExecBodyBytes limits a POST /exec request (default execapi.DefaultMaxBodyBytes).
+	MaxExecBodyBytes int64
 }
 
 // Validate rejects malformed or policy-controlled WarmEnv keys.
@@ -139,10 +146,11 @@ func DefaultConfig() Config {
 		CombinedCABundle: "/tmp/.ate-ca/substrate-ca-bundle.crt",
 		MetaFile:         "/etc/ate-ci-seed-meta.json",
 		DefaultWorkDir:   "/tmp/runner-work",
+		MaxExecBodyBytes: execapi.DefaultMaxBodyBytes,
 	}
 }
 
-// Server serves /healthz, /warm, /warm/status, and /dispatch inside a sandbox actor.
+// Server serves /healthz, /warm, /dispatch, and /exec inside a sandbox actor.
 type Server struct {
 	cfg    Config
 	logger *slog.Logger
@@ -159,6 +167,9 @@ type Server struct {
 	runnerStarted bool
 	runnerPID     int
 	runnerName    string
+	execUsed      bool // never reset: the actor ran untrusted session commands
+	execRunning   bool
+	exec          *execRun // the running or last exec
 }
 
 // New constructs a Server with the given config.
@@ -231,6 +242,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /warm", s.handleWarm)
 	mux.HandleFunc("GET /warm/status", s.handleWarmStatus)
 	mux.HandleFunc("POST /dispatch", s.handleDispatch)
+	mux.HandleFunc("POST /exec", s.handleExec)
+	mux.HandleFunc("GET /exec/{exec_id}/logs", s.handleExecLogs)
+	mux.HandleFunc("POST /exec/{exec_id}/cancel", s.handleExecCancel)
 	return mux
 }
 
@@ -245,6 +259,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	s.mu.Lock()
 	started := s.runnerStarted
 	warming := s.warming
+	execUsed := s.execUsed
+	execRunning := s.execRunning
 	pid := s.runnerPID
 	warmupMS := s.warmupMS
 	metaCopy := make(map[string]any, len(s.meta))
@@ -257,6 +273,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		"warming":        warming,
 		"runner_started": started,
 		"runner_pid":     pid,
+		"exec_used":      execUsed,
+		"exec_running":   execRunning,
 		"meta":           metaCopy,
 	})
 }
@@ -350,6 +368,14 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"ok":    false,
 			"error": "runner already started in this actor; refusing to warm",
+		})
+		return
+	}
+	if s.execUsed {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":    false,
+			"error": "actor was used by a remote exec session; refusing to warm",
 		})
 		return
 	}
@@ -636,6 +662,14 @@ func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []s
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"ok":    false,
 			"error": "warm in progress in this actor",
+		})
+		return
+	}
+	if s.execUsed {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":    false,
+			"error": "actor was used by a remote exec session",
 		})
 		return
 	}

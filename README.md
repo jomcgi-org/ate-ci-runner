@@ -9,7 +9,7 @@ Works on **vanilla Agent Substrate** (`v1.0.1+`, default worker image pinned to 
 ## Architecture
 
 ```
-  CI Queue (GitHub Actions scaleset OR neutral HTTP webhook API)
+  CI Queue (GitHub Actions scaleset OR neutral HTTP webhook API OR `ate-ci-runner exec`)
              │
              ▼
   ┌─────────────────────────┐    gRPC + mTLS router    ┌──────────────────────────────┐
@@ -27,12 +27,13 @@ Works on **vanilla Agent Substrate** (`v1.0.1+`, default worker image pinned to 
                                                        └──────────────────────────────┘
 ```
 
-## Single binary, seven subcommands
+## Single binary, eight subcommands
 
 One static distroless Go binary covers the full lifecycle with **zero Docker daemon and zero CI-provider lock-in**:
 
-- **`ate-ci-runner serve`** — Pluggable CI runner controller (`pkg/provider.Provider`) bridging CI job demand to Agent Substrate actors + Prometheus HPA/KEDA metrics. Supports optional `--tag-prefix` to spawn runners from the newest verified same-template Substrate `Tag` (falling back to the template's base golden snapshot). Ships with **GitHub Actions Runner Scale Sets** (`github`) and a neutral authenticated HTTP API (**`webhook`**) built in; see [docs/providers.md](docs/providers.md). An opt-in loopback endpoint (`trigger.enabled`) runs the refresh CronJobs on demand; see [On-demand refresh](#on-demand-refresh).
-- **`ate-ci-runner agent`** — In-sandbox actor entrypoint that runs an optional warmup command before snapshot capture, configures Substrate's egress-mitm CA trust bundle, serves `GET /healthz`, `POST /warm` (trusted incremental snapshot refresh, permanently locked out once a job starts), `POST /dispatch`, and exits when the single-use runner finishes. `--warm-env KEY=VALUE` and `--sanitize-env` (Helm: `seedRefresh.warmEnv`, `seedRefresh.sanitizeEnv`) give the warm commands and the runner the same environment, so caches keyed on client environment survive the snapshot.
+- **`ate-ci-runner serve`** — Pluggable CI runner controller (`pkg/provider.Provider`) bridging CI job demand to Agent Substrate actors + Prometheus HPA/KEDA metrics. Supports optional `--tag-prefix` to spawn runners from the newest verified same-template Substrate `Tag` (falling back to the template's base golden snapshot). Ships with **GitHub Actions Runner Scale Sets** (`github`) and a neutral authenticated HTTP API (**`webhook`**) built in. The **`remote`** provider runs commands of developers and agents in sticky warm sessions instead of CI jobs. See [docs/providers.md](docs/providers.md). An opt-in loopback endpoint (`trigger.enabled`) runs the refresh CronJobs on demand; see [On-demand refresh](#on-demand-refresh).
+- **`ate-ci-runner exec -- <command>`** — Thin client of the `remote` provider: sends the local commits and changes of a git worktree to a warm sandbox, streams the output, and exits with the code of the command. See [Remote sessions](docs/providers.md#remote-sessions).
+- **`ate-ci-runner agent`** — In-sandbox actor entrypoint that runs an optional warmup command before snapshot capture, configures Substrate's egress-mitm CA trust bundle, serves `GET /healthz`, `POST /warm` (trusted incremental snapshot refresh, permanently locked out once a job or a remote command starts), `POST /dispatch`, `POST /exec` (remote sessions), and exits when the single-use runner finishes. `--warm-env KEY=VALUE` and `--sanitize-env` (Helm: `seedRefresh.warmEnv`, `seedRefresh.sanitizeEnv`) give the warm commands and the runner the same environment, so caches keyed on client environment survive the snapshot.
 - **`ate-ci-runner refresh-tag`** — Incremental Substrate `Tag` chain reconciler on an immutable `ActorTemplate`: polls a Git ref via pure-Go Smart HTTP, optionally enforces fail-closed Prometheus disk/headroom pre-flight checks before starting an actor, optionally skips while CI runners are active (`--skip-when-busy`, Helm: `tagRefresh.coldQueue`), resumes an isolated maintenance actor from the newest ready tag, runs `POST /warm` with a dedicated maintenance `EgressPolicy`, asynchronously suspends (`SuspendActor`), verifies restore via `/healthz` on a staging tag before promoting the public `TagPrefix` tag, and safely prunes old tags without touching tags referenced by existing actors.
 - **`ate-ci-runner seed-build`** — Pure-Go, Docker-free 3-layer OCI warm seed builder (`google/go-containerregistry`). Runs in Kubernetes across **3 credential-isolated containers** (`checkout` -> secret-free `warm` -> `publish`) so repository warmup code never sees git or registry push credentials.
 - **`ate-ci-runner refresh`** — Native gRPC golden-snapshot reconciler: resolves a mutable seed image tag (e.g. `:main`) to its immutable `sha256` digest via `google/go-containerregistry` and performs blue/green `ActorTemplate` rollovers directly over `ate-api-server` (zero `kubectl-ate` binary and zero Kubernetes API RBAC).
@@ -86,11 +87,12 @@ See:
 - [examples/generated-bazel-values.yaml](examples/generated-bazel-values.yaml) — Generated-manifest Bazel monorepo with KEDA (scale-to-zero + business-hours cron warmup), `ServiceMonitor`, `runners.extraEnv`, Substrate `actorJwt` egress injection, read-only GitHub App checkout, and cloud-agnostic `registryAuthInitContainer` (ECR/GAR/ACR).
 - [examples/microvm-values.yaml](examples/microvm-values.yaml) — Agent Substrate `microvm` WorkerPool with `ate.dev/kvm` resource limits and volume-snapshot mode.
 - [examples/webhook-values.yaml](examples/webhook-values.yaml) — Neutral HTTP `webhook` provider + credential-isolated Kubernetes `seedBuilder` CronJob.
+- [examples/remote-values.yaml](examples/remote-values.yaml) — `remote` provider for `ate-ci-runner exec`, as a second release that forks the snapshots of the CI release.
 - [examples/bazel-seed/](examples/bazel-seed/) — Optional external 3-layer warm Bazel seed builder (`docker` + `crane`).
 - [examples/prometheus-adapter-rules.yaml](examples/prometheus-adapter-rules.yaml) — Prometheus Adapter external metric rules for WorkerPool HPA (when not using KEDA).
 - [docs/performance.md](docs/performance.md) — Measured restore latency (cold pod vs. small base snapshot vs. 14 GiB cache snapshot vs. standby pool) and `atelet` phase breakdown.
 - [docs/multi-repo.md](docs/multi-repo.md) — Runner sizing, autoscaling (HPA & KEDA), and multi-repo / GitHub Org topologies.
-- [docs/providers.md](docs/providers.md) — Built-in `github` & `webhook` providers and implementing additional CI/SCM providers.
+- [docs/providers.md](docs/providers.md) — Built-in `github`, `webhook`, and `remote` providers, and implementing additional CI/SCM providers.
 - [docs/rendered/](docs/rendered/) — Rendered Kubernetes manifests (CI-checked) for direct security review.
 - [seed/base.Dockerfile](seed/base.Dockerfile) — Published Ubuntu 24.04 seed base image; see [Seed base image](#seed-base-image).
 - [seed/apko.yaml](seed/apko.yaml) — Reproducible Wolfi glibc Layer 1 seed base image definition.

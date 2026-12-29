@@ -114,6 +114,39 @@ app.kubernetes.io/component: controller
 {{- end -}}
 {{- end -}}
 
+{{/*
+HTTP API of the webhook or remote provider as YAML, or empty for a provider without one:
+  name:    provider type and port name
+  port:    listen port
+  service: values of the Service, only if the Service exposes the API
+  ingress: network policy peers, only if the network policy opens the port
+*/}}
+{{- define "ate-ci-runner.httpAPI" -}}
+{{- $type := .Values.provider.type -}}
+{{- if has $type (list "webhook" "remote") -}}
+{{- $cfg := index .Values.provider $type -}}
+{{- $api := dict "name" $type "port" (int $cfg.port) -}}
+{{- $peers := index .Values.networkPolicy (printf "%sIngress" $type) -}}
+{{- $loopback := and (eq $type "remote") (or (hasPrefix "127." $cfg.host) (eq "::1" $cfg.host)) -}}
+{{- if and $cfg.service.enabled (not $loopback) -}}
+{{- $_ := set $api "service" $cfg.service -}}
+{{- end -}}
+{{- /* Without credentials, open the port only for peers that the values name. */ -}}
+{{- $closed := and (eq $type "remote") $cfg.allowUnauthenticated (not (or $peers.namespaceSelector $peers.podSelector)) -}}
+{{- if not (or $loopback $closed) -}}
+{{- $_ := set $api "ingress" $peers -}}
+{{- end -}}
+{{- toYaml $api -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Non-empty when the provider needs provider.existingSecret. */}}
+{{- define "ate-ci-runner.needsProviderSecret" -}}
+{{- if not (and (eq .Values.provider.type "remote") .Values.provider.remote.allowUnauthenticated) -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{/* Non-empty when the loopback refresh trigger is enabled; validates its settings. */}}
 {{- define "ate-ci-runner.triggerEnabled" -}}
 {{- if and .Values.trigger .Values.trigger.enabled -}}
@@ -121,8 +154,9 @@ app.kubernetes.io/component: controller
 {{- fail "trigger.enabled requires tagRefresh.enabled or seedRefresh.enabled" -}}
 {{- end -}}
 {{- $port := splitList ":" (required "trigger.addr is required when trigger.enabled=true" .Values.trigger.addr) | last | int -}}
-{{- if or (eq $port (int .Values.metrics.port)) (and (eq .Values.provider.type "webhook") (eq $port (int .Values.provider.webhook.port))) -}}
-{{- fail (printf "trigger.addr port %d is already used by the metrics or webhook listener" $port) -}}
+{{- $api := include "ate-ci-runner.httpAPI" . | fromYaml -}}
+{{- if or (eq $port (int .Values.metrics.port)) (and $api (eq $port (int $api.port))) -}}
+{{- fail (printf "trigger.addr port %d is already used by the metrics or %s listener" $port (default "provider" $api.name)) -}}
 {{- end -}}
 true
 {{- end -}}
@@ -279,9 +313,11 @@ Volumes that hold the controller's identity and credentials, shared by the Deplo
 doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes API token>).
 */}}
 {{- define "ate-ci-runner.controllerVolumeMounts" -}}
+{{- if include "ate-ci-runner.needsProviderSecret" .ctx -}}
 - name: ci-secret
   mountPath: /var/run/ci-secret
   readOnly: true
+{{ end -}}
 - name: egress-config
   mountPath: /etc/ate-ci-runner
   readOnly: true
@@ -302,10 +338,12 @@ doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes A
 {{- end -}}
 
 {{- define "ate-ci-runner.controllerVolumes" -}}
+{{- if include "ate-ci-runner.needsProviderSecret" .ctx -}}
 - name: ci-secret
   secret:
     secretName: {{ required "provider.existingSecret is required" .ctx.Values.provider.existingSecret | quote }}
     defaultMode: 0440
+{{ end -}}
 - name: egress-config
   configMap:
     name: {{ include "ate-ci-runner.fullname" .ctx }}-egress

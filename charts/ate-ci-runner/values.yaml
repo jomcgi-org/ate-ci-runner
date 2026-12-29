@@ -25,11 +25,14 @@ priorityClassName: ""
 
 # CI provider configuration.
 provider:
-  # Supported providers: "github" (GitHub Actions scaleset) or "webhook" (neutral HTTP API).
+  # Supported providers: "github" (GitHub Actions scaleset), "webhook" (neutral HTTP API), or
+  # "remote" (warm sessions for `ate-ci-runner exec` from developer and agent worktrees).
   type: github
   # Name of an existing Kubernetes Secret holding provider credentials.
   # - For github: GitHub App (client-id/app-id, installation-id, private-key) or PAT (token).
   # - For webhook: Bearer token (token / webhook-token) and/or v1 HMAC secret (hmac-secret / webhook-secret).
+  # - For remote: the same keys as webhook. `ate-ci-runner exec` uses the Bearer token. Not needed
+  #   with remote.allowUnauthenticated.
   existingSecret: ""
   github:
     # Repository or organization URL, e.g. https://github.com/my-org/my-repo or https://github.com/my-org
@@ -49,6 +52,37 @@ provider:
     runnerBinary: /opt/actions-runner/bin/Runner.Listener
   webhook:
     port: 8080
+    service:
+      enabled: true
+      type: ClusterIP
+      annotations: {}
+  # Sticky sandboxes that run commands with the state of a local git worktree (docs/providers.md).
+  # runners.max limits the sessions that hold a worker (start with 2). runners.min,
+  # runners.deleteOnShutdown, and provider egress defaults do not apply.
+  # Use a dedicated release, and give it a substrate.actorPrefix that no other release in the
+  # atespace uses: the controller deletes the actors with its prefix that it does not know.
+  remote:
+    port: 8080
+    # Listen host. "127.0.0.1" allows `kubectl port-forward` only and turns the Service off.
+    host: ""
+    # Accept requests without credentials. Whoever reaches the port can then run commands in the
+    # sandboxes, with the egress of this release. networkPolicy.mode keeps the port closed to other
+    # pods until networkPolicy.remoteIngress names the allowed clients.
+    allowUnauthenticated: false
+    # Suspend a session after this idle time, which frees its worker.
+    idleSuspend: 3m
+    # Delete a session after this idle time.
+    sessionTTL: 30m
+    # Delete a suspended session after this idle time if a newer snapshot tag exists.
+    staleSuspendedTTL: 10m
+    # Suspended sessions to keep (0 deletes sessions instead of suspending them).
+    maxSuspended: 4
+    # When a newer snapshot tag replaces the sandbox of a session, at its next command:
+    # "always", "on-rebase" (only if the merge base of the client changed too), or "never".
+    invalidateOnNewTag: always
+    # Maximum size of one request (commits and changed files) in MiB. For a value above 128, also
+    # start the agent in the seed image with --max-exec-body-mb.
+    maxBodyMB: 128
     service:
       enabled: true
       type: ClusterIP
@@ -181,8 +215,8 @@ keda:
   maxReplicaCount: null
   prometheus:
     serverAddress: http://prometheus-operated.monitoring.svc:9090
-    # Leave empty for the built-in query: all runner and maintenance actors of every release
-    # that shares the pool, divided by runners.perWorker.
+    # Leave empty for the built-in query: all runner, remote session, and maintenance actors of
+    # every release that shares the pool, each counted once, divided by runners.perWorker.
     query: ""
     threshold: "1"
     authModes: ""
@@ -296,6 +330,10 @@ tagRefresh:
     # e.g. 5 with 4 standbys and runners.max: 7 keeps at least 2 slots free. With a Prometheus
     # URL, include the standbys of every release that shares the pool.
     maxIdleRunners: 0
+    # Count every active actor in the atespace except the maintenance actors of tagRefresh,
+    # instead of only those with substrate.actorPrefix. Set this if another release, such as a
+    # remote provider, uses the same atespace: Prometheus covers other atespaces only.
+    countAllActors: false
     # Refresh anyway once the newest ready tag is this old (e.g. "45m"), so sustained CI load
     # cannot starve freshness. Empty disables it; a missing ready tag always refreshes.
     maxTagAge: ""
@@ -392,6 +430,9 @@ networkPolicy:
     namespaceSelector: {}
     podSelector: {}
   webhookIngress:
+    namespaceSelector: {}
+    podSelector: {}
+  remoteIngress:
     namespaceSelector: {}
     podSelector: {}
   kubernetes:
