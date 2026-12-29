@@ -15,10 +15,13 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -34,7 +37,14 @@ import (
 var digestRe = regexp.MustCompile(`^sha256:([0-9a-f]{64})$`)
 
 // ErrImageNotPublished indicates the OCI registry returned HTTP 404 for the target tag.
-var ErrImageNotPublished = errors.New("seed image not published")
+var ErrImageNotPublished = errors.New("image not published")
+
+// ImageVolume mounts an OCI image read-only. Refresh pins tags before building the template.
+type ImageVolume struct {
+	Name      string
+	MountPath string
+	Reference string
+}
 
 // Config configures the golden-snapshot gRPC reconciler.
 type Config struct {
@@ -54,6 +64,7 @@ type Config struct {
 	ContainerCommand     []string
 	ContainerEnv         map[string]string
 	DurableDirs          map[string]string // volume name -> mount path (host-backed DurableDir volumes)
+	ImageVolumes         []ImageVolume
 	CPUMillicores        int64
 	MemoryBytes          int64
 	WakeupProbeTimeoutS  int32
@@ -97,6 +108,7 @@ type Reconciler struct {
 	cfg           Config
 	control       ateapi.ControlClient
 	resolveDigest DigestResolver
+	volumeRefs    []name.Reference
 	logger        *slog.Logger
 }
 
@@ -117,10 +129,15 @@ func New(cfg Config, conn grpc.ClientConnInterface, logger *slog.Logger) (*Recon
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
+	refs, err := validateVolumes(cfg, true)
+	if err != nil {
+		return nil, err
+	}
 	r := &Reconciler{
-		cfg:     cfg,
-		control: ateapi.NewControlClient(conn),
-		logger:  logger,
+		volumeRefs: refs,
+		cfg:        cfg,
+		control:    ateapi.NewControlClient(conn),
+		logger:     logger,
 	}
 	r.resolveDigest = r.resolveOCIDigest
 	return r, nil
@@ -137,6 +154,11 @@ func (r *Reconciler) resolveOCIDigest(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("parse image ref %q: %w", refStr, err)
 	}
 
+	return r.lookupDigest(ctx, ref)
+}
+
+func (r *Reconciler) lookupDigest(ctx context.Context, ref name.Reference) (string, error) {
+	refStr := ref.String()
 	kc, err := loadKeychain(r.cfg.DockerConfigFile)
 	if err != nil {
 		return "", err
@@ -154,6 +176,87 @@ func (r *Reconciler) resolveOCIDigest(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("invalid digest from registry: %q", digest)
 	}
 	return digest, nil
+}
+
+var volumeName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+
+// Substrate requires a clean absolute Unix path outside its reserved filesystems.
+func validMountPath(mount string) bool {
+	if !path.IsAbs(mount) || path.Clean(mount) != mount || mount == "/" || mount == "/dev" ||
+		len(mount) > 4096 || strings.Contains(mount, ":") || strings.IndexFunc(mount, unicode.IsControl) >= 0 {
+		return false
+	}
+	for _, reserved := range []string{"/dev/pts", "/proc", "/sys"} {
+		if mount == reserved || strings.HasPrefix(mount, reserved+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+// validateVolumes checks the shared mount namespace before any registry or control calls.
+// Only the reconciler accepts tags. BuildTemplate must never publish a mutable reference.
+func validateVolumes(cfg Config, allowTags bool) ([]name.Reference, error) {
+	names := map[string]bool{"egress-mitm-ca": true}
+	paths := map[string]bool{"/etc/substrate/ca": true}
+	check := func(n, mount string) error {
+		if !volumeName.MatchString(n) || names[n] {
+			return fmt.Errorf("invalid or duplicate volume name %q", n)
+		}
+		if !validMountPath(mount) || paths[mount] {
+			return fmt.Errorf("invalid or duplicate mount path %q for volume %q", mount, n)
+		}
+		names[n], paths[mount] = true, true
+		return nil
+	}
+	for n, mount := range cfg.DurableDirs {
+		if err := check(n, strings.TrimSpace(mount)); err != nil {
+			return nil, err
+		}
+	}
+	opts := []name.Option{name.StrictValidation}
+	if cfg.InsecureRegistry {
+		opts = append(opts, name.Insecure)
+	}
+	refs := make([]name.Reference, 0, len(cfg.ImageVolumes))
+	for _, v := range cfg.ImageVolumes {
+		if err := check(v.Name, v.MountPath); err != nil {
+			return nil, err
+		}
+		ref, err := name.ParseReference(v.Reference, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("image volume %q: %w", v.Name, err)
+		}
+		// The OCI parser allows empty and relative path components.
+		if repo := ref.Context().RepositoryStr(); path.Clean("/"+repo) != "/"+repo {
+			return nil, fmt.Errorf("invalid repository path %q for image volume %q", repo, v.Name)
+		}
+		if d, pinned := ref.(name.Digest); pinned {
+			if !digestRe.MatchString(d.DigestStr()) || len(v.Reference) > 512 {
+				return nil, fmt.Errorf("invalid image volume digest reference %q for %q", v.Reference, v.Name)
+			}
+		} else if !allowTags {
+			return nil, fmt.Errorf("image volume %q requires a resolved digest", v.Name)
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+// Resolve on every run without replacing the configured tags.
+func (r *Reconciler) resolveImageVolumes(ctx context.Context) ([]ImageVolume, error) {
+	volumes := slices.Clone(r.cfg.ImageVolumes)
+	for i, ref := range r.volumeRefs {
+		if _, pinned := ref.(name.Digest); pinned {
+			continue
+		}
+		digest, err := r.lookupDigest(ctx, ref)
+		if err != nil {
+			return nil, fmt.Errorf("image volume %q: %w", volumes[i].Name, err)
+		}
+		volumes[i].Reference = ref.Context().Digest(digest).Name()
+	}
+	return volumes, nil
 }
 
 // TemplateFingerprint computes a deterministic 12-hex-char fingerprint covering the full
@@ -180,6 +283,11 @@ func TemplateFingerprint(cfg Config, digest string) string {
 			durablePairs = append(durablePairs, k+"="+cfg.DurableDirs[k])
 		}
 	}
+	var imagePairs []string
+	for _, v := range cfg.ImageVolumes {
+		imagePairs = append(imagePairs, v.Name+"="+v.MountPath+"="+v.Reference)
+	}
+	sort.Strings(imagePairs)
 	canonical, _ := json.Marshal(struct {
 		Image            string   `json:"image"`
 		Workload         string   `json:"workload"`
@@ -187,6 +295,7 @@ func TemplateFingerprint(cfg Config, digest string) string {
 		Command          []string `json:"command"`
 		Env              []string `json:"env"`
 		DurableDirs      []string `json:"durable_dirs,omitempty"`
+		ImageVolumes     []string `json:"image_volumes,omitempty"`
 		CPU              int64    `json:"cpu"`
 		Memory           int64    `json:"memory"`
 		WakeupSecond     int32    `json:"wakeup_s"`
@@ -199,6 +308,7 @@ func TemplateFingerprint(cfg Config, digest string) string {
 		Command:          cfg.ContainerCommand,
 		Env:              envPairs,
 		DurableDirs:      durablePairs,
+		ImageVolumes:     imagePairs,
 		CPU:              cfg.CPUMillicores,
 		Memory:           cfg.MemoryBytes,
 		WakeupSecond:     cfg.WakeupProbeTimeoutS,
@@ -213,6 +323,9 @@ func TemplateFingerprint(cfg Config, digest string) string {
 func BuildTemplate(cfg Config, digest string) (*ateapi.ActorTemplate, string, error) {
 	if !digestRe.MatchString(digest) {
 		return nil, "", fmt.Errorf("invalid digest %q", digest)
+	}
+	if _, err := validateVolumes(cfg, false); err != nil {
+		return nil, "", err
 	}
 	name := cfg.GoldenTemplatePrefix + TemplateFingerprint(cfg, digest)
 	image := fmt.Sprintf("%s/%s@%s", cfg.RegistryHost, cfg.ImageRepo, digest)
@@ -272,12 +385,6 @@ func BuildTemplate(cfg Config, digest string) (*ateapi.ActorTemplate, string, er
 		sort.Strings(dirNames)
 		for _, volName := range dirNames {
 			mountPath := strings.TrimSpace(cfg.DurableDirs[volName])
-			if volName == "" || volName == "egress-mitm-ca" {
-				return nil, "", fmt.Errorf("invalid durable dir volume name %q", volName)
-			}
-			if !strings.HasPrefix(mountPath, "/") || mountPath == "/" || mountPath == "/etc/substrate/ca" {
-				return nil, "", fmt.Errorf("invalid durable dir mount path %q for %q", mountPath, volName)
-			}
 			volumeMounts = append(volumeMounts, &ateapi.VolumeMount{
 				Name:      volName,
 				MountPath: mountPath,
@@ -287,6 +394,14 @@ func BuildTemplate(cfg Config, digest string) (*ateapi.ActorTemplate, string, er
 				DurableDir: &ateapi.DurableDirVolumeSource{},
 			})
 		}
+	}
+
+	images := slices.Clone(cfg.ImageVolumes)
+	slices.SortFunc(images, func(a, b ImageVolume) int { return strings.Compare(a.Name, b.Name) })
+	for _, v := range images {
+		// Substrate enforces read-only mounts through ImageVolumeSource.
+		volumes = append(volumes, &ateapi.Volume{Name: v.Name, Image: &ateapi.ImageVolumeSource{Reference: v.Reference}})
+		volumeMounts = append(volumeMounts, &ateapi.VolumeMount{Name: v.Name, MountPath: v.MountPath})
 	}
 
 	tpl := &ateapi.ActorTemplate{
@@ -443,7 +558,12 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		return err
 	}
 
-	desiredTpl, desiredName, err := BuildTemplate(r.cfg, digest)
+	cfg := r.cfg
+	cfg.ImageVolumes, err = r.resolveImageVolumes(ctx)
+	if err != nil {
+		return err
+	}
+	desiredTpl, desiredName, err := BuildTemplate(cfg, digest)
 	if err != nil {
 		return err
 	}

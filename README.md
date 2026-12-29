@@ -159,6 +159,24 @@ seedRefresh:
 
 For a warm toolchain, start your own seed from it (`FROM ghcr.io/jomcgi-org/ate-ci-runner-base:vX.Y.Z@sha256:<digest>`), or set it as `seedBuilder.baseImage`.
 
+### Read-only image volumes
+
+Use `seedRefresh.imageVolumes` for files that many actors read, such as a toolchain or test fixtures. Substrate shares the image on each node. Its contents add zero bytes to actor and tag snapshots. Use `durableDirs` for writable data that must survive a restore.
+
+```yaml
+seedRefresh:
+  enabled: true
+  imageRepo: example/seed
+  imageVolumes:
+    - name: tools
+      mountPath: /opt/tools
+      reference: ghcr.io/example/tools:stable
+```
+
+The equivalent CLI flag is `--image-volume=tools=/opt/tools=ghcr.io/example/tools:stable`. Repeat it for each mount. Give each volume a unique DNS label and a clean absolute path across both volume types. The agent reserves `egress-mitm-ca` and `/etc/substrate/ca`.
+
+Each refresh resolves tags with the seed Docker config (`registryPullSecret` or `registryAuthInitContainer`). It uses matching registry credentials or anonymous access. A changed digest rolls the template. To skip the registry lookup for a volume, use `ghcr.io/example/tools@sha256:<digest>`. The worker must be able to pull the image. If you use a tag on another registry, allow the refresh job to reach it. The chart's Cilium policy allows only the seed registry by default.
+
 ## Egress presets
 
 Runner sandboxes deny all egress that is not allowed. `egress.presets` enables named host lists such as `go-proxy` or `npm`. Define your own with `egress.extraPresets`, and use the same values file for many releases:

@@ -621,6 +621,15 @@ func runSeedBuild(args []string, logger *slog.Logger) error {
 	return nil
 }
 
+func parseImageVolume(raw string) (refresh.ImageVolume, error) {
+	name, rest, ok := strings.Cut(raw, "=")
+	i := strings.LastIndexByte(rest, '=')
+	if !ok || name == "" || i <= 0 || i == len(rest)-1 {
+		return refresh.ImageVolume{}, fmt.Errorf("invalid --image-volume %q (want NAME=MOUNT_PATH=IMAGE_REF)", raw)
+	}
+	return refresh.ImageVolume{Name: name, MountPath: rest[:i], Reference: rest[i+1:]}, nil
+}
+
 func runRefresh(args []string, logger *slog.Logger) error {
 	cfg := refresh.DefaultConfig()
 	var (
@@ -657,6 +666,14 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	fs.StringVar(&commandCSV, "command", "", "Comma-separated container command override")
 	fs.Var(&envPairs, "env", "Container environment variable KEY=VALUE passed into the golden-snapshot ActorTemplate (repeatable)")
 	fs.Var(&durablePairs, "durable-dir", "Host-backed DurableDir volume mount NAME=/mount/path participating in snapshots (repeatable)")
+	fs.Func("image-volume", "Read-only OCI image mount NAME=MOUNT_PATH=IMAGE_REF (repeatable)", func(raw string) error {
+		v, err := parseImageVolume(raw)
+		if err != nil {
+			return err
+		}
+		cfg.ImageVolumes = append(cfg.ImageVolumes, v)
+		return nil
+	})
 	fs.StringVar(&cpuStr, "cpu", "2", "Actor CPU limit as Kubernetes quantity (e.g. 500m, 2, 4)")
 	fs.StringVar(&memStr, "memory", "4Gi", "Actor memory limit as Kubernetes quantity (e.g. 512Mi, 4Gi, 8Gi)")
 	fs.Int64Var(&cpuMillis, "cpu-millicores", 0, "Deprecated: actor CPU limit in millicores (overrides --cpu if > 0)")
@@ -702,6 +719,9 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	durableMap, err := parseEnvPairs(durablePairs)
 	if err != nil {
 		return err
+	}
+	if len(durableMap) != len(durablePairs) {
+		return errors.New("duplicate --durable-dir name")
 	}
 	cfg.DurableDirs = durableMap
 

@@ -1,8 +1,15 @@
 package refresh
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,5 +174,177 @@ func TestBuildTemplateDurableDirs(t *testing.T) {
 	}
 	if tpl.GetContainers()[0].GetVolumeMounts()[2].GetMountPath() != "/ws" {
 		t.Fatalf("expected /ws mount, got %+v", tpl.GetContainers()[0].GetVolumeMounts()[2])
+	}
+}
+
+func TestImageVolumeFingerprintAndMounts(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ImageRepo = "org/repo/seed"
+	cfg.DurableDirs = map[string]string{"workspace": "/ws"}
+	digest := "sha256:" + strings.Repeat("a", 64)
+	// Captured before image volume support. An empty list must not roll existing templates.
+	for _, empty := range [][]ImageVolume{nil, {}} {
+		cfg.ImageVolumes = empty
+		if got := TemplateFingerprint(cfg, digest); got != "5f6d4970c567" {
+			t.Fatalf("legacy template fingerprint changed: %s", got)
+		}
+	}
+
+	cfg.ImageVolumes = []ImageVolume{
+		{Name: "tools", MountPath: "/opt/tools", Reference: "ghcr.io/org/tools@" + digest},
+		{Name: "data", MountPath: "/data", Reference: "ghcr.io/org/data@" + digest},
+	}
+	tpl, original, err := BuildTemplate(cfg, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vols, mounts := tpl.GetVolumes(), tpl.GetContainers()[0].GetVolumeMounts()
+	if len(vols) != 4 || len(mounts) != 4 {
+		t.Fatalf("got %d volumes and %d mounts", len(vols), len(mounts))
+	}
+	slices.Reverse(cfg.ImageVolumes)
+	for i, v := range cfg.ImageVolumes {
+		vol, mount := vols[i+2], mounts[i+2]
+		if vol.GetName() != v.Name || vol.GetImage().GetReference() != v.Reference || vol.GetDurableDir() != nil ||
+			mount.GetName() != v.Name || mount.GetMountPath() != v.MountPath {
+			t.Errorf("unexpected volume %v or mount %v", vol, mount)
+		}
+	}
+	if _, reordered, err := BuildTemplate(cfg, digest); err != nil || reordered != original {
+		t.Fatalf("reordering changed %s to %s: %v", original, reordered, err)
+	}
+	cfg.ImageVolumes[0].Reference = "ghcr.io/org/data@sha256:" + strings.Repeat("b", 64)
+	if _, changed, err := BuildTemplate(cfg, digest); err != nil || changed == original {
+		t.Fatalf("new volume digest did not roll %s: %v", original, err)
+	}
+}
+
+func TestImageVolumeValidation(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ImageRepo = "org/seed"
+	cfg.DurableDirs = map[string]string{"workspace": "/ws"}
+	ref := "ghcr.io/org/tools@sha256:" + strings.Repeat("a", 64)
+	for _, v := range []ImageVolume{
+		{"", "/tools", ref}, {"bad.name", "/tools", ref}, {"A", "/tools", ref},
+		{"-bad", "/tools", ref}, {"bad-", "/tools", ref}, {strings.Repeat("a", 64), "/tools", ref},
+		{"egress-mitm-ca", "/tools", ref}, {"workspace", "/tools", ref}, {"data", "/tools", ref},
+		{"tools", "/ws", ref}, {"tools", "/data", ref}, {"tools", "relative", ref},
+		{"tools", "/", ref}, {"tools", "/etc/substrate/ca", ref}, {"tools", "/opt/../ws", ref},
+		{"tools", "/tools", "ghcr.io/org/../tools:latest"}, {"tools", "/tools", ""}, {"tools", "/tools", "bad ref"}, {"tools", "/tools", "ghcr.io/org/tools"},
+		{"tools", "/tools", "ghcr.io/org/tools@sha256:abc"}, {"tools", "/tools", "ghcr.io/org/tools@sha512:" + strings.Repeat("a", 128)},
+	} {
+		cfg.ImageVolumes = []ImageVolume{{"data", "/data", ref}, v}
+		if _, err := New(cfg, nil, nil); err == nil {
+			t.Errorf("accepted invalid volume %+v", v)
+		}
+	}
+	cfg.ImageVolumes = []ImageVolume{{"tools", "/tools", "ghcr.io/org/tools:stable"}}
+	if _, _, err := BuildTemplate(cfg, "sha256:"+strings.Repeat("a", 64)); err == nil {
+		t.Fatal("BuildTemplate accepted a mutable tag")
+	}
+	cfg.ImageVolumes = nil
+	cfg.DurableDirs["other"] = "/ws"
+	if _, err := New(cfg, nil, nil); err == nil {
+		t.Fatal("accepted duplicate durable mount paths")
+	}
+}
+
+func TestRunResolvesImageVolumesEachRefresh(t *testing.T) {
+	seedDigest := "sha256:" + strings.Repeat("a", 64)
+	var toolsDigest atomic.Value
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/" {
+			return
+		}
+		if user, pass, ok := r.BasicAuth(); !ok || user != "reader" || pass != "test" {
+			t.Errorf("missing registry credentials for %s", r.URL.Path)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var digest string
+		switch r.Method + " " + r.URL.Path {
+		case "HEAD /v2/org/seed/manifests/main":
+			digest = seedDigest
+		case "HEAD /v2/org/tools/manifests/stable":
+			digest = toolsDigest.Load().(string)
+		default:
+			t.Errorf("unexpected registry request %s %s", r.Method, r.URL.Path)
+		}
+		if digest == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+		w.Header().Set("Content-Length", "100")
+		w.Header().Set("Docker-Content-Digest", digest)
+	}))
+	defer registry.Close()
+	cfg := DefaultConfig()
+	cfg.RegistryHost = strings.TrimPrefix(registry.URL, "http://")
+	cfg.InsecureRegistry = true
+	cfg.ImageRepo = "org/seed"
+	cfg.DockerConfigFile = filepath.Join(t.TempDir(), "config.json")
+	config := fmt.Sprintf(`{"auths":{%q:{"username":"reader","password":"test"}}}`, cfg.RegistryHost)
+	if err := os.WriteFile(cfg.DockerConfigFile, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ImageVolumes = []ImageVolume{
+		{"tools", "/tools", cfg.RegistryHost + "/org/tools:stable"},
+		{"pinned", "/data", cfg.RegistryHost + "/org/data@" + seedDigest},
+	}
+	fake := &fakeRefreshControl{templates: make(map[string]*ateapi.ActorTemplate)}
+	rec, err := New(cfg, startFakeRefreshControl(t, fake), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hex := range []string{"b", "c"} {
+		digest := "sha256:" + strings.Repeat(hex, 64)
+		toolsDigest.Store(digest)
+		if err := rec.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		want := cfg
+		want.ImageVolumes = slices.Clone(cfg.ImageVolumes)
+		want.ImageVolumes[0].Reference = cfg.RegistryHost + "/org/tools@" + digest
+		key := cfg.GoldenTemplatePrefix + TemplateFingerprint(want, seedDigest)
+		if len(fake.templates) != 1 || fake.templates[key] == nil || rec.cfg.ImageVolumes[0].Reference != cfg.RegistryHost+"/org/tools:stable" {
+			t.Fatalf("wanted only resolved template %s, got %v", key, fake.templates)
+		}
+	}
+	toolsDigest.Store("")
+	if err := rec.Run(t.Context()); !errors.Is(err, ErrImageNotPublished) || len(fake.templates) != 1 {
+		t.Fatalf("missing volume must fail before changing templates, got %v, %v", err, fake.templates)
+	}
+}
+
+func TestImageVolumeDoesNotSendSeedCredentialsToOtherRegistry(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("seed credentials sent to unrelated registry")
+		}
+		if r.URL.Path == "/v2/" {
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+		w.Header().Set("Content-Length", "100")
+		w.Header().Set("Docker-Content-Digest", digest)
+	}))
+	defer registry.Close()
+	cfg := DefaultConfig()
+	cfg.ImageRepo = "org/seed"
+	cfg.DockerConfigFile = filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfg.DockerConfigFile, []byte(`{"auths":{"ghcr.io":{"username":"seed","password":"private"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	repo := strings.TrimPrefix(registry.URL, "http://") + "/org/data"
+	cfg.ImageVolumes = []ImageVolume{{"data", "/data", repo + ":main"}}
+	rec, err := New(cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := rec.resolveImageVolumes(t.Context())
+	if err != nil || len(got) != 1 || got[0].Reference != repo+"@"+digest {
+		t.Fatalf("resolve anonymous image: got %v, %v", got, err)
 	}
 }
