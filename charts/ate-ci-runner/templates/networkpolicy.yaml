@@ -1,4 +1,5 @@
 {{- $substrateNS := default "ate-system" .Values.networkPolicy.substrateNamespace -}}
+{{- $api := include "ate-ci-runner.httpAPI" . | fromYaml -}}
 {{- if eq .Values.networkPolicy.mode "kubernetes" }}
 # Standard networking.k8s.io/v1 NetworkPolicies with strict per-component isolation
 # (controller, seed-refresh, seed-builder, and workerPool) for any Kubernetes CNI.
@@ -30,16 +31,16 @@ spec:
       from:
         - {{- toYaml $mPeer | nindent 10 }}
       {{- end }}
-    {{- if eq .Values.provider.type "webhook" }}
+    {{- if hasKey $api "ingress" }}
     - ports:
-        - port: {{ int .Values.provider.webhook.port }}
+        - port: {{ int $api.port }}
           protocol: TCP
       {{- $wPeer := dict }}
-      {{- if .Values.networkPolicy.webhookIngress.namespaceSelector }}
-      {{- $_ := set $wPeer "namespaceSelector" .Values.networkPolicy.webhookIngress.namespaceSelector }}
+      {{- if $api.ingress.namespaceSelector }}
+      {{- $_ := set $wPeer "namespaceSelector" $api.ingress.namespaceSelector }}
       {{- end }}
-      {{- if .Values.networkPolicy.webhookIngress.podSelector }}
-      {{- $_ := set $wPeer "podSelector" .Values.networkPolicy.webhookIngress.podSelector }}
+      {{- if $api.ingress.podSelector }}
+      {{- $_ := set $wPeer "podSelector" $api.ingress.podSelector }}
       {{- end }}
       {{- if $wPeer }}
       from:
@@ -379,25 +380,25 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       {{- end }}
-    {{- if eq .Values.provider.type "webhook" }}
+    {{- if hasKey $api "ingress" }}
     - toPorts:
         - ports:
-            - port: {{ .Values.provider.webhook.port | quote }}
+            - port: {{ $api.port | quote }}
               protocol: TCP
-      {{- if or .Values.networkPolicy.webhookIngress.namespaceSelector .Values.networkPolicy.webhookIngress.podSelector }}
+      {{- if or $api.ingress.namespaceSelector $api.ingress.podSelector }}
       fromEndpoints:
         - matchLabels:
-            {{- with .Values.networkPolicy.webhookIngress.namespaceSelector.matchLabels }}
+            {{- with $api.ingress.namespaceSelector.matchLabels }}
             {{- range $k, $v := . }}
             {{ printf "io.cilium.k8s.namespace.labels.%s" $k }}: {{ $v | quote }}
             {{- end }}
             {{- end }}
-            {{- with .Values.networkPolicy.webhookIngress.podSelector.matchLabels }}
+            {{- with $api.ingress.podSelector.matchLabels }}
             {{- range $k, $v := . }}
             {{ $k }}: {{ $v | quote }}
             {{- end }}
             {{- end }}
-          {{- with .Values.networkPolicy.webhookIngress.podSelector.matchExpressions }}
+          {{- with $api.ingress.podSelector.matchExpressions }}
           matchExpressions:
             {{- toYaml . | nindent 12 }}
           {{- end }}

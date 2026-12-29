@@ -149,6 +149,11 @@ jobs:
               -f examples/webhook-values.yaml \
               --set "networkPolicy.mode=${mode}" \
               > "/tmp/webhook-${mode}.yaml"
+            helm template ate-ci-remote charts/ate-ci-runner \
+              --namespace ate-system \
+              -f examples/remote-values.yaml \
+              --set "networkPolicy.mode=${mode}" \
+              > "/tmp/remote-${mode}.yaml"
           done
           # A generic seed build has no implicit lockfiles or ecosystem-specific DNS access.
           helm template ate-ci-runner charts/ate-ci-runner \
@@ -305,6 +310,54 @@ jobs:
             --set trigger.enabled=true --set tagRefresh.enabled=false --set seedRefresh.enabled=false
           expect_fail 'already used by' --set trigger.enabled=true --set trigger.addr=127.0.0.1:9090
           expect_fail 'already used by' --set trigger.enabled=true --set provider.type=webhook
+          expect_fail 'already used by' --set trigger.enabled=true --set provider.type=remote
+
+      - name: Verify remote provider rendering
+        run: |
+          set -euo pipefail
+          render() {
+            helm template ate-ci-remote charts/ate-ci-runner --namespace ate-system \
+              -f examples/remote-values.yaml --set doctor.testHook.enabled=true "$@"
+          }
+          has() { grep -qF -- "$1" "$2" || { echo "Missing in $2: $1" >&2; exit 1; }; }
+          lacks() { if grep -qF -- "$1" "$2"; then echo "Unexpected in $2: $1" >&2; exit 1; fi; }
+
+          for mode in none kubernetes cilium; do
+            render --set "networkPolicy.mode=${mode}" > "/tmp/remote-auth-${mode}.yaml"
+            for s in --provider=remote --remote-addr=:8080 --remote-idle-suspend=3m --remote-session-ttl=30m \
+              --remote-stale-suspended-ttl=10m --remote-max-suspended=4 --remote-invalidate-on-new-tag=always \
+              --remote-max-body-mb=128 --max-runners=2 'secretName: "ci-remote-token"' 'targetPort: remote' \
+              'mountPath: /tmp' 'sizeLimit: 576Mi'; do
+              has "$s" "/tmp/remote-auth-${mode}.yaml"
+            done
+            lacks --remote-allow-unauthenticated "/tmp/remote-auth-${mode}.yaml"
+          done
+          has dev-workspaces /tmp/remote-auth-kubernetes.yaml
+          has dev-workspaces /tmp/remote-auth-cilium.yaml
+
+          # Credentials are required unless they are turned off, and then no Secret is mounted.
+          if render --set provider.existingSecret= > /tmp/fail.txt 2>&1; then
+            echo "Expected render to fail without provider.existingSecret" >&2; exit 1
+          fi
+          has 'provider.existingSecret is required' /tmp/fail.txt
+          render --set provider.existingSecret= --set provider.remote.allowUnauthenticated=true > /tmp/remote-open.yaml
+          test "$(grep -c -- '--remote-allow-unauthenticated=true' /tmp/remote-open.yaml)" -eq 2
+          lacks ci-secret /tmp/remote-open.yaml
+
+          # Without credentials, a network policy opens the port only for named clients.
+          for mode in kubernetes cilium; do
+            render --set provider.remote.allowUnauthenticated=true --set "networkPolicy.mode=${mode}" \
+              --set networkPolicy.remoteIngress.namespaceSelector=null \
+              --show-only templates/networkpolicy.yaml > "/tmp/remote-closed-${mode}.yaml"
+            lacks 8080 "/tmp/remote-closed-${mode}.yaml"
+          done
+
+          # A loopback listener is for port-forward only.
+          render --set provider.remote.host=127.0.0.1 > /tmp/remote-loopback.yaml
+          has --remote-addr=127.0.0.1:8080 /tmp/remote-loopback.yaml
+          if grep -qx 'kind: Service' /tmp/remote-loopback.yaml; then
+            echo 'A loopback listener must not have a Service' >&2; exit 1
+          fi
 
       - name: Verify shared-pool, egress preset, cleanup, and doctor rendering
         run: |

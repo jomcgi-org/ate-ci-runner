@@ -61,7 +61,11 @@ spec:
         - {{ printf "--github-labels=%s" (join "," .Values.provider.github.labels) | quote }}
         {{- end }}
         {{- end }}
+        {{- if include "ate-ci-runner.needsProviderSecret" . }}
         - --github-secret-dir=/var/run/ci-secret
+        {{- else }}
+        - --remote-allow-unauthenticated=true
+        {{- end }}
         - {{ printf "--ate-api-endpoint=%s" .Values.substrate.ateApiEndpoint | quote }}
         - {{ printf "--ate-api-server-name=%s" .Values.substrate.ateApiServerName | quote }}
         - --ate-api-token-file=/var/run/ate/token

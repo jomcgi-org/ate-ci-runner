@@ -1,0 +1,70 @@
+# Example Helm values for remote sessions: `ate-ci-runner exec` runs a command with the commits and
+# changes of a local git worktree on a warm sandbox, forked from the snapshots of CI.
+#
+# Install it as a second release next to the one of examples/incremental-tags-values.yaml. That
+# release owns the WorkerPool, the templates, and the tags. This one only starts actors from them:
+#
+#   helm upgrade --install ate-ci-remote oci://ghcr.io/jomcgi-org/charts/ate-ci-runner \
+#     --namespace ate-system -f examples/remote-values.yaml
+#   export ATE_REMOTE_SERVER=http://ate-ci-remote-ate-ci-runner.ate-system.svc:8080
+#   export ATE_REMOTE_TOKEN=...
+#   ate-ci-runner exec -- go test ./...
+
+provider:
+  type: remote
+  # Secret with the key `token`. Every client uses the same Bearer token.
+  existingSecret: ci-remote-token
+  remote:
+    port: 8080
+    idleSuspend: 3m
+    sessionTTL: 30m
+    invalidateOnNewTag: always
+
+runners:
+  # Active sessions. Size the shared WorkerPool for this and runners.max of the other releases.
+  max: 2
+  perWorker: 1
+  extraEnv:
+    RBE_ENDPOINT: grpc://nativelink.nativelink.svc.cluster.local:50051
+
+# The refresher of the other release grants its ServiceAccount access to the atespace.
+serviceAccount:
+  create: false
+  name: ate-ci-runner
+
+# The same atespace and prefixes as the release that makes the snapshots, except actorPrefix, which
+# must be unique: each controller deletes the actors with its prefix that it does not know.
+substrate:
+  atespace: ci-incremental
+  templatePrefix: ci-base-gs-
+  tagPrefix: ci-warm-t-
+  actorPrefix: ci-remote-
+  clusterDomain: cluster.local
+
+# Clients choose the commands, so allow only what untrusted pull requests may reach too. `git fetch`
+# of a base commit that the snapshot does not have needs the git host.
+egress:
+  presets:
+    - go-proxy
+  allowedHosts:
+    - github.com
+  httpRules:
+    - hostnames:
+        - nativelink.nativelink.svc
+      ports:
+        - 50051
+
+# Metric labels and pod protection use these; the other release creates the pool.
+workerPool:
+  enabled: false
+  namespace: substrate-ci-incremental
+  name: ci-incremental
+  workloadLabel: ci-incremental
+
+networkPolicy:
+  mode: kubernetes
+  # Only pods in this namespace reach the API. `kubectl port-forward` works without a rule.
+  remoteIngress:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: dev-workspaces

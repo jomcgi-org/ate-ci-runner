@@ -1,3 +1,4 @@
+{{- $api := include "ate-ci-runner.httpAPI" . | fromYaml -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -76,6 +77,21 @@ spec:
             {{- else if eq .Values.provider.type "webhook" }}
             - --github-secret-dir=/var/run/ci-secret
             - {{ printf "--webhook-addr=:%d" (int .Values.provider.webhook.port) | quote }}
+            {{- else if eq .Values.provider.type "remote" }}
+            {{- with .Values.provider.remote }}
+            {{- if .allowUnauthenticated }}
+            - --remote-allow-unauthenticated=true
+            {{- else }}
+            - --github-secret-dir=/var/run/ci-secret
+            {{- end }}
+            - {{ printf "--remote-addr=%s:%d" (contains ":" .host | ternary (printf "[%s]" .host) .host) (int .port) | quote }}
+            - {{ printf "--remote-idle-suspend=%s" .idleSuspend | quote }}
+            - {{ printf "--remote-session-ttl=%s" .sessionTTL | quote }}
+            - {{ printf "--remote-stale-suspended-ttl=%s" .staleSuspendedTTL | quote }}
+            - {{ printf "--remote-max-suspended=%d" (int .maxSuspended) | quote }}
+            - {{ printf "--remote-invalidate-on-new-tag=%s" .invalidateOnNewTag | quote }}
+            - {{ printf "--remote-max-body-mb=%d" (int .maxBodyMB) | quote }}
+            {{- end }}
             {{- end }}
             - {{ printf "--min-runners=%d" (int .Values.runners.min) | quote }}
             - {{ printf "--max-runners=%d" (int .Values.runners.max) | quote }}
@@ -131,9 +147,9 @@ spec:
             - name: metrics
               containerPort: {{ int .Values.metrics.port }}
               protocol: TCP
-            {{- if eq .Values.provider.type "webhook" }}
-            - name: webhook
-              containerPort: {{ int .Values.provider.webhook.port }}
+            {{- if $api }}
+            - name: {{ $api.name }}
+              containerPort: {{ int $api.port }}
               protocol: TCP
             {{- end }}
           livenessProbe:
@@ -158,5 +174,16 @@ spec:
                 - ALL
           volumeMounts:
             {{- include "ate-ci-runner.controllerVolumeMounts" (dict "ctx" . "kubeAPI" (include "ate-ci-runner.needsKubeAPI" .)) | nindent 12 }}
+            {{- if eq .Values.provider.type "remote" }}
+            - name: uploads
+              mountPath: /tmp
+            {{- end }}
       volumes:
         {{- include "ate-ci-runner.controllerVolumes" (dict "ctx" . "kubeAPI" (include "ate-ci-runner.needsKubeAPI" .)) | nindent 8 }}
+        {{- if eq .Values.provider.type "remote" }}
+        # Holds request bodies until the sandbox has them; the controller accepts
+        # runners.max + 2 at a time.
+        - name: uploads
+          emptyDir:
+            sizeLimit: {{ printf "%dMi" (add 64 (mul (add 2 (int .Values.runners.max)) (int .Values.provider.remote.maxBodyMB))) }}
+        {{- end }}

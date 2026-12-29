@@ -29,7 +29,7 @@
 When `tagRefresh.enabled=true` maintains incremental Substrate `Tag` snapshots on an immutable `ActorTemplate`:
 
 1. **Operator-controlled warm hook** — `POST /warm` executes only the `--warm-cmd` configured at `ActorTemplate` creation time (never arbitrary commands from HTTP callers) and validates `revision` and non-reserved `env` keys.
-2. **One-way taint guard** — once `POST /dispatch` starts a CI runner inside an actor, `POST /warm` permanently returns `409 Conflict`, and restore verification (`GET /healthz`) rejects any tag reporting `runner_started: true` (deleting the broken tag before promotion).
+2. **One-way taint guard** — once `POST /dispatch` starts a CI runner or `POST /exec` receives a remote command inside an actor, `POST /warm` permanently returns `409 Conflict`, and restore verification (`GET /healthz`) rejects any tag reporting `runner_started: true` or `exec_used: true` (deleting the broken tag before promotion).
 3. **Separate maintenance egress** — Use `tagRefresh.egress` and `tagRefresh.extraEnv` for trusted warmups. Use `egress` and `runners.extraEnv` for PR runners. Allow access to writable caches only in the maintenance egress policy.
 4. **Never tag failures; never prune active tags** — warm failures delete the maintenance actor immediately without calling `SuspendActor` or `CreateTag`, and tag pruning lists all live actors first so no tag referenced by an actor is deleted.
 
@@ -53,6 +53,17 @@ When using `provider.type: webhook`:
   canonical = "v1\n" + METHOD + "\n" + PATH + "\n" + X-Timestamp + "\n" + X-Delivery-Id + "\n" + sha256_hex(body)
   X-Signature-256: sha256=<hex(HMAC-SHA256(secret, canonical))>
   ```
+
+## Remote provider
+
+With `provider.type: remote`, a client runs any command in a sandbox. The sandbox, its default-deny `EgressPolicy`, and the credential-free snapshot stay the boundary:
+
+- **Authentication** is the one of the webhook provider (Bearer or v1 HMAC) and fails closed without a Secret. `ate-ci-runner exec` uses the Bearer token, so terminate TLS in front of the API unless the network is trusted. Each client with the token can use, read, and delete every session.
+- **`allowUnauthenticated: true`** makes network access the only control. A network policy of this chart then opens the port only for the clients in `networkPolicy.remoteIngress`. Set `host: 127.0.0.1` to allow only `kubectl port-forward`.
+- **Browsers** get `403` for each request with an `Origin` or a cross-site `Sec-Fetch-Site` header, so a web page cannot use a port-forward.
+- **Egress**: use the read-only policy of pull request runners. Do not add writable caches or credentials for one client, because `egress` applies to all sessions.
+- **Isolation**: sessions fork from the snapshots of CI, but they never become a snapshot, and CI jobs never run in them. Commands of one session share a sandbox.
+- **Uploads** are size-limited. The agent writes only below the workspace, never through a symlink, and never into `.git`.
 
 ## Privilege inventory
 
