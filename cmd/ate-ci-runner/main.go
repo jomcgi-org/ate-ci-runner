@@ -26,6 +26,7 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/webhook"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/quantity"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/refresh"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/remote"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/seedbuild"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/tagrefresh"
@@ -49,6 +50,9 @@ func main() {
 		err = runAgent(os.Args[2:], logger)
 	case "seed-build":
 		err = runSeedBuild(os.Args[2:], logger)
+	case "exec":
+		// The remote command owns stdout and the exit code.
+		os.Exit(runExec(os.Args[2:], os.Stdout, os.Stderr))
 	case "refresh":
 		err = runRefresh(os.Args[2:], logger)
 	case "refresh-tag":
@@ -84,7 +88,9 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `ate-ci-runner %s — ephemeral sandboxed CI runners on Agent Substrate
 
 Usage:
-  ate-ci-runner serve            [flags]   Run the CI runner controller (github or webhook provider)
+  ate-ci-runner serve            [flags]   Run the CI runner controller (github, webhook, or remote provider)
+  ate-ci-runner exec             [flags] -- <command> [args...]
+                                           Run a command with the local working tree on a warm remote session
   ate-ci-runner agent            [flags]   Run the in-sandbox golden-snapshot actor entrypoint
   ate-ci-runner seed-build       [flags]   Build and push a 3-layer warm seed OCI image (no Docker needed)
   ate-ci-runner refresh          [flags]   Reconcile a seed OCI tag to a blue/green golden ActorTemplate
@@ -99,7 +105,7 @@ func runServe(args []string, logger *slog.Logger) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 
 	var (
-		providerName     = fs.String("provider", "github", "CI provider implementation (github or webhook)")
+		providerName     = fs.String("provider", "github", "CI provider implementation (github, webhook, or remote)")
 		ghURL            = fs.String("github-url", "", "GitHub repository or organization URL for scale set registration")
 		ghName           = fs.String("github-name", "", "GitHub Actions runner scale set name")
 		ghGroup          = fs.String("github-runner-group", "default", "GitHub Actions runner group name")
@@ -107,8 +113,9 @@ func runServe(args []string, logger *slog.Logger) error {
 		ghSecretDir      = fs.String("github-secret-dir", "/var/run/ci-secret", "Directory holding provider secret files")
 		ghRunnerBinary   = fs.String("github-runner-binary", github.DefaultRunnerBinary, "Path to Runner.Listener inside the seed image")
 		webhookAddr      = fs.String("webhook-addr", ":8080", "Listen address for the neutral webhook provider HTTP API")
+		remoteCfg        = remoteFlags(fs)
 		minRunners       = fs.Int("min-runners", 0, "Minimum warm idle runners")
-		maxRunners       = fs.Int("max-runners", 4, "Maximum concurrent ephemeral runners")
+		maxRunners       = fs.Int("max-runners", 4, "Maximum concurrent ephemeral runners, or active sessions of the remote provider (its default is 2)")
 		runnersPerWorker = fs.Int("runners-per-worker", 2, "Concurrent runner actors that fit per Substrate worker pod (for HPA demand metric)")
 		poolNamespace    = fs.String("pool-namespace", "substrate-ci-runners", "Substrate WorkerPool namespace (metric label)")
 		poolName         = fs.String("pool-name", "ci-runners", "Substrate WorkerPool name (metric label)")
@@ -122,7 +129,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		atespace         = fs.String("atespace", "ci-runners", "Substrate atespace holding golden-snapshot templates")
 		templatePrefix   = fs.String("template-prefix", "ci-runner-", "ActorTemplate name prefix for active warm seeds")
 		tagPrefix        = fs.String("tag-prefix", "", "Optional Substrate Tag name prefix for same-template incremental snapshots")
-		actorPrefix      = fs.String("actor-prefix", "ci-runner-", "Prefix for single-use ephemeral runner actors")
+		actorPrefix      = fs.String("actor-prefix", "ci-runner-", "Prefix for single-use ephemeral runner actors, or session actors of the remote provider (its default is "+remoteActorPrefix+"). It must be unique in the atespace")
 		clusterDomain    = fs.String("cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules and extraEnv URLs")
 		egressConfigFile = fs.String("egress-config", "", "Optional YAML file defining presets, extraPresets, allowedHosts, httpRules, and httpsRules")
 		egressPresetsCSV = fs.String("egress-presets", "", "Comma-separated egress preset names (e.g. github-actions,go-proxy,oci-registries)")
@@ -155,6 +162,20 @@ func runServe(args []string, logger *slog.Logger) error {
 	if *minRunners < 0 || *maxRunners < 1 || *minRunners > *maxRunners {
 		return errors.New("invalid min-runners / max-runners bounds")
 	}
+	isRemote := *providerName == "remote"
+	if isRemote {
+		applyRemoteDefaults(fs, maxRunners, actorPrefix)
+		remoteCfg.SecretDir = *ghSecretDir
+		remoteCfg.ActorPrefix = *actorPrefix
+		remoteCfg.MaxActive = *maxRunners
+		remoteCfg.RunnersPerWorker = *runnersPerWorker
+		remoteCfg.ReapInterval = *reapInterval
+		remoteCfg.SpawnTimeout = *spawnTimeout
+		remoteCfg.DefaultWorkDir = *runnerWorkDir
+		if err := remoteCfg.Validate(); err != nil {
+			return err
+		}
+	}
 	if *triggerAddr != "" {
 		if err := trigger.ValidateLoopbackAddr(*triggerAddr); err != nil {
 			return fmt.Errorf("invalid --trigger-addr: %w", err)
@@ -168,8 +189,8 @@ func runServe(args []string, logger *slog.Logger) error {
 	defer stop()
 
 	scaleSetLabel := *ghName
-	if *providerName == "webhook" {
-		scaleSetLabel = "webhook"
+	if *providerName != "github" {
+		scaleSetLabel = *providerName
 	}
 	metrics := controller.NewMetricsWithIdentity(*poolNamespace, *poolName, *atespace, scaleSetLabel)
 	httpSrv := &http.Server{
@@ -199,7 +220,8 @@ func runServe(args []string, logger *slog.Logger) error {
 		RunnerWorkDir:   *runnerWorkDir,
 		Version:         version,
 	}
-	var prov provider.Provider
+	var prov provider.Provider // nil for the remote provider, which has no job queue
+	var providerHosts []string
 	switch *providerName {
 	case "github":
 		var err error
@@ -217,8 +239,12 @@ func runServe(args []string, logger *slog.Logger) error {
 		if err != nil {
 			return err
 		}
+	case "remote":
 	default:
-		return fmt.Errorf("unsupported provider %q (supported: github, webhook)", *providerName)
+		return fmt.Errorf("unsupported provider %q (supported: github, webhook, remote)", *providerName)
+	}
+	if prov != nil {
+		providerHosts = prov.DefaultEgressHosts()
 	}
 
 	egressCfg, err := loadEgressConfig(*egressConfigFile, splitCSV(*egressPresetsCSV), splitCSV(*egressHostsCSV))
@@ -227,7 +253,7 @@ func runServe(args []string, logger *slog.Logger) error {
 	}
 	egressCfg = substrate.QualifyEgressConfig(egressCfg, *clusterDomain)
 	extraEnv = substrate.QualifyExtraEnv(extraEnv, *clusterDomain)
-	tlsHosts, err := substrate.ResolveTLSHosts(egressCfg, prov.DefaultEgressHosts())
+	tlsHosts, err := substrate.ResolveTLSHosts(egressCfg, providerHosts)
 	if err != nil {
 		return err
 	}
@@ -324,6 +350,16 @@ func runServe(args []string, logger *slog.Logger) error {
 		}()
 	}
 
+	if isRemote {
+		remoteCfg.ExtraEnv = extraEnv
+		remoteCfg.PodProtector = podProtector
+		sessions, err := remote.New(*remoteCfg, rt, metrics, logger.With("component", "remote"))
+		if err != nil {
+			return err
+		}
+		return sessions.Run(ctx)
+	}
+
 	ctrl := controller.New(controller.Config{
 		MinRunners:          *minRunners,
 		MaxRunners:          *maxRunners,
@@ -362,6 +398,50 @@ func runServe(args []string, logger *slog.Logger) error {
 	return prov.Run(ctx, *maxRunners, ctrl)
 }
 
+// remoteActorPrefix differs from the default prefix of CI runners, because every controller
+// deletes the actors with its prefix that it does not know.
+const remoteActorPrefix = "ci-remote-"
+
+// remoteFlags registers the flags that only the remote provider uses.
+func remoteFlags(fs *flag.FlagSet) *remote.Config {
+	cfg := remote.DefaultConfig()
+	fs.StringVar(&cfg.ListenAddr, "remote-addr", cfg.ListenAddr, "Listen address for the remote session HTTP API")
+	fs.BoolVar(&cfg.AllowUnauthenticated, "remote-allow-unauthenticated", false, "Accept remote exec requests without credentials (only for an address that untrusted clients cannot reach)")
+	fs.DurationVar(&cfg.IdleSuspend, "remote-idle-suspend", cfg.IdleSuspend, "Suspend a session that ran no command for this long, which frees its worker")
+	fs.DurationVar(&cfg.SessionTTL, "remote-session-ttl", cfg.SessionTTL, "Delete a session that ran no command for this long")
+	fs.DurationVar(&cfg.StaleSuspendedTTL, "remote-stale-suspended-ttl", cfg.StaleSuspendedTTL, "Delete a suspended session this long after its last command if a newer snapshot tag exists")
+	fs.IntVar(&cfg.MaxSuspended, "remote-max-suspended", cfg.MaxSuspended, "Maximum suspended sessions; the least recently used ones are deleted (0 deletes sessions instead of suspending them)")
+	fs.Func("remote-invalidate-on-new-tag", "When a newer snapshot tag replaces the runner of a session: always, on-rebase (only if the base commit changed too), or never (default always)", func(v string) error {
+		cfg.InvalidateOnNewTag = remote.InvalidatePolicy(v)
+		return nil
+	})
+	fs.Func("remote-max-body-mb", fmt.Sprintf("Maximum size of one exec request in MiB (default %d)", cfg.MaxBodyBytes>>20), func(v string) error {
+		return parseMiB(v, &cfg.MaxBodyBytes)
+	})
+	return &cfg
+}
+
+// applyRemoteDefaults replaces shared flag defaults that do not suit the remote provider.
+func applyRemoteDefaults(fs *flag.FlagSet, maxRunners *int, actorPrefix *string) {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if !set["max-runners"] {
+		*maxRunners = remote.DefaultConfig().MaxActive
+	}
+	if !set["actor-prefix"] {
+		*actorPrefix = remoteActorPrefix
+	}
+}
+
+func parseMiB(raw string, dst *int64) error {
+	n, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil || n < 1 {
+		return errors.New("want a positive number of MiB")
+	}
+	*dst = n << 20
+	return nil
+}
+
 // warnSharedInternalEgress warns if internal HTTP/HTTPS egress rules are attached to runners
 // that every repository in an organization's default runner group can use.
 func warnSharedInternalEgress(logger *slog.Logger, cfg github.Config, egress substrate.EgressConfig) {
@@ -390,8 +470,8 @@ func parseAgentConfig(args []string) (agent.Config, error) {
 	}
 	var warmEnvPairs envSliceFlag
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
-	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Listen address for /healthz and /dispatch")
-	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for warmup command")
+	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Listen address for /healthz, /dispatch, /warm, and /exec")
+	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for the warm commands and /exec")
 	fs.StringVar(&cfg.WarmupCmd, "warmup-cmd", os.Getenv("WARMUP_CMD"), "Optional shell command executed once before serving /healthz")
 	fs.StringVar(&cfg.WarmCmd, "warm-cmd", os.Getenv("AGENT_WARM_CMD"), "Optional shell command executed on POST /warm for incremental tag refreshes")
 	fs.StringVar(&cfg.RunnerBinary, "runner-binary", cfg.RunnerBinary, "Runner executable that uses --runner-dir on /dispatch")
@@ -400,6 +480,9 @@ func parseAgentConfig(args []string) (agent.Config, error) {
 	fs.StringVar(&cfg.MetaFile, "meta-file", cfg.MetaFile, "Optional JSON metadata file reported by /healthz")
 	fs.Var(&warmEnvPairs, "warm-env", "KEY=VALUE env var shared by the warm commands and the runner process (repeatable; overrides keys from the "+agent.WarmEnvVar+" JSON object)")
 	fs.BoolVar(&cfg.SanitizeEnv, "sanitize-env", sanitizeEnv, "Start the warm commands and the runner process from a minimal deterministic environment instead of the full container environment (default from "+agent.SanitizeEnvVar+")")
+	fs.Func("max-exec-body-mb", fmt.Sprintf("Maximum size of one POST /exec request in MiB; keep it at or above --remote-max-body-mb of the controller (default %d)", cfg.MaxExecBodyBytes>>20), func(v string) error {
+		return parseMiB(v, &cfg.MaxExecBodyBytes)
+	})
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}

@@ -155,6 +155,22 @@ func githubCheck(cfg github.Config, newFinder func() (ScaleSetFinder, error)) Ch
 
 // WebhookProvider checks that the webhook secret directory holds usable credentials.
 func WebhookProvider(secretDir string) Check {
+	return secretCheck("webhook", secretDir)
+}
+
+// RemoteProvider checks the credentials of the remote session API.
+func RemoteProvider(secretDir string, allowUnauthenticated bool) Check {
+	if !allowUnauthenticated {
+		return secretCheck("remote", secretDir)
+	}
+	return Check{Name: "provider", Run: func(_ context.Context, res *Result) error {
+		res.Message = "remote session API runs without credentials"
+		res.warn("every client that reaches the API can run commands; limit its network access")
+		return nil
+	}}
+}
+
+func secretCheck(provider, secretDir string) Check {
 	return Check{Name: "provider", Run: func(_ context.Context, res *Result) error {
 		auth, err := webhook.LoadAuth(secretDir)
 		if err != nil {
@@ -167,7 +183,7 @@ func WebhookProvider(secretDir string) Check {
 		if auth.BearerToken != "" {
 			modes = append(modes, "bearer token")
 		}
-		res.Message = "webhook secret supports " + strings.Join(modes, " and ")
+		res.Message = provider + " secret supports " + strings.Join(modes, " and ")
 		return nil
 	}}
 }

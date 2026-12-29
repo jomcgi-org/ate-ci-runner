@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"flag"
 	"log/slog"
 	"maps"
 	"os"
@@ -90,6 +91,43 @@ func TestRunServeRejectsUnsafeTriggerConfig(t *testing.T) {
 		err := runServe(args, slog.New(slog.DiscardHandler))
 		if err == nil || !strings.Contains(err.Error(), "--trigger-addr") {
 			t.Errorf("runServe(%v): expected a --trigger-addr error, got %v", args, err)
+		}
+	}
+}
+
+func TestRunServeRejectsUnsafeRemoteConfig(t *testing.T) {
+	for _, tc := range []struct{ arg, want string }{
+		{"--remote-invalidate-on-new-tag=sometimes", "invalidation policy"},
+		{"--remote-max-body-mb=0", "MiB"},
+		{"--remote-idle-suspend=0s", "idle suspend"},
+		{"--remote-max-suspended=-1", "limits"},
+		{"--actor-prefix=", "actor prefix"},
+	} {
+		err := runServe([]string{"--provider=remote", tc.arg}, slog.New(slog.DiscardHandler))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want an error with %q", tc.arg, err, tc.want)
+		}
+	}
+}
+
+func TestRemoteFlagDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		args   []string
+		max    int
+		prefix string
+	}{
+		{nil, 2, remoteActorPrefix},
+		{[]string{"--max-runners=4", "--actor-prefix=ci-runner-"}, 4, "ci-runner-"},
+	} {
+		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+		maxRunners, prefix := fs.Int("max-runners", 4, ""), fs.String("actor-prefix", "ci-runner-", "")
+		cfg := remoteFlags(fs)
+		if err := fs.Parse(append([]string{"--remote-max-body-mb=3"}, tc.args...)); err != nil {
+			t.Fatal(err)
+		}
+		applyRemoteDefaults(fs, maxRunners, prefix)
+		if *maxRunners != tc.max || *prefix != tc.prefix || cfg.MaxBodyBytes != 3<<20 {
+			t.Errorf("%v: max=%d prefix=%q body=%d", tc.args, *maxRunners, *prefix, cfg.MaxBodyBytes)
 		}
 	}
 }

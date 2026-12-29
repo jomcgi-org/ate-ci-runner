@@ -127,6 +127,11 @@ func TestWebhookProviderCheck(t *testing.T) {
 	}
 }
 
+func TestRemoteProviderCheck(t *testing.T) {
+	wantResult(t, runOne(t, RemoteProvider(t.TempDir(), false)), StatusFail, "no token or hmac-secret")
+	wantResult(t, runOne(t, RemoteProvider(t.TempDir(), true)), StatusWarn, "without credentials")
+}
+
 func TestEgressCheck(t *testing.T) {
 	rule := []substrate.HTTPEgressRule{{Hostnames: []string{"rbe.build.svc"}, Ports: []int32{50051}}}
 	check := func(cfg substrate.EgressConfig, loadErr error, mutate func(*EgressOptions)) Result {

@@ -27,7 +27,8 @@ func runDoctor(args []string, stdout io.Writer) error {
 	var (
 		format           = fs.String("format", "text", "Report format: text or json")
 		timeout          = fs.Duration("timeout", 15*time.Second, "Timeout per check (checks run concurrently)")
-		providerName     = fs.String("provider", "github", "CI provider implementation (github or webhook)")
+		providerName     = fs.String("provider", "github", "CI provider implementation (github, webhook, or remote)")
+		remoteNoAuth     = fs.Bool("remote-allow-unauthenticated", false, "The remote provider accepts requests without credentials")
 		ghURL            = fs.String("github-url", "", "GitHub repository or organization URL for scale set registration")
 		ghName           = fs.String("github-name", "", "GitHub Actions runner scale set name")
 		ghGroup          = fs.String("github-runner-group", "default", "GitHub Actions runner group name")
@@ -83,8 +84,10 @@ func runDoctor(args []string, stdout io.Writer) error {
 		egress.SharedRunnerGroup = ghCfg.UsesOrgDefaultRunnerGroup()
 	case "webhook":
 		providerCheck = doctor.WebhookProvider(*ghSecretDir)
+	case "remote":
+		providerCheck = doctor.RemoteProvider(*ghSecretDir, *remoteNoAuth)
 	default:
-		return fmt.Errorf("unsupported provider %q (supported: github, webhook)", *providerName)
+		return fmt.Errorf("unsupported provider %q (supported: github, webhook, remote)", *providerName)
 	}
 
 	connectSubstrate := func() (doctor.SeedSource, func(), error) {
