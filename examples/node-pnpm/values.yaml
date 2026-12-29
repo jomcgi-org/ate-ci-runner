@@ -1,0 +1,46 @@
+provider:
+  type: github
+  existingSecret: ci-runners-github-app
+  github:
+    registrationUrl: https://github.com/example-org/hello
+    scaleSetName: node-pnpm
+
+substrate:
+  atespace: node-pnpm
+  templatePrefix: node-pnpm-gs-
+  tagPrefix: node-pnpm-t-
+  actorPrefix: ci-
+
+workerPool:
+  enabled: true
+  namespace: substrate-node-pnpm
+  name: node-pnpm
+  workloadLabel: node-pnpm
+
+runners:
+  max: 1
+
+egress:
+  presets: [github-actions, npm]
+
+seedRefresh:
+  enabled: true
+  imageRepo: example-org/hello/node-pnpm
+  containerEnv:
+    AGENT_WARM_CMD: /usr/local/bin/warm.sh
+  warmEnv:
+    npm_config_store_dir: /pnpm-store
+  durableDirs:
+    workspace: /ws
+    store: /pnpm-store
+
+tagRefresh:
+  enabled: true
+  git:
+    url: &repo https://github.com/example-org/hello.git
+    ref: main
+  extraEnv:
+    REPO_URL: *repo
+  egress:
+    presets: [npm]
+    allowedHosts: [github.com]

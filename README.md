@@ -81,15 +81,61 @@ helm upgrade --install ate-ci-runner \
 
 For a 2-minute smoke test without a GitHub App, install with `-f examples/webhook-values.yaml` and trigger a job via `POST /v1/jobs` (see [SECURITY.md](SECURITY.md) for the v1 HMAC signing format).
 
-See:
-- [examples/bazel-values.yaml](examples/bazel-values.yaml) — Bazel + NativeLink RBE + HPA + blue/green seed-refresh Helm values.
-- [examples/incremental-tags-values.yaml](examples/incremental-tags-values.yaml) — Immutable base runtime image + `tagRefresh` incremental Substrate Tag chain with read-only PR vs. trusted writable RBE Action Cache separation.
-- [examples/generated-bazel-values.yaml](examples/generated-bazel-values.yaml) — Generated-manifest Bazel monorepo with KEDA (scale-to-zero + business-hours cron warmup), `ServiceMonitor`, `runners.extraEnv`, Substrate `actorJwt` egress injection, read-only GitHub App checkout, and cloud-agnostic `registryAuthInitContainer` (ECR/GAR/ACR).
-- [examples/microvm-values.yaml](examples/microvm-values.yaml) — Agent Substrate `microvm` WorkerPool with `ate.dev/kvm` resource limits and volume-snapshot mode.
-- [examples/webhook-values.yaml](examples/webhook-values.yaml) — Neutral HTTP `webhook` provider + credential-isolated Kubernetes `seedBuilder` CronJob.
-- [examples/remote-values.yaml](examples/remote-values.yaml) — `remote` provider for `ate-ci-runner exec`, as a second release that forks the snapshots of the CI release.
-- [examples/bazel-seed/](examples/bazel-seed/) — Optional external 3-layer warm Bazel seed builder (`docker` + `crane`).
-- [examples/prometheus-adapter-rules.yaml](examples/prometheus-adapter-rules.yaml) — Prometheus Adapter external metric rules for WorkerPool HPA (when not using KEDA).
+## Examples
+
+The runner is build-system agnostic. A shell script warms the workspace on trusted `main`. GitHub Actions, a webhook job or a remote session can fork the same snapshot.
+
+| Example | What it shows |
+|---|---|
+| [Rust + Cargo](examples/rust-cargo/) | Fetch crates and compile tests into `target/`. |
+| [Node.js + pnpm](examples/node-pnpm/) | Keep the package store, installed modules and build outputs. |
+| [Go](examples/go-test/) | Cache downloaded modules and compiled test packages. |
+| [PostgreSQL + Python](examples/postgres-integration/) | Fork a running database with migrations and test data already loaded. |
+| [Bazel](examples/bazel-values.yaml) | Use NativeLink RBE, HPA and blue/green seed refresh. |
+| [Bazel seed](examples/bazel-seed/) | Build a three-layer seed with Docker and crane. |
+| [Incremental tags](examples/incremental-tags-values.yaml) | Give only the trusted refresh job write access to the action cache. |
+| [Generated Bazel manifests](examples/generated-bazel-values.yaml) | Scale with KEDA and use GitHub App checkout and registry authentication. |
+| [Webhook CI](examples/webhook-values.yaml) | Accept authenticated HTTP jobs and build seeds in Kubernetes. |
+| [Remote sessions](examples/remote-values.yaml) | Run local changes with `ate-ci-runner exec` on a shared pool. |
+| [MicroVM](examples/microvm-values.yaml) | Use KVM workers and volume snapshots. |
+| [Prometheus Adapter](examples/prometheus-adapter-rules.yaml) | Supply external metrics to the WorkerPool HPA. |
+
+### Run a stack example
+
+The first four examples use a public GitHub repository and a public seed image. Follow the [prerequisites](#prerequisites-vanilla-agent-substrate-v101). For GitHub Actions, name the [GitHub App Secret](#quickstart-helm) `ci-runners-github-app`.
+
+From the example directory, replace `example-org/hello` in `values.yaml` and set `image` to match `seedRefresh.imageRepo`.
+
+```bash
+image="ghcr.io/example-org/hello/$(basename "$PWD"):main"
+docker build -t "$image" .
+docker push "$image"
+chart=oci://ghcr.io/jomcgi-org/charts/ate-ci-runner
+helm upgrade --install ate-ci-runner "$chart" -n ate-system -f values.yaml
+```
+
+Wait for `seedRefresh` to create the template and `tagRefresh` to publish the first verified tag. The base template alone has an empty `/ws`. Keep credentials and production data out of the image, warm script and fixtures. Every fork can read them.
+
+For **webhook CI**, install the same values with `--set provider.type=webhook,provider.existingSecret=webhook-runner-secret`. For example, [authenticate](SECURITY.md#webhook-provider-authentication--tls) a `POST /v1/jobs` with this body to test the Rust snapshot at its warmed revision:
+
+```json
+{"command":["/bin/sh","-ec","cd /ws && cargo test"]}
+```
+
+For **remote sessions**, create a separate `ci-remote-token` Secret with a `token` key. Install a second release with the same values. It shares the first controller's ServiceAccount, pool and tags. The distinct actor prefix keeps their cleanup separate.
+
+```bash
+helm upgrade --install ate-ci-remote "$chart" -n ate-system -f values.yaml \
+  --set provider.type=remote,provider.existingSecret=ci-remote-token,provider.remote.host=127.0.0.1 \
+  --set serviceAccount.create=false,serviceAccount.name=ate-ci-runner,substrate.actorPrefix=remote- \
+  --set workerPool.enabled=false,seedRefresh.enabled=false,tagRefresh.enabled=false
+kubectl -n ate-system port-forward deploy/ate-ci-remote-ate-ci-runner 8080:8080
+```
+
+In another terminal, set `ATE_REMOTE_SERVER=http://127.0.0.1:8080` and `ATE_REMOTE_TOKEN` in the environment. Run the example's [exec command](docs/providers.md#run-a-command) from your application worktree.
+
+### Reference
+
 - [docs/performance.md](docs/performance.md) — Measured restore latency (cold pod vs. small base snapshot vs. 14 GiB cache snapshot vs. standby pool) and `atelet` phase breakdown.
 - [docs/multi-repo.md](docs/multi-repo.md) — Runner sizing, autoscaling (HPA & KEDA), and multi-repo / GitHub Org topologies.
 - [docs/providers.md](docs/providers.md) — Built-in `github`, `webhook`, and `remote` providers, and implementing additional CI/SCM providers.

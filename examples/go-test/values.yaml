@@ -1,0 +1,48 @@
+provider:
+  type: github
+  existingSecret: ci-runners-github-app
+  github:
+    registrationUrl: https://github.com/example-org/hello
+    scaleSetName: go-test
+
+substrate:
+  atespace: go-test
+  templatePrefix: go-test-gs-
+  tagPrefix: go-test-t-
+  actorPrefix: ci-
+
+workerPool:
+  enabled: true
+  namespace: substrate-go-test
+  name: go-test
+  workloadLabel: go-test
+
+runners:
+  max: 1
+
+egress:
+  presets: [github-actions, go-proxy]
+  allowedHosts: [storage.googleapis.com]
+
+seedRefresh:
+  enabled: true
+  imageRepo: example-org/hello/go-test
+  containerEnv:
+    AGENT_WARM_CMD: /usr/local/bin/warm.sh
+  warmEnv:
+    GOCACHE: /go-cache/build
+    GOMODCACHE: /go-cache/mod
+  durableDirs:
+    workspace: /ws
+    go-cache: /go-cache
+
+tagRefresh:
+  enabled: true
+  git:
+    url: &repo https://github.com/example-org/hello.git
+    ref: main
+  extraEnv:
+    REPO_URL: *repo
+  egress:
+    presets: [go-proxy]
+    allowedHosts: [github.com, storage.googleapis.com]
