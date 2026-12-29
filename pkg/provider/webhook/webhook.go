@@ -15,7 +15,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,19 +26,15 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider"
 )
 
 const (
-	maxJobBodyBytes     = 128 * 1024
-	maxJobIDLen         = 128
-	hmacFreshnessWindow = 5 * time.Minute
-	maxReplayEntries    = 4096
+	maxJobBodyBytes = 128 * 1024
+	maxJobIDLen     = 128
 )
 
 var safeRunnerNameRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`)
@@ -109,7 +104,10 @@ func LoadAuth(dir string) (Auth, error) {
 
 // ComputeSignature computes the v1 canonical HMAC-SHA256 signature header value ("sha256=<hex>").
 func ComputeSignature(secret, method, canonicalPath, timestamp, deliveryID string, body []byte) string {
-	bodySum := sha256.Sum256(body)
+	return computeSignature(secret, method, canonicalPath, timestamp, deliveryID, sha256.Sum256(body))
+}
+
+func computeSignature(secret, method, canonicalPath, timestamp, deliveryID string, bodySum [sha256.Size]byte) string {
 	canonical := strings.Join([]string{
 		"v1",
 		strings.ToUpper(method),
@@ -134,18 +132,14 @@ type JobRequest struct {
 // Provider implements provider.Provider via an authenticated HTTP API.
 type Provider struct {
 	cfg     Config
-	auth    Auth
+	auth    *Authenticator
 	logger  *slog.Logger
 	onReady func(bool)
-	now     func() time.Time
 
 	admissionSem chan struct{}
 	dispatchGate chan struct{} // capacity 1 channel for cancellation-aware handoff serialization
 	pendingReq   *JobRequest
 	lastSpawned  string
-
-	replayMu sync.Mutex
-	seenIDs  map[string]time.Time
 }
 
 // New constructs a webhook Provider.
@@ -168,13 +162,11 @@ func New(cfg Config, logger *slog.Logger, onReady func(bool)) (*Provider, error)
 	}
 	return &Provider{
 		cfg:          cfg,
-		auth:         auth,
+		auth:         NewAuthenticator(auth),
 		logger:       logger,
 		onReady:      onReady,
-		now:          time.Now,
 		admissionSem: make(chan struct{}, cfg.MaxInFlightQueue),
 		dispatchGate: make(chan struct{}, 1),
-		seenIDs:      make(map[string]time.Time),
 	}, nil
 }
 
@@ -270,89 +262,6 @@ func (p *Provider) Run(ctx context.Context, _ int, handler provider.Handler) err
 	}
 }
 
-func (p *Provider) checkBearer(r *http.Request) bool {
-	if p.auth.BearerToken == "" {
-		return false
-	}
-	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
-	tok, ok := strings.CutPrefix(hdr, "Bearer ")
-	if !ok {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(tok), []byte(p.auth.BearerToken)) == 1
-}
-
-type authResult int
-
-const (
-	authOK authResult = iota
-	authUnauthorized
-	authReplay
-)
-
-func (p *Provider) authorizeRequest(r *http.Request, body []byte) authResult {
-	if p.checkBearer(r) {
-		return authOK
-	}
-	if p.auth.HMACSecret == "" {
-		return authUnauthorized
-	}
-
-	sigHdr := strings.TrimSpace(r.Header.Get("X-Signature-256"))
-	tsHdr := strings.TrimSpace(r.Header.Get("X-Timestamp"))
-	deliveryID := strings.TrimSpace(r.Header.Get("X-Delivery-Id"))
-	if sigHdr == "" || tsHdr == "" || deliveryID == "" || len(deliveryID) > 128 {
-		return authUnauthorized
-	}
-
-	ts, ok := parseTimestamp(tsHdr)
-	if !ok {
-		return authUnauthorized
-	}
-	now := p.now()
-	if now.Sub(ts) > hmacFreshnessWindow || ts.Sub(now) > hmacFreshnessWindow {
-		return authUnauthorized
-	}
-
-	expected := ComputeSignature(p.auth.HMACSecret, r.Method, r.URL.Path, tsHdr, deliveryID, body)
-	if subtle.ConstantTimeCompare([]byte(sigHdr), []byte(expected)) != 1 {
-		return authUnauthorized
-	}
-
-	if !p.recordDeliveryID(deliveryID, now) {
-		return authReplay
-	}
-	return authOK
-}
-
-func parseTimestamp(raw string) (time.Time, bool) {
-	if t, err := time.Parse(time.RFC3339, raw); err == nil {
-		return t, true
-	}
-	if sec, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		return time.Unix(sec, 0).UTC(), true
-	}
-	return time.Time{}, false
-}
-
-func (p *Provider) recordDeliveryID(id string, now time.Time) bool {
-	p.replayMu.Lock()
-	defer p.replayMu.Unlock()
-	cutoff := now.Add(-hmacFreshnessWindow)
-	if len(p.seenIDs) >= maxReplayEntries {
-		for k, seenAt := range p.seenIDs {
-			if seenAt.Before(cutoff) {
-				delete(p.seenIDs, k)
-			}
-		}
-	}
-	if seenAt, exists := p.seenIDs[id]; exists && !seenAt.Before(cutoff) {
-		return false
-	}
-	p.seenIDs[id] = now
-	return true
-}
-
 func readBoundedBody(w http.ResponseWriter, r *http.Request) ([]byte, int, string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJobBodyBytes)
 	body, err := io.ReadAll(r.Body)
@@ -374,8 +283,8 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func (p *Provider) handleCreateJob(w http.ResponseWriter, r *http.Request, handler provider.Handler) {
-	// Reject unauthenticated requests early when only Bearer auth is configured.
-	if p.auth.HMACSecret == "" && !p.checkBearer(r) {
+	// Reject requests that cannot pass before reading the body.
+	if !p.auth.Precheck(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
 		return
 	}
@@ -384,11 +293,11 @@ func (p *Provider) handleCreateJob(w http.ResponseWriter, r *http.Request, handl
 		writeJSON(w, errStatus, map[string]any{"ok": false, "error": errMsg})
 		return
 	}
-	switch p.authorizeRequest(r, body) {
-	case authUnauthorized:
+	switch p.auth.Authorize(r, sha256.Sum256(body)) {
+	case AuthUnauthorized:
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
 		return
-	case authReplay:
+	case AuthReplay:
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "duplicate delivery id"})
 		return
 	}
@@ -456,7 +365,7 @@ func (p *Provider) handleCreateJob(w http.ResponseWriter, r *http.Request, handl
 }
 
 func (p *Provider) handleCompleteJob(w http.ResponseWriter, r *http.Request, handler provider.Handler) {
-	if p.auth.HMACSecret == "" && !p.checkBearer(r) {
+	if !p.auth.Precheck(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
 		return
 	}
@@ -465,11 +374,11 @@ func (p *Provider) handleCompleteJob(w http.ResponseWriter, r *http.Request, han
 		writeJSON(w, errStatus, map[string]any{"ok": false, "error": errMsg})
 		return
 	}
-	switch p.authorizeRequest(r, body) {
-	case authUnauthorized:
+	switch p.auth.Authorize(r, sha256.Sum256(body)) {
+	case AuthUnauthorized:
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
 		return
-	case authReplay:
+	case AuthReplay:
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "duplicate delivery id"})
 		return
 	}
@@ -507,7 +416,7 @@ func (p *Provider) handleCompleteJob(w http.ResponseWriter, r *http.Request, han
 }
 
 func (p *Provider) handleDeleteJob(w http.ResponseWriter, r *http.Request, handler provider.Handler) {
-	if p.auth.HMACSecret == "" && !p.checkBearer(r) {
+	if !p.auth.Precheck(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
 		return
 	}
@@ -516,11 +425,11 @@ func (p *Provider) handleDeleteJob(w http.ResponseWriter, r *http.Request, handl
 		writeJSON(w, errStatus, map[string]any{"ok": false, "error": errMsg})
 		return
 	}
-	switch p.authorizeRequest(r, body) {
-	case authUnauthorized:
+	switch p.auth.Authorize(r, sha256.Sum256(body)) {
+	case AuthUnauthorized:
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
 		return
-	case authReplay:
+	case AuthReplay:
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "duplicate delivery id"})
 		return
 	}

@@ -1,0 +1,569 @@
+package remote
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jomcgi-org/ate-ci-runner/pkg/execapi"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/webhook"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
+)
+
+const (
+	uploadTimeout = 10 * time.Minute
+	// writeTimeout limits one write to the client. It is long, because a client that pipes
+	// output into a pager stops reading for a while.
+	writeTimeout      = 15 * time.Minute
+	cancelExecTimeout = 10 * time.Second
+	shutdownTimeout   = 12 * time.Second
+	maxControlBody    = 64 << 10
+)
+
+// sessionView is the JSON form of a session.
+type sessionView struct {
+	ID           string    `json:"id"`
+	Actor        string    `json:"actor"`
+	State        State     `json:"state"`
+	SourceTag    string    `json:"source_tag"`
+	SeedRevision string    `json:"seed_revision"`
+	BaseSHA      string    `json:"base_sha"`
+	LastUsedAt   time.Time `json:"last_used_at"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+func (s *session) view() sessionView {
+	return sessionView{
+		ID: s.id, Actor: s.actor, State: s.state, SourceTag: s.sourceTag, SeedRevision: s.revision,
+		BaseSHA: s.baseSHA, LastUsedAt: s.lastUsedAt.UTC(), CreatedAt: s.createdAt.UTC(),
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	body, _ := json.Marshal(payload)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(append(body, '\n'))
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
+}
+
+// Handler returns the HTTP API.
+func (c *Controller) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions", c.control(c.handleList))
+	mux.HandleFunc("GET /v1/sessions/{id}", c.control(c.handleGet))
+	mux.HandleFunc("DELETE /v1/sessions/{id}", c.control(c.handleDelete))
+	mux.HandleFunc("POST /v1/sessions/{id}/exec", c.handleExec)
+	return rejectBrowsers(mux)
+}
+
+// rejectBrowsers refuses every request of a web page. A port-forward puts this API on the
+// localhost of a developer, where any page they open, or a rebound DNS name, can reach it.
+func rejectBrowsers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		site := r.Header.Get("Sec-Fetch-Site")
+		if r.Header.Get("Origin") != "" || (site != "" && site != "none") {
+			writeError(w, http.StatusForbidden, "requests from web pages are not allowed")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// authorize checks the credentials against the digest of the complete body, or writes an error.
+func (c *Controller) authorize(w http.ResponseWriter, r *http.Request, digest [sha256.Size]byte) bool {
+	if c.auth == nil {
+		return true
+	}
+	switch c.auth.Authorize(r, digest) {
+	case webhook.AuthOK:
+		return true
+	case webhook.AuthReplay:
+		writeError(w, http.StatusConflict, "duplicate delivery id")
+	default:
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+	}
+	return false
+}
+
+func (c *Controller) precheck(w http.ResponseWriter, r *http.Request) bool {
+	if c.auth == nil || c.auth.Precheck(r) {
+		return true
+	}
+	writeError(w, http.StatusUnauthorized, "unauthorized")
+	return false
+}
+
+// control wraps the small endpoints with authentication and the session ID check.
+func (c *Controller) control(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !c.precheck(w, r) {
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxControlBody))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "failed to read request body")
+			return
+		}
+		if !c.authorize(w, r, sha256.Sum256(body)) {
+			return
+		}
+		if id := r.PathValue("id"); id != "" && !execapi.ValidSessionID(id) {
+			writeError(w, http.StatusBadRequest, "invalid session id")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (c *Controller) handleList(w http.ResponseWriter, _ *http.Request) {
+	c.mu.Lock()
+	views := make([]sessionView, 0, len(c.sessions))
+	for _, s := range c.sessions {
+		views = append(views, s.view())
+	}
+	c.mu.Unlock()
+	slices.SortFunc(views, func(a, b sessionView) int { return strings.Compare(a.ID, b.ID) })
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sessions": views})
+}
+
+func (c *Controller) handleGet(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	s := c.sessions[r.PathValue("id")]
+	var view sessionView
+	if s != nil {
+		view = s.view()
+	}
+	c.mu.Unlock()
+	if s == nil {
+		writeError(w, http.StatusNotFound, errNotFound.Error())
+		return
+	}
+	res := map[string]any{"ok": true, "session": view, "active_source_tag": ""}
+	if seed, err := c.rt.ActiveSeed(r.Context()); err != nil {
+		res["active_seed_error"] = err.Error()
+	} else {
+		res["active_source_tag"] = seed.SourceTag
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (c *Controller) handleDelete(w http.ResponseWriter, r *http.Request) {
+	switch err := c.remove(r.Context(), r.PathValue("id")); {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case errors.Is(err, errNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, errSessionBusy):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		writeError(w, http.StatusBadGateway, "the session is gone, but its actor was not deleted yet: "+err.Error())
+	}
+}
+
+// receive stores the request body in dir and authenticates it. It writes the error response.
+func (c *Controller) receive(w http.ResponseWriter, r *http.Request, dir string) (execapi.Request, bool) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(uploadTimeout))
+	digest := sha256.New()
+	limited := http.MaxBytesReader(w, r.Body, c.cfg.MaxBodyBytes)
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.TeeReader(limited, digest), limited}
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return execapi.Request{}, false
+	}
+	req, err := execapi.ReadRequest(mr, dir)
+	var maxErr *http.MaxBytesError
+	if err == nil || !errors.As(err, &maxErr) {
+		// The signature covers the bytes after the last part too. Reading to the end also lets
+		// the server notice when the client disconnects.
+		if _, drainErr := io.Copy(io.Discard, r.Body); drainErr != nil && err == nil {
+			err = drainErr
+		}
+	}
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body is larger than %d bytes", maxErr.Limit))
+		return req, false
+	}
+	// Authenticate before reporting details about the content.
+	if !c.authorize(w, r, [sha256.Size]byte(digest.Sum(nil))) {
+		return req, false
+	}
+	if err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			c.logger.Error("store exec request failed", slog.String("error", err.Error()))
+			writeError(w, http.StatusInternalServerError, "failed to store the request")
+			return req, false
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return req, false
+	}
+	_ = rc.SetReadDeadline(time.Time{})
+	return req, true
+}
+
+func (c *Controller) handleExec(w http.ResponseWriter, r *http.Request) {
+	if !c.precheck(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !execapi.ValidSessionID(id) {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	select {
+	case c.uploads <- struct{}{}:
+	case <-r.Context().Done():
+		return
+	}
+	releaseUpload := sync.OnceFunc(func() { <-c.uploads })
+	defer releaseUpload()
+	dir, err := os.MkdirTemp("", "ate-remote-")
+	if err != nil {
+		c.logger.Error("create upload directory failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "failed to store the request")
+		return
+	}
+	defer os.RemoveAll(dir)
+	req, ok := c.receive(w, r, dir)
+	if !ok {
+		return
+	}
+	req.Meta.Env = c.mergeEnv(req.Meta.Env)
+	if req.Meta.WorkDir == "" {
+		req.Meta.WorkDir = c.cfg.DefaultWorkDir
+	}
+
+	seed, seedErr := c.rt.ActiveSeed(r.Context())
+	cl, err := c.claim(r.Context(), id, req.Meta, seed, seedErr)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSessionBusy):
+			c.metrics.execs.WithLabelValues(resultRejected).Inc()
+			writeError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, errAtCapacity):
+			c.metrics.execs.WithLabelValues(resultRejected).Inc()
+			c.metrics.ObserveCapacityExhausted(false)
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusTooManyRequests, err.Error())
+		default:
+			c.metrics.execs.WithLabelValues(resultError).Inc()
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+		}
+		return
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	out := newFrameWriter(w, cancel)
+	stopPings := out.keepAlive(ctx, c.cfg.provisionPingPeriod)
+	defer stopPings()
+	uploaded := func() {
+		_ = os.RemoveAll(dir)
+		releaseUpload()
+	}
+	result, exit := c.runExec(ctx, cl, req, out, uploaded)
+	c.metrics.execs.WithLabelValues(result).Inc()
+	c.logger.Info("remote exec finished",
+		slog.String("session", id),
+		slog.String("result", result),
+		slog.Int("exit_code", *exit.Code),
+		slog.Int64("duration_ms", exit.DurationMS),
+		slog.String("error", exit.Error),
+	)
+	stopPings()
+	out.send(exit)
+}
+
+// mergeEnv returns the operator defaults with the variables of the request on top.
+func (c *Controller) mergeEnv(env map[string]string) map[string]string {
+	merged := maps.Clone(c.cfg.ExtraEnv)
+	if merged == nil {
+		return env
+	}
+	maps.Copy(merged, env)
+	return merged
+}
+
+// runExec runs one command in a claimed session and ends the claim.
+func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request, out *frameWriter, uploaded func()) (string, execapi.Frame) {
+	status := func(msg string) { out.send(execapi.Frame{Type: execapi.FrameStatus, Message: msg}) }
+	failed := func(err error) (string, execapi.Frame) {
+		result := resultError
+		if ctx.Err() != nil {
+			result = resultCancelled
+		}
+		return result, exitFrame(execapi.ExitInfra, 0, err.Error())
+	}
+	if err := c.provision(ctx, cl, status); err != nil {
+		return failed(fmt.Errorf("start session runner: %w", err))
+	}
+	s := cl.s
+	if err := ctx.Err(); err != nil {
+		c.release(ctx, s, true)
+		return failed(err)
+	}
+	execID, err := c.startExec(ctx, s.actor, req)
+	if err != nil && cl.mode != modeFork && ctx.Err() == nil && isActorUnusable(err) {
+		if err := c.replace(ctx, cl, err.Error(), status); err != nil {
+			_ = c.drop(ctx, s)
+			return failed(fmt.Errorf("start session runner: %w", err))
+		}
+		execID, err = c.startExec(ctx, s.actor, req)
+	}
+	uploaded()
+	if err != nil {
+		if substrate.HTTPStatus(err) == http.StatusNotFound {
+			err = fmt.Errorf("%w (the agent in the seed image may be too old for remote exec)", err)
+		}
+		// The agent refused the request itself, so the actor is still good.
+		code := substrate.HTTPStatus(err)
+		c.release(ctx, s, code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge)
+		return failed(err)
+	}
+	if req.Meta.BaseSHA != "" {
+		c.mu.Lock()
+		s.baseSHA = req.Meta.BaseSHA
+		c.mu.Unlock()
+	}
+
+	last, err := c.follow(ctx, s.actor, execID, out)
+	if ctx.Err() != nil {
+		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelExecTimeout)
+		defer cancel()
+		cancelErr := c.rt.CancelExec(cancelCtx, s.actor, execID)
+		if cancelErr != nil {
+			c.logger.Warn("cancel exec failed; deleting session", slog.String("session", s.id), slog.String("error", cancelErr.Error()))
+		}
+		c.release(ctx, s, cancelErr == nil)
+		return resultCancelled, exitFrame(execapi.ExitInfra, 0, "cancelled")
+	}
+	if err != nil {
+		c.release(ctx, s, false)
+		return failed(fmt.Errorf("lost the session runner: %w", err))
+	}
+	c.release(ctx, s, true)
+	result := resultSucceeded
+	switch {
+	case last.Error != "":
+		result = resultError
+	case last.ExitCode != 0:
+		result = resultFailed
+	}
+	return result, exitFrame(last.ExitCode, last.DurationMS, last.Error)
+}
+
+func exitFrame(code int, durationMS int64, errMsg string) execapi.Frame {
+	return execapi.Frame{Type: execapi.FrameExit, Code: &code, DurationMS: durationMS, Error: errMsg}
+}
+
+// startExec uploads the request. It ignores a cancellation of ctx: without the exec ID there
+// is no way to cancel a command that the agent already started.
+func (c *Controller) startExec(ctx context.Context, actor string, req execapi.Request) (string, error) {
+	req.Meta.ForceFresh = false
+	body, err := execapi.NewBody(req.Meta, req.BundlePath, req.DirtyPath)
+	if err != nil {
+		return "", err
+	}
+	defer body.Close()
+	return c.rt.StartExec(context.WithoutCancel(ctx), actor, body.ContentType, body)
+}
+
+// isActorUnusable reports whether a failed StartExec means that the actor, and not the request,
+// is the problem. A slow upload fails the same way on a new actor.
+func isActorUnusable(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	switch substrate.HTTPStatus(err) {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnauthorized, http.StatusForbidden:
+		return false
+	default:
+		return true
+	}
+}
+
+// follow forwards the output of an exec until it ends. It tolerates an unreachable actor for
+// pollFailureTimeout, because a poll with the same offset is safe to repeat.
+func (c *Controller) follow(ctx context.Context, actor, execID string, out *frameWriter) (substrate.ExecLogsResponse, error) {
+	offset := 0
+	var failingSince time.Time
+	for {
+		res, err := c.rt.PollExecLogs(ctx, actor, execID, offset, execapi.DefaultLogWait)
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		if err != nil {
+			if code := substrate.HTTPStatus(err); code == http.StatusNotFound || code == http.StatusBadRequest {
+				return res, err // the agent restarted and lost the exec
+			}
+			if failingSince.IsZero() {
+				failingSince = time.Now()
+			} else if time.Since(failingSince) > c.cfg.pollFailureTimeout {
+				return res, err
+			}
+			select {
+			case <-ctx.Done():
+				return res, ctx.Err()
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		failingSince = time.Time{}
+		for _, chunk := range res.Chunks {
+			typ := execapi.FrameOut
+			if chunk.Stream == execapi.StreamErr {
+				typ = execapi.FrameErr
+			}
+			out.send(execapi.Frame{Type: typ, Data: chunk.Data})
+		}
+		if res.Done {
+			return res, nil
+		}
+		if len(res.Chunks) == 0 {
+			out.send(execapi.Frame{Type: execapi.FramePing})
+		}
+		offset = res.NextOffset
+	}
+}
+
+// frameWriter writes the NDJSON stream. A failed write cancels the exec.
+type frameWriter struct {
+	mu       sync.Mutex
+	w        http.ResponseWriter
+	rc       *http.ResponseController
+	cancel   context.CancelFunc
+	failed   bool
+	lastSent time.Time
+}
+
+func newFrameWriter(w http.ResponseWriter, cancel context.CancelFunc) *frameWriter {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	return &frameWriter{w: w, rc: http.NewResponseController(w), cancel: cancel, lastSent: time.Now()}
+}
+
+func (f *frameWriter) send(frame execapi.Frame) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failed {
+		return
+	}
+	line, err := json.Marshal(frame)
+	if err == nil {
+		_ = f.rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+		_, err = f.w.Write(append(line, '\n'))
+	}
+	if err == nil {
+		err = f.rc.Flush()
+	}
+	f.lastSent = time.Now()
+	if err != nil {
+		f.failed = true
+		f.cancel()
+	}
+}
+
+// keepAlive sends a ping whenever the stream was quiet for period, so that no proxy closes it
+// while a runner starts. The returned function stops it and can be called more than once.
+func (f *frameWriter) keepAlive(ctx context.Context, period time.Duration) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(period)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				f.mu.Lock()
+				quiet := time.Since(f.lastSent) >= period
+				f.mu.Unlock()
+				if quiet {
+					f.send(execapi.Frame{Type: execapi.FramePing})
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// Run serves the API and the background sweeps until ctx ends. It then cancels running
+// commands and deletes all session actors.
+func (c *Controller) Run(ctx context.Context) error {
+	lis, err := net.Listen("tcp", c.cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on remote API address: %w", err)
+	}
+	return c.serve(ctx, lis)
+}
+
+func (c *Controller) serve(ctx context.Context, lis net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	srv := &http.Server{
+		Handler:           c.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	var sweeps sync.WaitGroup
+	sweeps.Go(func() {
+		ticker := time.NewTicker(c.cfg.ReapInterval)
+		defer ticker.Stop()
+		for {
+			// The first sweep deletes the actors of an earlier instance.
+			c.Reap(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(lis) }()
+	c.logger.Info("serving remote exec API", slog.String("addr", lis.Addr().String()))
+	c.metrics.SetReady(true)
+
+	var err error
+	select {
+	case <-ctx.Done():
+	case err = <-serveErr:
+	}
+	c.metrics.SetReady(false)
+	cancel()
+	shutCtx, stop := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer stop()
+	_ = srv.Shutdown(shutCtx)
+	sweeps.Wait()
+	c.deleteAll(context.Background())
+	return err
+}
