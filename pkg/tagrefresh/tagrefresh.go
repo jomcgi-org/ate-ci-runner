@@ -1268,6 +1268,7 @@ func (r *Reconciler) verifyTagRestoreOnce(ctx context.Context, tplName, tagName 
 		var parsed struct {
 			OK            bool `json:"ok"`
 			RunnerStarted bool `json:"runner_started"`
+			ExecUsed      bool `json:"exec_used"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
 			return fmt.Errorf("parse verify /healthz JSON: %w", err), false
@@ -1277,6 +1278,9 @@ func (r *Reconciler) verifyTagRestoreOnce(ctx context.Context, tplName, tagName 
 		}
 		if parsed.RunnerStarted {
 			return errors.New("verify /healthz reported runner_started=true (tainted snapshot)"), false
+		}
+		if parsed.ExecUsed {
+			return errors.New("verify /healthz reported exec_used=true (tainted snapshot)"), false
 		}
 		return nil, false
 	}
