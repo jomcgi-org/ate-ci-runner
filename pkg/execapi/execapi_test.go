@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -19,6 +20,30 @@ func readBody(t *testing.T, contentType string, body io.Reader) (Request, error)
 		t.Fatal(err)
 	}
 	return ReadRequest(multipart.NewReader(body, params["boundary"]), t.TempDir())
+}
+
+// TestBodyConcurrentClose is for the race detector.
+func TestBodyConcurrentClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "b")
+	if err := os.WriteFile(path, []byte("bundle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body, err := NewBody(Meta{Command: []string{"x"}}, path, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if err := body.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if _, err := io.ReadAll(body); err == nil {
+		t.Error("the files are still open")
+	}
 }
 
 func TestBodyRoundTrip(t *testing.T) {

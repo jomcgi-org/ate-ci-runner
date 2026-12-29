@@ -23,7 +23,7 @@ import (
 type SessionRuntime interface {
 	ActiveSeed(ctx context.Context) (substrate.SeedRef, error)
 	CreateSessionActor(ctx context.Context, actorName string, seed substrate.SeedRef) (substrate.SessionActorInfo, error)
-	ResumeSessionActor(ctx context.Context, actorName string) (substrate.HealthzInfo, error)
+	ResumeSessionActor(ctx context.Context, actorName string, capacityWait time.Duration) (substrate.HealthzInfo, error)
 	SuspendSessionActor(ctx context.Context, actorName string) error
 	DeleteRunner(ctx context.Context, actorName, uid string) error
 	ListActiveRunners(ctx context.Context) (substrate.ClusterState, error)
@@ -81,8 +81,13 @@ type Config struct {
 	ExtraEnv            map[string]string // defaults that the env of a request overrides
 	DefaultWorkDir      string
 	PodProtector        PodProtector
-	pollFailureTimeout  time.Duration
 	provisionPingPeriod time.Duration
+	// pollFailureTimeout limits the recovery after a failed poll for output, over all retries.
+	pollFailureTimeout time.Duration
+	// resumeCapacityWait is how long a suspended actor waits for a free worker before the
+	// session forks a new actor.
+	resumeCapacityWait time.Duration
+	shutdownTimeout    time.Duration // for requests to end by themselves
 }
 
 // DefaultConfig returns the production defaults.
@@ -99,8 +104,10 @@ func DefaultConfig() Config {
 		SpawnTimeout:        60 * time.Second,
 		InvalidateOnNewTag:  InvalidateAlways,
 		MaxBodyBytes:        execapi.DefaultMaxBodyBytes,
-		pollFailureTimeout:  time.Minute,
 		provisionPingPeriod: 10 * time.Second,
+		pollFailureTimeout:  time.Minute,
+		resumeCapacityWait:  10 * time.Second,
+		shutdownTimeout:     12 * time.Second,
 	}
 }
 

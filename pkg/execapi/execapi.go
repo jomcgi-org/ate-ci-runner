@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -201,6 +202,7 @@ type Body struct {
 	ContentType string
 	size        int64
 	files       []*os.File
+	closeOnce   sync.Once
 }
 
 // NewBody builds a request from meta and the optional bundle and dirty files.
@@ -262,12 +264,14 @@ func NewBody(meta Meta, bundlePath, dirtyPath string) (_ *Body, err error) {
 // Size is the exact number of bytes in the request body.
 func (b *Body) Size() int64 { return b.size }
 
-// Close releases the underlying files. It is safe to call more than once.
+// Close releases the underlying files. It is safe to call more than once and from several
+// goroutines, because both the HTTP transport and the creator of the body close it.
 func (b *Body) Close() error {
-	for _, f := range b.files {
-		_ = f.Close()
-	}
-	b.files = nil
+	b.closeOnce.Do(func() {
+		for _, f := range b.files {
+			_ = f.Close()
+		}
+	})
 	return nil
 }
 

@@ -129,7 +129,7 @@ func TestExecCallsThroughRouter(t *testing.T) {
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = io.WriteString(w, `{"ok":true,"exec_id":"e1"}`)
 		case "GET /exec/e1/logs?offset=4&wait=20":
-			if polls.Add(1) < 3 {
+			if polls.Add(1) == 1 {
 				http.Error(w, "upstream reset", http.StatusBadGateway)
 				return
 			}
@@ -146,7 +146,11 @@ func TestExecCallsThroughRouter(t *testing.T) {
 	if err != nil || id != "e1" {
 		t.Fatalf("StartExec = %q, %v", id, err)
 	}
-	// The wait is capped, and transient router errors are retried.
+	// Only the caller retries, so that it can limit the time of all attempts.
+	if _, err := client.PollExecLogs(ctx, "remote-1", id, 4, time.Minute); HTTPStatus(err) != http.StatusBadGateway || polls.Load() != 1 {
+		t.Fatalf("first poll: %v after %d requests", err, polls.Load())
+	}
+	// The wait is capped.
 	res, err := client.PollExecLogs(ctx, "remote-1", id, 4, time.Minute)
 	if err != nil || !res.Done || res.ExitCode != 3 || res.NextOffset != 5 || string(res.Chunks[0].Data) != "hi" {
 		t.Fatalf("PollExecLogs = %+v, %v", res, err)
@@ -156,6 +160,69 @@ func TestExecCallsThroughRouter(t *testing.T) {
 	}
 	if _, err := client.PollExecLogs(ctx, "remote-1", "gone", 0, 0); HTTPStatus(err) != http.StatusNotFound || !strings.Contains(err.Error(), "unknown exec_id") {
 		t.Fatalf("unknown exec: %v", err)
+	}
+}
+
+// TestStartExecProvesWhatItCan checks which failures allow the caller to start a command again.
+func TestStartExecProvesWhatItCan(t *testing.T) {
+	hijack := func(w http.ResponseWriter, response string) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = io.WriteString(conn, response)
+		_ = conn.Close()
+	}
+	for name, tc := range map[string]struct {
+		respond     func(w http.ResponseWriter)
+		notAccepted bool
+	}{
+		"no such actor":     {func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }, true},
+		"bad gateway":       {func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) }, false},
+		"unavailable":       {func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }, false},
+		"gateway timeout":   {func(w http.ResponseWriter) { w.WriteHeader(http.StatusGatewayTimeout) }, false},
+		"conflict":          {func(w http.ResponseWriter) { w.WriteHeader(http.StatusConflict) }, false},
+		"malformed JSON":    {func(w http.ResponseWriter) { _, _ = io.WriteString(w, `{"ok":tr`) }, false},
+		"no exec_id":        {func(w http.ResponseWriter) { _, _ = io.WriteString(w, `{"ok":true}`) }, false},
+		"closed connection": {func(w http.ResponseWriter) { hijack(w, "") }, false},
+		"cut response":      {func(w http.ResponseWriter) { hijack(w, "HTTP/1.1 202 Accepted\r\nContent-Length: 50\r\n\r\n{") }, false},
+	} {
+		var requests atomic.Int32
+		client := sessionClient(t, &fakeControl{}, func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
+			tc.respond(w)
+		})
+		// Hide the type of the reader, so that the transport cannot rewind the body.
+		_, err := client.StartExec(t.Context(), "remote-1", "multipart/x", io.MultiReader(strings.NewReader("payload")))
+		if err == nil || IsNotAccepted(err) != tc.notAccepted || requests.Load() != 1 {
+			t.Errorf("%s: err = %v, IsNotAccepted = %v, requests = %d", name, err, IsNotAccepted(err), requests.Load())
+		}
+	}
+
+	router := httptest.NewServer(http.NotFoundHandler())
+	router.Close()
+	client, err := NewClient(startFakeControl(t, &fakeControl{}), router.URL, nil, ClientConfig{
+		Atespace: "a", TemplatePref: "t-", ActorPrefix: "r-", AllowInsecureRouter: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.StartExec(t.Context(), "remote-1", "multipart/x", strings.NewReader("x")); !IsNotAccepted(err) {
+		t.Errorf("refused connection: %v", err)
+	}
+}
+
+func TestResumeSessionActorLimitsCapacityWait(t *testing.T) {
+	exhausted := status.Error(codes.ResourceExhausted, "no worker")
+	fake := &sessionControl{resumeErrs: []error{exhausted, exhausted}}
+	client := sessionClient(t, fake, func(http.ResponseWriter, *http.Request) {})
+	if _, err := client.ResumeSessionActor(t.Context(), "remote-1", time.Millisecond); !IsResourceExhausted(err) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(fake.resumeErrs) != 1 {
+		t.Errorf("%d resume calls, want 1", 2-len(fake.resumeErrs))
 	}
 }
 

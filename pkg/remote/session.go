@@ -37,17 +37,21 @@ var (
 	errSessionBusy = errors.New("another exec is running in this session")
 	errAtCapacity  = errors.New("all session slots are busy")
 	errNotFound    = errors.New("no such session")
+	errStopping    = errors.New("the server is shutting down")
 )
 
 const deleteTimeout = 15 * time.Second
 
 // session is one sticky actor. Controller.mu guards all fields. In StateCreating,
 // StateExecuting, and StateSuspending it belongs to the goroutine that set the state, and no
-// other goroutine changes or removes it.
+// other goroutine changes or removes it. Once that goroutine leaves these states, it must not
+// read the fields again without the lock.
 type session struct {
-	id           string
-	actor        string
-	uid          string
+	id    string
+	actor string // empty until the first fork, and between two actors
+	uid   string
+	// parked is a suspended actor that is kept until the fork that replaces it has a worker.
+	parked       doomedActor
 	state        State
 	settled      chan struct{} // closed when StateSuspending ends
 	templateName string
@@ -57,6 +61,14 @@ type session struct {
 	createdAt    time.Time
 	lastUsedAt   time.Time
 	changedAt    time.Time // last change of state or actor
+}
+
+// doomedActor is an actor whose deletion is not confirmed.
+type doomedActor struct {
+	name, uid string
+	// holdsSlot is true if the actor can still occupy a worker. It then counts against
+	// Config.MaxActive until its deletion is confirmed.
+	holdsSlot bool
 }
 
 // Controller owns the sessions and serves the HTTP API.
@@ -69,9 +81,16 @@ type Controller struct {
 	now     func() time.Time
 	uploads chan struct{} // bounds the request bodies on disk
 
+	// stopping ends when the controller shuts down. It bounds work that must outlive the
+	// request of a client.
+	stopping context.Context
+	stop     context.CancelFunc
+	handlers sync.WaitGroup // requests in progress; see beginRequest
+
 	mu       sync.Mutex
+	closed   bool // no new request may start
 	sessions map[string]*session
-	deleting map[string]string // actor name -> UID of actors whose deletion is not confirmed
+	deleting map[string]doomedActor // by actor name
 }
 
 // New constructs a Controller. It fails if authentication is on and SecretDir has no secret.
@@ -93,8 +112,9 @@ func New(cfg Config, rt SessionRuntime, metrics *controller.Metrics, logger *slo
 		now:      time.Now,
 		uploads:  make(chan struct{}, cfg.MaxActive+2),
 		sessions: make(map[string]*session),
-		deleting: make(map[string]string),
+		deleting: make(map[string]doomedActor),
 	}
+	c.stopping, c.stop = context.WithCancel(context.Background())
 	if cfg.AllowUnauthenticated {
 		logger.Warn("remote exec API accepts unauthenticated requests; restrict access with a network policy")
 	} else {
@@ -113,7 +133,30 @@ func (c *Controller) publishLocked() {
 	for _, s := range c.sessions {
 		counts[s.state]++
 	}
-	c.metrics.publish(counts, c.cfg.RunnersPerWorker)
+	c.metrics.publish(counts, c.doomedSlotsLocked(), c.cfg.RunnersPerWorker)
+}
+
+// doomedSlotsLocked counts the actors that can still occupy a worker although no session owns
+// them any more.
+func (c *Controller) doomedSlotsLocked() int {
+	n := 0
+	for _, d := range c.deleting {
+		if d.holdsSlot {
+			n++
+		}
+	}
+	return n
+}
+
+// detach returns a context that ignores the cancellation of a client request, but ends after
+// timeout and when the controller stops.
+func (c *Controller) detach(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	unlink := context.AfterFunc(c.stopping, cancel)
+	return ctx, func() {
+		unlink()
+		cancel()
+	}
 }
 
 func (c *Controller) setStateLocked(s *session, state State) {
@@ -129,8 +172,8 @@ func (c *Controller) setStateLocked(s *session, state State) {
 	c.publishLocked()
 }
 
-// detachLocked forgets a session and records its actor for deletion.
-func (c *Controller) detachLocked(s *session) {
+// detachLocked forgets a session, records its actors for deletion, and returns their names.
+func (c *Controller) detachLocked(s *session) []string {
 	if s.settled != nil {
 		close(s.settled)
 		s.settled = nil
@@ -138,38 +181,58 @@ func (c *Controller) detachLocked(s *session) {
 	if c.sessions[s.id] == s {
 		delete(c.sessions, s.id)
 	}
-	c.deleting[s.actor] = s.uid
+	var names []string
+	for _, d := range []doomedActor{{s.actor, s.uid, s.state.active()}, s.parked} {
+		if d.name != "" {
+			c.deleting[d.name] = d
+			names = append(names, d.name)
+		}
+	}
 	c.publishLocked()
+	return names
+}
+
+func (c *Controller) deleteRunner(ctx context.Context, actor, uid string) error {
+	// A shutdown must not stop this, because it is what a shutdown waits for.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
+	defer cancel()
+	return c.rt.DeleteRunner(ctx, actor, uid)
 }
 
 // deleteActor deletes an actor that is in c.deleting. After a failure the entry stays, and the
-// next Reap tries again.
+// next Reap tries again. Until then, the actor keeps its slot.
 func (c *Controller) deleteActor(ctx context.Context, actor string) error {
 	c.mu.Lock()
-	uid, ok := c.deleting[actor]
+	doomed, ok := c.deleting[actor]
 	c.mu.Unlock()
 	if !ok {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
-	defer cancel()
-	if err := c.rt.DeleteRunner(ctx, actor, uid); err != nil {
+	if err := c.deleteRunner(ctx, actor, doomed.uid); err != nil {
 		c.logger.Warn("delete session actor failed; will retry", slog.String("actor", actor), slog.String("error", err.Error()))
 		return err
 	}
 	c.mu.Lock()
 	delete(c.deleting, actor)
+	c.publishLocked()
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *Controller) deleteActors(ctx context.Context, actors []string) error {
+	var errs []error
+	for _, actor := range actors {
+		errs = append(errs, c.deleteActor(ctx, actor))
+	}
+	return errors.Join(errs...)
 }
 
 // drop removes a session that the caller owns, together with its actor.
 func (c *Controller) drop(ctx context.Context, s *session) error {
 	c.mu.Lock()
-	c.detachLocked(s)
-	actor := s.actor
+	actors := c.detachLocked(s)
 	c.mu.Unlock()
-	return c.deleteActor(ctx, actor)
+	return c.deleteActors(ctx, actors)
 }
 
 // startMode says how an exec gets its actor.
@@ -188,9 +251,11 @@ type claim struct {
 	seed substrate.SeedRef
 	// victim is an idle session that must be suspended first to free its slot.
 	victim *session
-	// replaced is the old actor of the session, which must be deleted first.
-	replaced string
-	reason   string // why the old actor is replaced
+	reason string // why the old actor of the session is replaced
+	// suspended is true as long as the session still has the intact suspended actor that it
+	// had before the claim.
+	suspended bool
+	ended     bool // the session does not belong to the claim any more
 }
 
 // staleReason returns why s must not be reused, or "".
@@ -235,12 +300,12 @@ func (c *Controller) claim(ctx context.Context, id string, meta execapi.Meta, se
 		return nil, err
 	}
 
-	cl := &claim{s: s, seed: seed, mode: modeFork}
-	needsSlot := s == nil || s.state == StateSuspended
+	cl := &claim{s: s, seed: seed, mode: modeFork, suspended: s != nil && s.state == StateSuspended}
+	needsSlot := s == nil || cl.suspended
 	if s != nil {
 		if cl.reason = c.staleReason(s, meta, seed); cl.reason == "" {
 			cl.mode = modeReuse
-			if s.state == StateSuspended {
+			if cl.suspended {
 				cl.mode = modeResume
 			}
 		}
@@ -259,14 +324,8 @@ func (c *Controller) claim(ctx context.Context, id string, meta execapi.Meta, se
 		return cl, nil
 	}
 	if cl.s == nil {
-		cl.s = &session{id: id}
+		cl.s = &session{id: id, createdAt: c.now(), lastUsedAt: c.now()}
 		c.sessions[id] = cl.s
-	} else if cl.mode == modeFork {
-		cl.replaced = s.actor
-		c.deleting[s.actor] = s.uid
-	}
-	if cl.mode == modeFork {
-		c.newForkLocked(cl.s)
 	}
 	c.setStateLocked(cl.s, StateCreating)
 	return cl, nil
@@ -306,9 +365,10 @@ func (c *Controller) settledLocked(ctx context.Context, id string) (*session, er
 }
 
 // reserveSlotLocked makes room for one more active session. It returns the least recently used
-// idle session, already in StateSuspending, if that one must give up its slot.
+// idle session, already in StateSuspending, if that one must give up its slot. Actors whose
+// deletion is not confirmed keep their slots.
 func (c *Controller) reserveSlotLocked() (*session, error) {
-	active := 0
+	active := c.doomedSlotsLocked()
 	var victim *session
 	for _, s := range c.sessions {
 		if s.state.active() {
@@ -321,7 +381,8 @@ func (c *Controller) reserveSlotLocked() (*session, error) {
 	if active < c.cfg.MaxActive {
 		return nil, nil
 	}
-	if victim == nil {
+	// Above the limit, the slot of one idle session is not enough.
+	if victim == nil || active > c.cfg.MaxActive {
 		return nil, errAtCapacity
 	}
 	c.setStateLocked(victim, StateSuspending)
@@ -329,24 +390,26 @@ func (c *Controller) reserveSlotLocked() (*session, error) {
 }
 
 // suspend finishes the suspension of a session that is in StateSuspending. If the checkpoint
-// fails, it deletes the session, because the state of the actor is then unknown.
-func (c *Controller) suspend(ctx context.Context, s *session) {
+// fails, it deletes the session, because the state of the actor is then unknown. An error means
+// that the actor can still occupy its worker.
+func (c *Controller) suspend(ctx context.Context, s *session) error {
 	if c.cfg.MaxSuspended == 0 {
-		_ = c.drop(ctx, s)
-		return
+		return c.drop(ctx, s)
 	}
-	suspendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.SpawnTimeout)
+	suspendCtx, cancel := c.detach(ctx, c.cfg.SpawnTimeout)
 	defer cancel()
 	if err := c.rt.SuspendSessionActor(suspendCtx, s.actor); err != nil {
 		c.logger.Warn("suspend session failed; deleting it", slog.String("session", s.id), slog.String("error", err.Error()))
-		_ = c.drop(ctx, s)
-		return
+		return c.drop(ctx, s)
 	}
 	c.mu.Lock()
+	// From StateSuspended on, another request can claim the session and change its actor.
+	id, actor := s.id, s.actor
 	c.setStateLocked(s, StateSuspended)
 	c.mu.Unlock()
-	c.logger.Info("suspended idle session", slog.String("session", s.id), slog.String("actor", s.actor))
+	c.logger.Info("suspended idle session", slog.String("session", id), slog.String("actor", actor))
 	c.evictSuspended(ctx)
+	return nil
 }
 
 // evictSuspended deletes the least recently used suspended sessions above MaxSuspended.
@@ -368,10 +431,10 @@ func (c *Controller) evictSuspended(ctx context.Context) {
 			c.mu.Unlock()
 			return
 		}
-		c.detachLocked(oldest)
+		id, actors := oldest.id, c.detachLocked(oldest)
 		c.mu.Unlock()
-		c.logger.Info("evicting suspended session", slog.String("session", oldest.id))
-		_ = c.deleteActor(ctx, oldest.actor)
+		c.logger.Info("evicting suspended session", slog.String("session", id))
+		_ = c.deleteActors(ctx, actors)
 	}
 }
 
@@ -379,28 +442,29 @@ func (c *Controller) evictSuspended(ctx context.Context) {
 // error the claim has ended: the session is suspended again or deleted.
 func (c *Controller) provision(ctx context.Context, cl *claim, status func(string)) error {
 	err := c.startActor(ctx, cl, status)
-	if err == nil {
-		return nil
+	if err != nil && !cl.ended {
+		_ = c.drop(ctx, cl.s)
 	}
-	if cl.mode == modeResume && substrate.IsResourceExhausted(err) {
-		// No worker was free, so the actor never left its checkpoint. Keep the warm state.
-		c.mu.Lock()
-		c.setStateLocked(cl.s, StateSuspended)
-		c.mu.Unlock()
-		return err
-	}
-	_ = c.drop(ctx, cl.s)
 	return err
+}
+
+// parkLocked ends a claim whose suspended actor never left its checkpoint. The session keeps it.
+func (c *Controller) parkLocked(cl *claim) {
+	c.setStateLocked(cl.s, StateSuspended)
+	cl.ended = true
 }
 
 func (c *Controller) startActor(ctx context.Context, cl *claim, status func(string)) error {
 	if cl.victim != nil {
 		status("suspending an idle session to free a slot")
-		c.suspend(ctx, cl.victim)
-	}
-	if cl.replaced != "" {
-		status("replacing the session runner: " + cl.reason)
-		_ = c.deleteActor(ctx, cl.replaced) // Reap retries a failure
+		if err := c.suspend(ctx, cl.victim); err != nil {
+			if cl.suspended {
+				c.mu.Lock()
+				c.parkLocked(cl)
+				c.mu.Unlock()
+			}
+			return fmt.Errorf("free the slot of an idle session: %w", err)
+		}
 	}
 	switch cl.mode {
 	case modeReuse:
@@ -409,7 +473,7 @@ func (c *Controller) startActor(ctx context.Context, cl *claim, status func(stri
 	case modeResume:
 		status("resuming suspended runner " + cl.s.actor)
 		resumeCtx, cancel := context.WithTimeout(ctx, c.cfg.SpawnTimeout)
-		_, err := c.rt.ResumeSessionActor(resumeCtx, cl.s.actor)
+		_, err := c.rt.ResumeSessionActor(resumeCtx, cl.s.actor, c.cfg.resumeCapacityWait)
 		cancel()
 		if err == nil {
 			c.mu.Lock()
@@ -417,36 +481,101 @@ func (c *Controller) startActor(ctx context.Context, cl *claim, status func(stri
 			c.mu.Unlock()
 			return nil
 		}
+		if substrate.IsResourceExhausted(err) {
+			return c.forkBesideParked(ctx, cl, err, status)
+		}
 		c.noteStartError(err)
-		if ctx.Err() != nil || substrate.IsResourceExhausted(err) {
+		if ctx.Err() != nil {
 			return err
 		}
 		return c.replace(ctx, cl, "resume failed: "+err.Error(), status)
 	default:
+		if cl.s.actor != "" {
+			status("replacing the session runner: " + cl.reason)
+			if err := c.retire(ctx, cl.s); err != nil {
+				return err
+			}
+		}
 		return c.fork(ctx, cl, status)
 	}
 }
 
-// replace deletes the actor of a claimed session and forks a new one.
+// forkBesideParked forks a new actor for a session whose suspended actor found no free worker.
+//
+// A runner controller in the same atespace fills idle workers with standbys. It gives one up for
+// an actor that waits for a worker, but it cannot tell a suspended actor that wants to resume
+// from one that is only parked (see substrate.ClusterState). A new actor has no checkpoint of its
+// own, so it counts as waiting. The suspended actor, which holds no worker, stays until the new
+// one runs: if every worker is busy, the session keeps its warm state.
+func (c *Controller) forkBesideParked(ctx context.Context, cl *claim, resumeErr error, status func(string)) error {
+	s := cl.s
+	c.mu.Lock()
+	if ctx.Err() != nil || cl.seed.TemplateName == "" {
+		c.noteStartError(resumeErr)
+		c.parkLocked(cl)
+		c.mu.Unlock()
+		return resumeErr
+	}
+	parked := *s
+	c.newForkLocked(s)
+	s.parked = doomedActor{name: parked.actor, uid: parked.uid}
+	c.mu.Unlock()
+
+	status("no worker is free for the suspended runner; forking a new one")
+	err := c.fork(ctx, cl, status)
+	c.mu.Lock()
+	unused := s.parked
+	if err != nil {
+		// CreateSessionActor deletes the actor, but it can fail to.
+		unused = doomedActor{name: s.actor, uid: s.uid, holdsSlot: true}
+		*s = parked
+		c.parkLocked(cl)
+	} else {
+		s.parked = doomedActor{}
+		cl.mode, cl.suspended = modeFork, false
+	}
+	c.deleting[unused.name] = unused
+	c.publishLocked()
+	c.mu.Unlock()
+	_ = c.deleteActor(ctx, unused.name) // Reap retries a failure
+	return err
+}
+
+// retire deletes the actor of a claimed session, so that the session can get another one. The
+// session holds its slot only once, so no new actor may start before the deletion is confirmed.
+func (c *Controller) retire(ctx context.Context, s *session) error {
+	if err := c.deleteRunner(ctx, s.actor, s.uid); err != nil {
+		return fmt.Errorf("delete the old session runner: %w", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s.actor, s.uid = "", ""
+	c.setStateLocked(s, StateCreating)
+	return nil
+}
+
+// replace deletes the actor of a claimed session and forks a new one. On error, the caller must
+// drop the session.
 func (c *Controller) replace(ctx context.Context, cl *claim, reason string, status func(string)) error {
 	c.logger.Info("replacing session actor", slog.String("session", cl.s.id), slog.String("actor", cl.s.actor), slog.String("reason", reason))
 	status("the session runner is not usable; forking a new one")
 	if cl.seed.TemplateName == "" {
 		return errors.New("no warm snapshot is available for a new runner")
 	}
-	c.mu.Lock()
-	old := cl.s.actor
-	c.deleting[old] = cl.s.uid
-	c.newForkLocked(cl.s)
-	c.setStateLocked(cl.s, StateCreating)
-	c.mu.Unlock()
-	_ = c.deleteActor(ctx, old)
+	if err := c.retire(ctx, cl.s); err != nil {
+		return err
+	}
 	cl.mode = modeFork
 	return c.fork(ctx, cl, status)
 }
 
 func (c *Controller) fork(ctx context.Context, cl *claim, status func(string)) error {
 	status("forking warm runner from " + describeSeed(cl.seed.TemplateName, cl.seed.SourceTag))
+	if cl.s.actor == "" {
+		c.mu.Lock()
+		c.newForkLocked(cl.s)
+		c.mu.Unlock()
+	}
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.SpawnTimeout)
 	defer cancel()
@@ -503,9 +632,9 @@ func (c *Controller) remove(ctx context.Context, id string) error {
 		c.mu.Unlock()
 		return err
 	}
-	c.detachLocked(s)
+	actors := c.detachLocked(s)
 	c.mu.Unlock()
-	return c.deleteActor(ctx, s.actor)
+	return c.deleteActors(ctx, actors)
 }
 
 // Reap runs one background sweep: it retries deletions, reconciles the sessions with the
@@ -545,9 +674,7 @@ func (c *Controller) retryDeletes(ctx context.Context) {
 		actors = append(actors, actor)
 	}
 	c.mu.Unlock()
-	for _, actor := range actors {
-		_ = c.deleteActor(ctx, actor)
-	}
+	_ = c.deleteActors(ctx, actors)
 }
 
 // reconcile compares the sessions with the actors that existed at some point after sweepStart.
@@ -569,6 +696,7 @@ func (c *Controller) reconcile(ctx context.Context, state substrate.ClusterState
 	owned := make(map[string]bool, len(c.sessions))
 	for _, s := range c.sessions {
 		owned[s.actor] = true
+		owned[s.parked.name] = true
 		// Skip sessions in use, and those that changed since the listing.
 		if (s.state != StateRunning && s.state != StateSuspended) || !s.changedAt.Before(sweepStart) {
 			continue
@@ -577,8 +705,7 @@ func (c *Controller) reconcile(ctx context.Context, state substrate.ClusterState
 		switch {
 		case !exists || !obs.reusable:
 			c.logger.Warn("session actor is gone", slog.String("session", s.id), slog.String("actor", s.actor))
-			c.detachLocked(s)
-			doomed = append(doomed, s.actor)
+			doomed = append(doomed, c.detachLocked(s)...)
 		case s.state == StateRunning && !obs.active:
 			c.setStateLocked(s, StateSuspended)
 		case s.state == StateSuspended && obs.active:
@@ -593,13 +720,15 @@ func (c *Controller) reconcile(ctx context.Context, state substrate.ClusterState
 		// Left over from an earlier controller instance or a failed fork. The list also has
 		// actors of other owners, but only those that are stuck in deletion already.
 		c.logger.Info("deleting orphaned session actor", slog.String("actor", name))
-		c.deleting[name] = obs.uid
+		c.deleting[name] = doomedActor{
+			name: name, uid: obs.uid,
+			holdsSlot: strings.HasPrefix(name, c.cfg.ActorPrefix) && (obs.active || !obs.reusable),
+		}
 		doomed = append(doomed, name)
 	}
+	c.publishLocked()
 	c.mu.Unlock()
-	for _, actor := range doomed {
-		_ = c.deleteActor(ctx, actor)
-	}
+	_ = c.deleteActors(ctx, doomed)
 }
 
 // expire deletes sessions past their TTL and suspends idle ones. An empty seed means that the
@@ -617,8 +746,7 @@ func (c *Controller) expire(ctx context.Context, seed substrate.SeedRef) {
 			stale := s.state == StateSuspended && newerSeed(s, seed) && unused >= c.cfg.StaleSuspendedTTL
 			if unused >= c.cfg.SessionTTL || stale {
 				c.logger.Info("deleting expired session", slog.String("session", s.id), slog.Bool("stale_snapshot", stale))
-				c.detachLocked(s)
-				doomed = append(doomed, s.actor)
+				doomed = append(doomed, c.detachLocked(s)...)
 			} else if s.state == StateRunning && unused >= c.cfg.IdleSuspend {
 				c.setStateLocked(s, StateSuspending)
 				idle = append(idle, s)
@@ -626,18 +754,16 @@ func (c *Controller) expire(ctx context.Context, seed substrate.SeedRef) {
 		}
 	}
 	c.mu.Unlock()
-	for _, actor := range doomed {
-		_ = c.deleteActor(ctx, actor)
-	}
+	_ = c.deleteActors(ctx, doomed)
 	var wg sync.WaitGroup
 	for _, s := range idle {
-		wg.Go(func() { c.suspend(ctx, s) })
+		wg.Go(func() { _ = c.suspend(ctx, s) })
 	}
 	wg.Wait()
 }
 
 // deleteAll deletes every session actor, because the next controller instance cannot adopt
-// sessions that exist only in memory.
+// sessions that exist only in memory. No request or sweep may be in progress.
 func (c *Controller) deleteAll(ctx context.Context) {
 	c.mu.Lock()
 	for _, s := range c.sessions {

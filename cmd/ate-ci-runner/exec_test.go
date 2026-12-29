@@ -1,9 +1,11 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -372,6 +374,52 @@ func TestExecUsageErrors(t *testing.T) {
 	stderr.Reset()
 	if code := runExec([]string{server, "true"}, &stdout, &stderr); code != execapi.ExitInfra || !strings.Contains(stderr.String(), "not in a git working tree") {
 		t.Errorf("no repository: code=%d stderr=%s", code, stderr.String())
+	}
+}
+
+// cancelWriter cancels a context after the first bytes.
+type cancelWriter struct {
+	cancel context.CancelFunc
+	n      int64
+}
+
+func (w *cancelWriter) Write(p []byte) (int, error) {
+	w.n += int64(len(p))
+	if w.n > 1<<20 {
+		w.cancel()
+	}
+	return len(p), nil
+}
+
+func TestArchiveStopsInsideLargeFile(t *testing.T) {
+	const size = 1 << 30
+	dir := t.TempDir()
+	write(t, dir, "large", "")
+	if err := os.Truncate(filepath.Join(dir, "large"), size); err != nil { // sparse
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	out := &cancelWriter{cancel: cancel}
+	added, err := (worktree{root: dir}).addFile(ctx, tar.NewWriter(out), "large")
+	if added || !errors.Is(err, context.Canceled) {
+		t.Errorf("added = %v, err = %v", added, err)
+	}
+	if out.n > 8<<20 {
+		t.Errorf("packed %d bytes after the cancellation", out.n)
+	}
+}
+
+func TestExecInRepositoryWithoutCommit(t *testing.T) {
+	isolateGit(t)
+	dir := t.TempDir()
+	gitCmd(t, dir, "init", "-q", "-b", "main")
+	write(t, dir, "new.txt", "x")
+	t.Chdir(dir)
+	var stdout, stderr bytes.Buffer
+	code := runExec([]string{"--server=http://127.0.0.1:1", "--", "true"}, &stdout, &stderr)
+	if code != execapi.ExitInfra || !strings.Contains(stderr.String(), "no commit yet") || !strings.Contains(stderr.String(), "--no-sync") {
+		t.Errorf("code=%d stderr=%s", code, stderr.String())
 	}
 }
 

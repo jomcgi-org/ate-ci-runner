@@ -1,9 +1,14 @@
 {{- if and .Values.workerPool.enabled .Values.keda.enabled }}
 {{- /* Packs the actors of all releases that share the pool. Grouping by (atespace, scale_set)
-counts a release once when several scrape targets, or an old and a new pod, report it. */ -}}
-{{- $ns := .Values.workerPool.namespace -}}
-{{- $pool := .Values.workerPool.name -}}
-{{- $defaultQuery := printf `ceil(((sum(max by (atespace, scale_set) ({__name__=~"ate_ci_runner_actors_(active|desired)",pool_namespace=%q,pool=%q})) or vector(0)) + (sum(max by (atespace, scale_set) (ate_ci_runner_external_actors_active{pool_namespace=%q,pool=%q})) or vector(0))) / %d)` $ns $pool $ns $pool (max 1 (int .Values.runners.perWorker)) -}}
+counts a release once when several scrape targets, or an old and a new pod, report it. The external
+actors of a release include the actors of other releases in its atespace, such as remote sessions.
+Those releases report them too, so only the external actors that no release owns are added. */ -}}
+{{- $sel := printf `pool_namespace=%q,pool=%q` .Values.workerPool.namespace .Values.workerPool.name -}}
+{{- $demand := printf `max by (atespace, scale_set) ({__name__=~"ate_ci_runner_actors_(active|desired)",%s})` $sel -}}
+{{- $active := printf `max by (atespace, scale_set) (ate_ci_runner_actors_active{%s})` $sel -}}
+{{- $external := printf `max by (atespace, scale_set) (ate_ci_runner_external_actors_active{%s})` $sel -}}
+{{- $unowned := printf `clamp_min(max by (atespace) (%s + %s) - sum by (atespace) (%s), 0)` $external $active $active -}}
+{{- $defaultQuery := printf `ceil(((sum(%s) or vector(0)) + (sum(%s) or vector(0))) / %d)` $demand $unowned (max 1 (int .Values.runners.perWorker)) -}}
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:

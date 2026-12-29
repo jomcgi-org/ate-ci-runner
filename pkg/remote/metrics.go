@@ -43,17 +43,19 @@ func newSessionMetrics(base *controller.Metrics) *sessionMetrics {
 	return m
 }
 
-// publish sets the gauges from the current number of sessions in each state.
-func (m *sessionMetrics) publish(counts map[State]int, runnersPerWorker int) {
-	active := 0
+// publish sets the gauges from the current number of sessions in each state, and the number of
+// other actors that still occupy a worker.
+func (m *sessionMetrics) publish(counts map[State]int, doomed, runnersPerWorker int) {
+	active := doomed
 	for _, state := range allStates {
 		m.sessions.WithLabelValues(string(state)).Set(float64(counts[state]))
 		if state.active() {
 			active += counts[state]
 		}
 	}
-	// The external actor count stays 0. A runner controller in the same atespace already
-	// reports maintenance actors, and autoscaler queries add the counts of all releases.
+	// The external actor count stays 0: a runner controller in the same atespace already reports
+	// every actor that it does not own, which includes these sessions. The autoscaler queries
+	// subtract the actors that another release of the atespace reports as its own.
 	m.SetActorCounts(active, active)
 	per := max(1, runnersPerWorker)
 	m.SetPoolDemand((active+per-1)/per, 0)

@@ -61,6 +61,21 @@ func TestReconcilerColdQueueGate(t *testing.T) {
 			actors: map[string]ateapi.ActorState{"tag-refresh-old": running, "a": running, "b": running},
 			tagAge: 38 * time.Minute, wantActive: 2,
 		},
+		{
+			name: "runner prefix misses remote sessions",
+			actors: map[string]ateapi.ActorState{
+				"gh-bazel-1": running, "ci-remote-1": running, "ci-remote-2": resuming, "ci-remote-3": suspended,
+			},
+			prefix: runnerPref, maxIdle: 1, tagAge: 38 * time.Minute,
+		},
+		{
+			name: "empty prefix counts remote sessions that hold a worker",
+			actors: map[string]ateapi.ActorState{
+				"gh-bazel-1": running, "ci-remote-1": running, "ci-remote-2": resuming, "ci-remote-3": suspended,
+				"tag-refresh-old": running,
+			},
+			maxIdle: 1, tagAge: 38 * time.Minute, wantActive: 3,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

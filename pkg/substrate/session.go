@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -25,7 +27,7 @@ const (
 	healthzTimeout    = 10 * time.Second
 	pollExtraTimeout  = 15 * time.Second
 	cancelExecTimeout = 15 * time.Second
-	maxPollAttempts   = 4
+	capacityRetryWait = 2 * time.Second
 	// sessionReadyTimeout applies if the caller sets no deadline.
 	sessionReadyTimeout = 2 * time.Minute
 	// maxLogsResponse is well above the base64 size of one agent response.
@@ -52,6 +54,16 @@ type HealthzInfo struct {
 	ExecUsed      bool
 	ExecRunning   bool
 	Revision      string
+}
+
+// ErrNotAccepted marks a StartExec error that proves that the agent did not get the command, so
+// it is safe to start it again.
+var ErrNotAccepted = errors.New("the agent did not get the request")
+
+// IsNotAccepted reports whether err proves that a command did not start: nothing was sent, or
+// there is no such actor or no such endpoint. All other errors leave that open.
+func IsNotAccepted(err error) bool {
+	return errors.Is(err, ErrNotAccepted) || HTTPStatus(err) == http.StatusNotFound
 }
 
 // HTTPStatusError is an unexpected response of the router or of the in-sandbox agent.
@@ -86,7 +98,7 @@ func (c *Client) CreateSessionActor(ctx context.Context, actorName string, seed 
 	if err != nil {
 		return SessionActorInfo{}, err
 	}
-	health, err := c.ResumeSessionActor(ctx, actorName)
+	health, err := c.ResumeSessionActor(ctx, actorName, 0)
 	if err == nil && (health.RunnerStarted || health.ExecUsed) {
 		err = fmt.Errorf("actor %s was forked from a snapshot that already ran a job", actorName)
 	}
@@ -98,20 +110,25 @@ func (c *Client) CreateSessionActor(ctx context.Context, actorName string, seed 
 }
 
 // ResumeSessionActor resumes a session actor and waits until its agent answers. While the
-// WorkerPool is full it retries until ctx ends, so that an autoscaler can add a worker.
-func (c *Client) ResumeSessionActor(ctx context.Context, actorName string) (HealthzInfo, error) {
+// WorkerPool is full it retries for capacityWait, or until ctx ends if that is 0, so that an
+// autoscaler can add a worker.
+func (c *Client) ResumeSessionActor(ctx context.Context, actorName string, capacityWait time.Duration) (HealthzInfo, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, sessionReadyTimeout)
 		defer cancel()
 	}
+	start := time.Now()
 	for {
 		_, err := c.control.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: c.actorRef(actorName)})
 		if err == nil {
 			break
 		}
 		err = fmt.Errorf("resume actor %s: %w", actorName, err)
-		if !IsResourceExhausted(err) || !sleep(ctx, 2*time.Second) {
+		if !IsResourceExhausted(err) || (capacityWait > 0 && time.Since(start)+capacityRetryWait > capacityWait) {
+			return HealthzInfo{}, err
+		}
+		if !sleep(ctx, capacityRetryWait) {
 			return HealthzInfo{}, err
 		}
 	}
@@ -176,10 +193,18 @@ func (c *Client) HealthzActor(ctx context.Context, actorName string) (HealthzInf
 }
 
 // StartExec uploads an exec request and returns as soon as the agent accepted it. It never
-// retries, because the agent may have started the command before the connection failed.
+// retries, because the agent may have started the command before the connection failed. See
+// IsNotAccepted for the errors that rule this out.
 func (c *Client) StartExec(ctx context.Context, actorName, contentType string, body io.Reader) (string, error) {
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
 	var res execapi.StartResponse
 	if err := c.actorRequest(ctx, startExecTimeout, http.MethodPost, actorName, "/exec", contentType, body, &res); err != nil {
+		if !connected.Load() {
+			err = fmt.Errorf("%w: %w", ErrNotAccepted, err)
+		}
 		return "", fmt.Errorf("start exec in %s: %w", actorName, err)
 	}
 	if res.ExecID == "" {
@@ -189,7 +214,8 @@ func (c *Client) StartExec(ctx context.Context, actorName, contentType string, b
 }
 
 // PollExecLogs waits up to wait for output past offset. The same offset always returns the same
-// output, so it retries transient router and network errors.
+// output, so the caller can repeat a failed poll. It sends only one request, because only the
+// caller knows how long it wants to retry.
 func (c *Client) PollExecLogs(ctx context.Context, actorName, execID string, offset int, wait time.Duration) (ExecLogsResponse, error) {
 	wait = min(max(wait, 0), execapi.MaxLogWait)
 	query := url.Values{
@@ -197,31 +223,11 @@ func (c *Client) PollExecLogs(ctx context.Context, actorName, execID string, off
 		"wait":   {strconv.Itoa(int(wait / time.Second))},
 	}
 	path := "/exec/" + url.PathEscape(execID) + "/logs?" + query.Encode()
-	for attempt := 1; ; attempt++ {
-		var res ExecLogsResponse
-		err := c.actorRequest(ctx, wait+pollExtraTimeout, http.MethodGet, actorName, path, "", nil, &res)
-		if err == nil {
-			return res, nil
-		}
-		err = fmt.Errorf("read exec output of %s: %w", actorName, err)
-		if ctx.Err() != nil || attempt == maxPollAttempts || !isTransientHTTP(err) {
-			return ExecLogsResponse{}, err
-		}
-		if !sleep(ctx, time.Duration(attempt)*250*time.Millisecond) {
-			return ExecLogsResponse{}, err
-		}
+	var res ExecLogsResponse
+	if err := c.actorRequest(ctx, wait+pollExtraTimeout, http.MethodGet, actorName, path, "", nil, &res); err != nil {
+		return ExecLogsResponse{}, fmt.Errorf("read exec output of %s: %w", actorName, err)
 	}
-}
-
-// isTransientHTTP reports whether a repeated request can succeed: the router did not reach the
-// actor, or there was no HTTP response at all.
-func isTransientHTTP(err error) bool {
-	switch HTTPStatus(err) {
-	case 0, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
+	return res, nil
 }
 
 // CancelExec kills an exec. It returns nil only after the agent confirmed that it ended.

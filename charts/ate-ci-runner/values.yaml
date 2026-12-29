@@ -215,8 +215,8 @@ keda:
   maxReplicaCount: null
   prometheus:
     serverAddress: http://prometheus-operated.monitoring.svc:9090
-    # Leave empty for the built-in query: all runner and maintenance actors of every release
-    # that shares the pool, divided by runners.perWorker.
+    # Leave empty for the built-in query: all runner, remote session, and maintenance actors of
+    # every release that shares the pool, each counted once, divided by runners.perWorker.
     query: ""
     threshold: "1"
     authModes: ""
@@ -330,6 +330,10 @@ tagRefresh:
     # e.g. 5 with 4 standbys and runners.max: 7 keeps at least 2 slots free. With a Prometheus
     # URL, include the standbys of every release that shares the pool.
     maxIdleRunners: 0
+    # Count every active actor in the atespace except the maintenance actors of tagRefresh,
+    # instead of only those with substrate.actorPrefix. Set this if another release, such as a
+    # remote provider, uses the same atespace: Prometheus covers other atespaces only.
+    countAllActors: false
     # Refresh anyway once the newest ready tag is this old (e.g. "45m"), so sustained CI load
     # cannot starve freshness. Empty disables it; a missing ready tag always refreshes.
     maxTagAge: ""

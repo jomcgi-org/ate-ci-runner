@@ -65,6 +65,9 @@ func (w worktree) snapshot(ctx context.Context, baseRef, tmpDir string) (snapsho
 	var snap snapshot
 	head, err := gitLine(ctx, w.root, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
+		if w.unborn(ctx) {
+			return snap, errors.New("the repository has no commit yet, and the workspace sync needs one; commit something first, or use --no-sync to run without the local files")
+		}
 		return snap, err
 	}
 	// A shallow clone has no merge base and a wrong ref has no commit; both need the user.
@@ -93,6 +96,29 @@ func (w worktree) snapshot(ctx context.Context, baseRef, tmpDir string) (snapsho
 		snap.dirtyPath = ""
 	}
 	return snap, nil
+}
+
+// unborn reports whether HEAD names a branch that has no commit yet, as after git init.
+func (w worktree) unborn(ctx context.Context) bool {
+	branch, err := gitLine(ctx, w.root, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return false
+	}
+	_, err = runGit(ctx, w.root, "show-ref", "--verify", "--quiet", branch)
+	return err != nil && ctx.Err() == nil
+}
+
+// ctxReader stops a copy when ctx ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r ctxReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
 }
 
 // archive packs every path of a git status into snap.dirtyPath and lists the missing ones in
@@ -127,7 +153,7 @@ func (w worktree) archive(ctx context.Context, status string, snap *snapshot) (i
 			w.warn("skipping %q: its name is not UTF-8", name)
 			continue
 		}
-		added, err := w.addFile(tw, name)
+		added, err := w.addFile(ctx, tw, name)
 		switch {
 		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR), errors.Is(err, errIsDir) && strings.Contains(xy, "D"):
 			snap.deleted = append(snap.deleted, name)
@@ -145,7 +171,7 @@ func (w worktree) archive(ctx context.Context, status string, snap *snapshot) (i
 var errIsDir = errors.New("is a directory")
 
 // addFile packs one file or symlink. It returns false if the path cannot be sent.
-func (w worktree) addFile(tw *tar.Writer, name string) (bool, error) {
+func (w worktree) addFile(ctx context.Context, tw *tar.Writer, name string) (bool, error) {
 	path := filepath.Join(w.root, filepath.FromSlash(name))
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -181,7 +207,7 @@ func (w worktree) addFile(tw *tar.Writer, name string) (bool, error) {
 	if err := tw.WriteHeader(hdr); err != nil {
 		return false, err
 	}
-	if _, err := io.CopyN(tw, f, info.Size()); err != nil {
+	if _, err := io.CopyN(tw, ctxReader{ctx, f}, info.Size()); err != nil {
 		if errors.Is(err, io.EOF) {
 			err = errors.New("the file changed while it was read")
 		}

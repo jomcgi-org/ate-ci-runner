@@ -282,6 +282,11 @@ jobs:
           # An empty substrate.actorPrefix falls back to the prefix the controller uses.
           render --set tagRefresh.coldQueue.enabled=true --set substrate.actorPrefix= > /tmp/cold-queue-prefix.yaml
           has '--runner-actor-prefix=ate-ci-runner-' /tmp/cold-queue-prefix.yaml
+          # countAllActors drops the prefix, so remote sessions in the same atespace count too.
+          render --set tagRefresh.coldQueue.enabled=true --set tagRefresh.coldQueue.countAllActors=true > /tmp/cold-queue-all.yaml
+          has '"--runner-actor-prefix="' /tmp/cold-queue-all.yaml
+          test "$(diff /tmp/cold-queue-prefix.yaml /tmp/cold-queue-all.yaml | grep -c '^> .*--runner-actor-prefix=')" -eq 1
+          render --set tagRefresh.coldQueue.countAllActors=true | diff /tmp/off.yaml -
 
           # The trigger grants access to exactly the enabled CronJobs and is never exposed.
           role() {
@@ -378,6 +383,10 @@ jobs:
           render -f examples/generated-bazel-values.yaml > /tmp/shared-keda.yaml
           has 'max by (atespace, scale_set) ({__name__=~\"ate_ci_runner_actors_(active|desired)\",pool_namespace=\"substrate-bazel-pr\",pool=\"bazel-pr\"})' /tmp/shared-keda.yaml
           has 'max by (atespace, scale_set) (ate_ci_runner_external_actors_active{pool_namespace=\"substrate-bazel-pr\",pool=\"bazel-pr\"})' /tmp/shared-keda.yaml
+          # Actors that several releases of one atespace report, such as remote sessions, count once.
+          active='max by (atespace, scale_set) (ate_ci_runner_actors_active{pool_namespace=\"substrate-bazel-pr\",pool=\"bazel-pr\"})'
+          external='max by (atespace, scale_set) (ate_ci_runner_external_actors_active{pool_namespace=\"substrate-bazel-pr\",pool=\"bazel-pr\"})'
+          has "sum(clamp_min(max by (atespace) (${external} + ${active}) - sum by (atespace) (${active}), 0))" /tmp/shared-keda.yaml
           render -f examples/generated-bazel-values.yaml --set-string 'keda.prometheus.query=vector(1)' > /tmp/shared-keda-custom.yaml
           has 'query: "vector(1)"' /tmp/shared-keda-custom.yaml
           lacks 'max by (atespace, scale_set)' /tmp/shared-keda-custom.yaml

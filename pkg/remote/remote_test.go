@@ -49,6 +49,30 @@ type fakeRuntime struct {
 	pollErrs  []error
 	busyPods  map[string]struct{}
 	names     map[string]string // actor name -> short stable name
+	peak      int               // most actors that held a worker at the same time
+
+	// Hooks, called without the lock. A non-nil error fails the call.
+	onCreate  func()
+	onSuspend func(ctx context.Context) error
+	onStarted func(ctx context.Context) error // after the agent accepted the command
+	onPoll    func(ctx context.Context, wait time.Duration) (substrate.ExecLogsResponse, error)
+}
+
+// hook returns a hook function that a test can change while the controller runs.
+func hook[F any](f *fakeRuntime, get func() F) F {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return get()
+}
+
+func (f *fakeRuntime) notePeakLocked() {
+	n := 0
+	for _, a := range f.actors {
+		if !a.Suspended {
+			n++
+		}
+	}
+	f.peak = max(f.peak, n)
 }
 
 func newFakeRuntime() *fakeRuntime {
@@ -93,6 +117,9 @@ func (f *fakeRuntime) ActiveSeed(context.Context) (substrate.SeedRef, error) {
 }
 
 func (f *fakeRuntime) CreateSessionActor(_ context.Context, name string, seed substrate.SeedRef) (substrate.SessionActorInfo, error) {
+	if fn := hook(f, func() func() { return f.onCreate }); fn != nil {
+		fn()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.log("create", name, seed.SourceTag)
@@ -100,10 +127,11 @@ func (f *fakeRuntime) CreateSessionActor(_ context.Context, name string, seed su
 		return substrate.SessionActorInfo{}, f.createErr
 	}
 	f.actors[name] = &substrate.ActorInfo{Name: name, UID: "uid-" + name, SourceTag: seed.SourceTag}
+	f.notePeakLocked()
 	return substrate.SessionActorInfo{Name: name, UID: "uid-" + name, SourceTag: seed.SourceTag, Revision: "rev-" + seed.SourceTag}, nil
 }
 
-func (f *fakeRuntime) ResumeSessionActor(_ context.Context, name string) (substrate.HealthzInfo, error) {
+func (f *fakeRuntime) ResumeSessionActor(_ context.Context, name string, _ time.Duration) (substrate.HealthzInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.log("resume", name)
@@ -111,10 +139,16 @@ func (f *fakeRuntime) ResumeSessionActor(_ context.Context, name string) (substr
 		return substrate.HealthzInfo{}, f.resumeErr
 	}
 	f.actors[name].Suspended = false
+	f.notePeakLocked()
 	return substrate.HealthzInfo{OK: true}, nil
 }
 
-func (f *fakeRuntime) SuspendSessionActor(_ context.Context, name string) error {
+func (f *fakeRuntime) SuspendSessionActor(ctx context.Context, name string) error {
+	if fn := hook(f, func() func(context.Context) error { return f.onSuspend }); fn != nil {
+		if err := fn(ctx); err != nil {
+			return err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.log("suspend", name)
@@ -155,7 +189,7 @@ func (f *fakeRuntime) ProtectBusyWorkers(_ context.Context, pods map[string]stru
 	return nil
 }
 
-func (f *fakeRuntime) StartExec(_ context.Context, name, contentType string, body io.Reader) (string, error) {
+func (f *fakeRuntime) StartExec(ctx context.Context, name, contentType string, body io.Reader) (string, error) {
 	_, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return "", err
@@ -169,22 +203,37 @@ func (f *fakeRuntime) StartExec(_ context.Context, name, contentType string, bod
 	if err != nil {
 		return "", err
 	}
+	if err := f.accept(name, req.Meta); err != nil {
+		return "", err
+	}
+	if fn := hook(f, func() func(context.Context) error { return f.onStarted }); fn != nil {
+		if err := fn(ctx); err != nil {
+			return "", err
+		}
+	}
+	return "exec-1", nil
+}
+
+func (f *fakeRuntime) accept(name string, meta execapi.Meta) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.startErrs) > 0 {
 		err := f.startErrs[0]
 		f.startErrs = f.startErrs[1:]
-		return "", err
+		return err
 	}
 	if a := f.actors[name]; a == nil || a.Suspended {
-		return "", &substrate.HTTPStatusError{StatusCode: http.StatusNotFound, Message: "no actor"}
+		return &substrate.HTTPStatusError{StatusCode: http.StatusNotFound, Message: "no actor"}
 	}
-	f.starts = append(f.starts, req.Meta)
-	f.running[name] = req.Meta
-	return "exec-1", nil
+	f.starts = append(f.starts, meta)
+	f.running[name] = meta
+	return nil
 }
 
-func (f *fakeRuntime) PollExecLogs(ctx context.Context, name, _ string, offset int, _ time.Duration) (substrate.ExecLogsResponse, error) {
+func (f *fakeRuntime) PollExecLogs(ctx context.Context, name, _ string, offset int, wait time.Duration) (substrate.ExecLogsResponse, error) {
+	if fn := hook(f, func() func(context.Context, time.Duration) (substrate.ExecLogsResponse, error) { return f.onPoll }); fn != nil {
+		return fn(ctx, wait)
+	}
 	f.mu.Lock()
 	if len(f.pollErrs) > 0 {
 		err := f.pollErrs[0]
@@ -263,18 +312,23 @@ func (h *harness) advance(d time.Duration) {
 	h.now = h.now.Add(d)
 }
 
-func (h *harness) post(ctx context.Context, id string, meta execapi.Meta) *http.Response {
+func (h *harness) request(id string, meta execapi.Meta) *http.Request {
 	h.t.Helper()
 	body, err := execapi.NewBody(meta, "", "")
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.srv.URL+"/v1/sessions/"+id+"/exec", body)
+	req, err := http.NewRequest(http.MethodPost, h.srv.URL+"/v1/sessions/"+id+"/exec", body)
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", body.ContentType)
-	resp, err := http.DefaultClient.Do(req)
+	return req
+}
+
+func (h *harness) post(ctx context.Context, id string, meta execapi.Meta) *http.Response {
+	h.t.Helper()
+	resp, err := http.DefaultClient.Do(h.request(id, meta).WithContext(ctx))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -401,6 +455,8 @@ func TestExecStreamsFramesAndReusesActor(t *testing.T) {
 		`ate_ci_runner_remote_sessions{atespace="space",pool="pool",pool_namespace="ns",scale_set="remote",state="running"} 1`,
 		`ate_ci_runner_remote_exec_total{atespace="space",pool="pool",pool_namespace="ns",result="succeeded",scale_set="remote"} 1`,
 		`ate_ci_runner_remote_exec_total{atespace="space",pool="pool",pool_namespace="ns",result="failed",scale_set="remote"} 1`,
+		// The runner controller of the atespace reports the session as an external actor.
+		`ate_ci_runner_external_actors_active{atespace="space",pool="pool",pool_namespace="ns",scale_set="remote"} 0`,
 	} {
 		if !strings.Contains(body, want+"\n") {
 			t.Errorf("missing metric %s", want)
@@ -562,10 +618,13 @@ func TestFullWorkerPoolKeepsSuspendedSession(t *testing.T) {
 	h := newHarness(t, func(c *Config) { c.MaxActive = 1 })
 	h.exec("s1", echo("1"))
 	h.exec("s2", echo("2"))
+	h.wantCalls("create a1 tag-1", "suspend a1", "create a2 tag-1")
 	h.rt.set(func() {
 		h.rt.resumeErr = fmt.Errorf("resume: %w", status.Error(codes.ResourceExhausted, "no worker"))
+		h.rt.createErr = h.rt.resumeErr
 	})
 	frames := h.exec("s1", echo("3"))
+	h.wantCalls("suspend a2", "resume a1", "create a3 tag-1", "delete a3")
 	if last := frames[len(frames)-1]; *last.Code != execapi.ExitInfra || last.Error == "" {
 		t.Errorf("last = %+v", last)
 	}
@@ -574,6 +633,30 @@ func TestFullWorkerPoolKeepsSuspendedSession(t *testing.T) {
 	}
 	if !strings.Contains(h.metrics(), `reason="worker_pool",scale_set="remote"} 1`) {
 		t.Error("worker pool exhaustion is not counted")
+	}
+	h.rt.set(func() { h.rt.resumeErr, h.rt.createErr = nil, nil })
+	if frames := h.exec("s1", echo("4")); *frames[len(frames)-1].Code != 0 {
+		t.Errorf("frames = %+v", frames)
+	}
+	h.wantCalls("resume a1")
+}
+
+func TestSuspendedSessionForksWhenNoWorkerIsFree(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.MaxActive = 1 })
+	h.exec("s1", echo("1"))
+	h.exec("s2", echo("2"))
+	h.rt.take()
+	h.rt.set(func() {
+		h.rt.resumeErr = fmt.Errorf("resume: %w", status.Error(codes.ResourceExhausted, "no worker"))
+		// A sweep must not take the suspended actor for an orphan while the fork starts.
+		h.rt.onCreate = func() { h.c.Reap(context.Background()) }
+	})
+	if frames := h.exec("s1", echo("3")); *frames[len(frames)-1].Code != 0 {
+		t.Errorf("frames = %+v", frames)
+	}
+	h.wantCalls("suspend a2", "resume a1", "create a3 tag-1", "delete a1")
+	if len(h.rt.actors) != 2 {
+		t.Errorf("actors = %v, want the new one and the one of s2", h.rt.actors)
 	}
 }
 
@@ -691,6 +774,7 @@ func TestReapReconcilesWithCluster(t *testing.T) {
 }
 
 func TestDeleteAndErrors(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir()) // the check for leftovers must not see other processes
 	h := newHarness(t, func(c *Config) { c.MaxBodyBytes = 2048 })
 	h.exec("s1", echo("1"))
 	h.wantCalls("create a1 tag-1")

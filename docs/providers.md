@@ -43,7 +43,7 @@ ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 | Flag | Effect |
 |---|---|
 | `--session` | Session ID. The default depends on the host, user, remote URL, worktree path, and branch. A session runs one command at a time, so use another ID to run commands in parallel. |
-| `--no-sync` | Run in the sandbox as it is. Works outside a git repository. |
+| `--no-sync` | Run in the sandbox as it is. Works outside a git repository, and in one without a commit. |
 | `--refresh` | Fork a new sandbox first. |
 | `--timeout` | Limit for the whole exec (default `30m`). |
 | `--quiet` | No status messages. |
@@ -59,11 +59,14 @@ The exit code is the one of the command. `125` means that the command could not 
 | A newer snapshot tag exists | `invalidateOnNewTag` decides if the next command gets a new sandbox |
 | Suspended, a newer tag exists, idle for `staleSuspendedTTL` | Deleted |
 | Idle for `sessionTTL`, or more than `maxSuspended` suspended | Deleted |
+| Suspended, but no worker is free for 10 seconds | The next command forks a new sandbox, because standby runners of a `github` release in the same atespace give way only to a new sandbox. If the fork gets no worker either, the suspended one stays |
 | Controller stops | Commands are cancelled and all sessions are deleted |
 
-If all `runners.max` sessions run a command, the server returns `429`, and `exec` waits for a free one until its timeout.
+If all `runners.max` sessions run a command, the server returns `429`, and `exec` waits for a free one until its timeout. A sandbox whose deletion is not confirmed keeps its place in `runners.max`.
 
-The active sessions count in `ate_ci_runner_actors_active` with `scale_set="remote"`, so HPA and KEDA scale the pool for them. `ate_ci_runner_remote_sessions` and `ate_ci_runner_remote_exec_total` show the sessions by state and the commands by result.
+A command never starts twice. If the answer to its start is lost, for example because the router returns `502`, `exec` reports that the command may have run and exits with `125`. The controller deletes that sandbox, so the next command gets a new one.
+
+The active sessions count in `ate_ci_runner_actors_active` with `scale_set="remote"`, so HPA and KEDA scale the pool for them. If the release shares its atespace with the one that makes the snapshots, set `tagRefresh.coldQueue.countAllActors: true` in that other release, so that its cold-queue gate counts the sessions too. `ate_ci_runner_remote_sessions` and `ate_ci_runner_remote_exec_total` show the sessions by state and the commands by result.
 
 ### HTTP API
 

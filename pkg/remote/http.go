@@ -28,9 +28,15 @@ const (
 	// output into a pager stops reading for a while.
 	writeTimeout      = 15 * time.Minute
 	cancelExecTimeout = 10 * time.Second
-	shutdownTimeout   = 12 * time.Second
-	maxControlBody    = 64 << 10
+	// startExecTimeout is a backstop. The runtime has a shorter limit for an upload.
+	startExecTimeout = 2 * time.Minute
+	minPollRetryWait = 250 * time.Millisecond
+	maxPollRetryWait = 2 * time.Second
+	maxControlBody   = 64 << 10
 )
+
+// errOutcomeUnknown says that a command may have run, so only the user can decide to repeat it.
+var errOutcomeUnknown = errors.New("the answer to the start of the command was lost, so the command may have run; it was not started again")
 
 // sessionView is the JSON form of a session.
 type sessionView struct {
@@ -69,7 +75,30 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/sessions/{id}", c.control(c.handleGet))
 	mux.HandleFunc("DELETE /v1/sessions/{id}", c.control(c.handleDelete))
 	mux.HandleFunc("POST /v1/sessions/{id}/exec", c.handleExec)
-	return rejectBrowsers(mux)
+	return rejectBrowsers(c.track(mux))
+}
+
+// beginRequest registers a request, so that a shutdown waits for it. It returns false once the
+// controller is closed.
+func (c *Controller) beginRequest() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.handlers.Add(1)
+	return true
+}
+
+func (c *Controller) track(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !c.beginRequest() {
+			writeError(w, http.StatusServiceUnavailable, errStopping.Error())
+			return
+		}
+		defer c.handlers.Done()
+		next.ServeHTTP(w, r)
+	})
 }
 
 // rejectBrowsers refuses every request of a web page. A port-forward puts this API on the
@@ -180,6 +209,8 @@ func (c *Controller) handleDelete(w http.ResponseWriter, r *http.Request) {
 func (c *Controller) receive(w http.ResponseWriter, r *http.Request, dir string) (execapi.Request, bool) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(uploadTimeout))
+	// The end of a request context does not interrupt a read of the body.
+	defer context.AfterFunc(c.stopping, func() { _ = rc.SetReadDeadline(time.Now()) })()
 	digest := sha256.New()
 	limited := http.MaxBytesReader(w, r.Body, c.cfg.MaxBodyBytes)
 	r.Body = struct {
@@ -199,6 +230,10 @@ func (c *Controller) receive(w http.ResponseWriter, r *http.Request, dir string)
 		if _, drainErr := io.Copy(io.Discard, r.Body); drainErr != nil && err == nil {
 			err = drainErr
 		}
+	}
+	if err != nil && c.stopping.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, errStopping.Error())
+		return req, false
 	}
 	if errors.As(err, &maxErr) {
 		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body is larger than %d bytes", maxErr.Limit))
@@ -324,7 +359,8 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 		return failed(err)
 	}
 	execID, err := c.startExec(ctx, s.actor, req)
-	if err != nil && cl.mode != modeFork && ctx.Err() == nil && isActorUnusable(err) {
+	// Without proof that the agent did not get the command, a second start could run it twice.
+	if err != nil && cl.mode != modeFork && ctx.Err() == nil && substrate.IsNotAccepted(err) {
 		if err := c.replace(ctx, cl, err.Error(), status); err != nil {
 			_ = c.drop(ctx, s)
 			return failed(fmt.Errorf("start session runner: %w", err))
@@ -333,11 +369,15 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 	}
 	uploaded()
 	if err != nil {
-		if substrate.HTTPStatus(err) == http.StatusNotFound {
-			err = fmt.Errorf("%w (the agent in the seed image may be too old for remote exec)", err)
-		}
-		// The agent refused the request itself, so the actor is still good.
 		code := substrate.HTTPStatus(err)
+		switch {
+		case code == http.StatusNotFound:
+			err = fmt.Errorf("%w (the agent in the seed image may be too old for remote exec)", err)
+		case !substrate.IsNotAccepted(err) && !isRefusal(code):
+			err = fmt.Errorf("%w: %w", errOutcomeUnknown, err)
+		}
+		// The agent refused the request itself, so the actor is still good. Otherwise the actor
+		// is deleted, which also stops a command that it did start.
 		c.release(ctx, s, code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge)
 		return failed(err)
 	}
@@ -377,8 +417,8 @@ func exitFrame(code int, durationMS int64, errMsg string) execapi.Frame {
 	return execapi.Frame{Type: execapi.FrameExit, Code: &code, DurationMS: durationMS, Error: errMsg}
 }
 
-// startExec uploads the request. It ignores a cancellation of ctx: without the exec ID there
-// is no way to cancel a command that the agent already started.
+// startExec uploads the request. It ignores a disconnected client: without the exec ID there is
+// no way to cancel a command that the agent already started.
 func (c *Controller) startExec(ctx context.Context, actor string, req execapi.Request) (string, error) {
 	req.Meta.ForceFresh = false
 	body, err := execapi.NewBody(req.Meta, req.BundlePath, req.DirtyPath)
@@ -386,30 +426,36 @@ func (c *Controller) startExec(ctx context.Context, actor string, req execapi.Re
 		return "", err
 	}
 	defer body.Close()
-	return c.rt.StartExec(context.WithoutCancel(ctx), actor, body.ContentType, body)
+	ctx, cancel := c.detach(ctx, startExecTimeout)
+	defer cancel()
+	return c.rt.StartExec(ctx, actor, body.ContentType, body)
 }
 
-// isActorUnusable reports whether a failed StartExec means that the actor, and not the request,
-// is the problem. A slow upload fails the same way on a new actor.
-func isActorUnusable(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	switch substrate.HTTPStatus(err) {
-	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnauthorized, http.StatusForbidden:
-		return false
-	default:
-		return true
-	}
+// isRefusal reports whether an HTTP status says that the request was read and turned down. A 408
+// can come from a proxy after the agent got the request.
+func isRefusal(code int) bool {
+	return code >= 400 && code <= 499 && code != http.StatusRequestTimeout
 }
 
-// follow forwards the output of an exec until it ends. It tolerates an unreachable actor for
-// pollFailureTimeout, because a poll with the same offset is safe to repeat.
+// follow forwards the output of an exec until it ends. A poll with the same offset is safe to
+// repeat, so after a failure it retries until pollFailureTimeout ends. That one deadline also
+// cuts off a retry that gets no answer.
 func (c *Controller) follow(ctx context.Context, actor, execID string, out *frameWriter) (substrate.ExecLogsResponse, error) {
 	offset := 0
-	var failingSince time.Time
+	var recoverBy time.Time // zero while polls succeed
+	var retryWait time.Duration
+	var lastErr error
 	for {
-		res, err := c.rt.PollExecLogs(ctx, actor, execID, offset, execapi.DefaultLogWait)
+		pollCtx, cancel, wait := ctx, context.CancelFunc(func() {}), execapi.DefaultLogWait
+		if !recoverBy.IsZero() {
+			// A retry asks for an immediate answer, so that a command without output does not
+			// look like a lost actor.
+			pollCtx, cancel = context.WithDeadline(ctx, recoverBy)
+			wait = 0
+		}
+		res, err := c.rt.PollExecLogs(pollCtx, actor, execID, offset, wait)
+		expired := pollCtx.Err() != nil
+		cancel()
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
@@ -417,19 +463,25 @@ func (c *Controller) follow(ctx context.Context, actor, execID string, out *fram
 			if code := substrate.HTTPStatus(err); code == http.StatusNotFound || code == http.StatusBadRequest {
 				return res, err // the agent restarted and lost the exec
 			}
-			if failingSince.IsZero() {
-				failingSince = time.Now()
-			} else if time.Since(failingSince) > c.cfg.pollFailureTimeout {
-				return res, err
+			if recoverBy.IsZero() {
+				recoverBy, retryWait = time.Now().Add(c.cfg.pollFailureTimeout), minPollRetryWait
+			}
+			if !expired {
+				lastErr = err // says more than the end of the deadline
+			}
+			left := time.Until(recoverBy)
+			if expired || left < minPollRetryWait {
+				return res, fmt.Errorf("no output for %s: %w", c.cfg.pollFailureTimeout, lastErr)
 			}
 			select {
 			case <-ctx.Done():
 				return res, ctx.Err()
-			case <-time.After(time.Second):
+			case <-time.After(min(retryWait, left/2)): // leaves time for one more retry
 			}
+			retryWait = min(2*retryWait, maxPollRetryWait)
 			continue
 		}
-		failingSince = time.Time{}
+		recoverBy = time.Time{}
 		for _, chunk := range res.Chunks {
 			typ := execapi.FrameOut
 			if chunk.Stream == execapi.StreamErr {
@@ -516,7 +568,7 @@ func (f *frameWriter) keepAlive(ctx context.Context, period time.Duration) func(
 }
 
 // Run serves the API and the background sweeps until ctx ends. It then cancels running
-// commands and deletes all session actors.
+// commands, waits for all requests, and deletes all session actors. A Controller runs only once.
 func (c *Controller) Run(ctx context.Context) error {
 	lis, err := net.Listen("tcp", c.cfg.ListenAddr)
 	if err != nil {
@@ -559,10 +611,19 @@ func (c *Controller) serve(ctx context.Context, lis net.Listener) error {
 	case err = <-serveErr:
 	}
 	c.metrics.SetReady(false)
-	cancel()
-	shutCtx, stop := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer stop()
-	_ = srv.Shutdown(shutCtx)
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	cancel() // also ends the context of every request
+	c.stop()
+	shutCtx, done := context.WithTimeout(context.Background(), c.cfg.shutdownTimeout)
+	defer done()
+	if srv.Shutdown(shutCtx) != nil {
+		_ = srv.Close() // unblocks requests that wait for a slow client
+	}
+	// Requests and sweeps own sessions, and can still create actors. Deleting the actors before
+	// they end could leave one behind.
+	c.handlers.Wait()
 	sweeps.Wait()
 	c.deleteAll(context.Background())
 	return err
