@@ -200,3 +200,29 @@ func TestRunCleanupScaleSetRequiresConfig(t *testing.T) {
 		t.Fatalf("got %v, want a missing scale set name error", err)
 	}
 }
+
+func TestRefreshImageVolumes(t *testing.T) {
+	for _, ref := range []string{"registry.example:5000/org/tools:stable", "ghcr.io/org/tools@sha256:" + strings.Repeat("b", 64)} {
+		v, err := parseImageVolume("tools=/opt/tools=" + ref)
+		if err != nil || v.Name != "tools" || v.MountPath != "/opt/tools" || v.Reference != ref {
+			t.Fatalf("parseImageVolume: got %+v, %v", v, err)
+		}
+	}
+	for _, raw := range []string{"missing", "tools=/tools", "=/tools=ref", "tools==ref", "tools=/tools="} {
+		err := runRefresh([]string{"--image-volume=first=/first=ghcr.io/example/first:main", "--image-volume=" + raw}, slog.New(slog.DiscardHandler))
+		if err == nil || !strings.Contains(err.Error(), "NAME=MOUNT_PATH=IMAGE_REF") {
+			t.Errorf("expected second --image-volume %q to fail, got %v", raw, err)
+		}
+	}
+}
+
+func TestRefreshRetainsRepeatedImageVolumes(t *testing.T) {
+	err := runRefresh([]string{
+		"--image-repo=example/seed",
+		"--image-volume=tools=/tools=ghcr.io/example/tools:main",
+		"--image-volume=tools=/other=ghcr.io/example/other:main",
+	}, slog.New(slog.DiscardHandler))
+	if err == nil || !strings.Contains(err.Error(), "duplicate volume name") {
+		t.Fatalf("expected both mounts to reach validation, got %v", err)
+	}
+}

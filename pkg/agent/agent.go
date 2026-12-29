@@ -224,7 +224,7 @@ func (s *Server) RunWarmup(ctx context.Context) error {
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	if err := runCommand(cmd); err != nil {
 		return fmt.Errorf("warmup command failed: %w", err)
 	}
 	ms := float64(time.Since(start).Milliseconds())
@@ -416,7 +416,7 @@ func (s *Server) runWarmAsync(warmCmd, rev string, env []string) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = io.MultiWriter(os.Stderr, errTail)
 
-	err := cmd.Run()
+	err := runCommand(cmd)
 	dur := time.Since(start)
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
@@ -696,7 +696,7 @@ func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []s
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
 		s.resetStarted()
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -719,7 +719,7 @@ func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []s
 	}
 
 	go func() {
-		err := cmd.Wait()
+		err := waitCommand(cmd)
 		code := 0
 		if err != nil {
 			var exitErr *exec.ExitError

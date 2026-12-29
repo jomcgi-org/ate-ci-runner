@@ -255,7 +255,7 @@ jobs:
             > /tmp/long-name.yaml
           awk '/^kind: CronJob/{f=1} f && /^  name:/{if (length($2) > 52) {print "CronJob name too long:", $2; exit 1}; f=0}' /tmp/long-name.yaml
 
-      - name: Verify opt-in warmEnv, coldQueue, and trigger rendering
+      - name: Verify opt-in image volumes, warmEnv, coldQueue, and trigger rendering
         run: |
           set -euo pipefail
           render() {
@@ -275,9 +275,18 @@ jobs:
 
           # Everything is off by default.
           render > /tmp/off.yaml
-          for s in AGENT_WARM_ENV AGENT_SANITIZE_ENV skip-when-busy --trigger- refresh-trigger k8s-api-token; do
+          for s in --image-volume= AGENT_WARM_ENV AGENT_SANITIZE_ENV skip-when-busy --trigger- refresh-trigger k8s-api-token; do
             lacks "$s" /tmp/off.yaml
           done
+
+          digest="sha256:$(printf '%064d' 1)"
+          render --set-string 'seedRefresh.imageVolumes[0].name=tools,seedRefresh.imageVolumes[0].mountPath=/opt/tools,seedRefresh.imageVolumes[0].reference=ghcr.io/example/tools:stable' \
+            --set-string "seedRefresh.imageVolumes[1].name=data,seedRefresh.imageVolumes[1].mountPath=/data,seedRefresh.imageVolumes[1].reference=ghcr.io/example/data@${digest}" \
+            --show-only templates/cronjob-refresh.yaml > /tmp/image-volumes.yaml
+          has '"--image-volume=tools=/opt/tools=ghcr.io/example/tools:stable"' /tmp/image-volumes.yaml
+          has "\"--image-volume=data=/data=ghcr.io/example/data@${digest}\"" /tmp/image-volumes.yaml
+          test "$(grep -c -- '--image-volume=' /tmp/image-volumes.yaml)" -eq 2
+          expect_fail 'imageVolumes.reference is required' --set 'seedRefresh.imageVolumes[0].name=tools,seedRefresh.imageVolumes[0].mountPath=/tools'
 
           # warmEnv keeps commas and does not alter a custom containerCommand.
           render --set seedRefresh.sanitizeEnv=true \

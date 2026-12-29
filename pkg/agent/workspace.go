@@ -172,7 +172,7 @@ func (w workspaceSync) git(ctx context.Context, args ...string) (string, error) 
 	cmd.Env = env
 	cmd.Stdout = &stdout
 	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
+	if err := runCommand(cmd); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}

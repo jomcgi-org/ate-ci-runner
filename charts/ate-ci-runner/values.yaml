@@ -269,6 +269,13 @@ seedRefresh:
   # Optional host-backed Substrate DurableDir volumes (volumeName: /mount/path) that persist
   # across resumes and participate in snapshots without consuming gVisor's RAM-backed root overlay.
   durableDirs: {}
+  # Read-only OCI images shared per node. Image data stays out of actor and tag snapshots.
+  # Each entry needs a unique DNS label, absolute mount path and full registry reference.
+  # Use a tag (resolved on each refresh with the seed Docker config) or @sha256:<digest>.
+  imageVolumes: []
+  #   - name: tools
+  #     mountPath: /opt/tools
+  #     reference: ghcr.io/example/tools:stable
   podLabels: {}
   podAnnotations: {}
   nodeSelector: {}

@@ -33,7 +33,7 @@ One static distroless Go binary covers the full lifecycle with **zero Docker dae
 
 - **`ate-ci-runner serve`** — Pluggable CI runner controller (`pkg/provider.Provider`) bridging CI job demand to Agent Substrate actors + Prometheus HPA/KEDA metrics. Supports optional `--tag-prefix` to spawn runners from the newest verified same-template Substrate `Tag` (falling back to the template's base golden snapshot). Ships with **GitHub Actions Runner Scale Sets** (`github`) and a neutral authenticated HTTP API (**`webhook`**) built in. The **`remote`** provider runs commands of developers and agents in sticky warm sessions instead of CI jobs. See [docs/providers.md](docs/providers.md). An opt-in loopback endpoint (`trigger.enabled`) runs the refresh CronJobs on demand; see [On-demand refresh](#on-demand-refresh).
 - **`ate-ci-runner exec -- <command>`** — Thin client of the `remote` provider: sends the local commits and changes of a git worktree to a warm sandbox, streams the output, and exits with the code of the command. See [Remote sessions](docs/providers.md#remote-sessions).
-- **`ate-ci-runner agent`** — In-sandbox actor entrypoint that runs an optional warmup command before snapshot capture, configures Substrate's egress-mitm CA trust bundle, serves `GET /healthz`, `POST /warm` (trusted incremental snapshot refresh, permanently locked out once a job or a remote command starts), `POST /dispatch`, `POST /exec` (remote sessions), and exits when the single-use runner finishes. `--warm-env KEY=VALUE` and `--sanitize-env` (Helm: `seedRefresh.warmEnv`, `seedRefresh.sanitizeEnv`) give the warm commands and the runner the same environment, so caches keyed on client environment survive the snapshot.
+- **`ate-ci-runner agent`** — In-sandbox actor entrypoint that runs an optional warmup command before snapshot capture, configures Substrate's egress-mitm CA trust bundle, serves `GET /healthz`, `POST /warm` (trusted incremental snapshot refresh, permanently locked out once a job or a remote command starts), `POST /dispatch`, `POST /exec` (remote sessions), and exits when the single-use runner finishes. `--warm-env KEY=VALUE` and `--sanitize-env` (Helm: `seedRefresh.warmEnv`, `seedRefresh.sanitizeEnv`) give the warm commands and the runner the same environment, so caches keyed on client environment survive the snapshot. As Linux PID 1, the agent reaps orphaned processes when they exit so clients can detect stopped daemons.
 - **`ate-ci-runner refresh-tag`** — Incremental Substrate `Tag` chain reconciler on an immutable `ActorTemplate`: polls a Git ref via pure-Go Smart HTTP, optionally enforces fail-closed Prometheus disk/headroom pre-flight checks before starting an actor, optionally skips while CI runners are active (`--skip-when-busy`, Helm: `tagRefresh.coldQueue`), resumes an isolated maintenance actor from the newest ready tag, runs `POST /warm` with a dedicated maintenance `EgressPolicy`, asynchronously suspends (`SuspendActor`), verifies restore via `/healthz` on a staging tag before promoting the public `TagPrefix` tag, and safely prunes old tags without touching tags referenced by existing actors.
 - **`ate-ci-runner seed-build`** — Pure-Go, Docker-free 3-layer OCI warm seed builder (`google/go-containerregistry`). Runs in Kubernetes across **3 credential-isolated containers** (`checkout` -> secret-free `warm` -> `publish`) so repository warmup code never sees git or registry push credentials.
 - **`ate-ci-runner refresh`** — Native gRPC golden-snapshot reconciler: resolves a mutable seed image tag (e.g. `:main`) to its immutable `sha256` digest via `google/go-containerregistry` and performs blue/green `ActorTemplate` rollovers directly over `ate-api-server` (zero `kubectl-ate` binary and zero Kubernetes API RBAC).
@@ -158,6 +158,24 @@ seedRefresh:
 ```
 
 For a warm toolchain, start your own seed from it (`FROM ghcr.io/jomcgi-org/ate-ci-runner-base:vX.Y.Z@sha256:<digest>`), or set it as `seedBuilder.baseImage`.
+
+### Read-only image volumes
+
+Use `seedRefresh.imageVolumes` for files that many actors read, such as a toolchain or test fixtures. Substrate shares the image on each node. Its contents add zero bytes to actor and tag snapshots. Use `durableDirs` for writable data that must survive a restore.
+
+```yaml
+seedRefresh:
+  enabled: true
+  imageRepo: example/seed
+  imageVolumes:
+    - name: tools
+      mountPath: /opt/tools
+      reference: ghcr.io/example/tools:stable
+```
+
+The equivalent CLI flag is `--image-volume=tools=/opt/tools=ghcr.io/example/tools:stable`. Repeat it for each mount. Give each volume a unique DNS label and a clean absolute path across both volume types. The agent reserves `egress-mitm-ca` and `/etc/substrate/ca`.
+
+Each refresh resolves tags with the seed Docker config (`registryPullSecret` or `registryAuthInitContainer`). It uses matching registry credentials or anonymous access. A changed digest rolls the template. To skip the registry lookup for a volume, use `ghcr.io/example/tools@sha256:<digest>`. The worker must be able to pull the image. If you use a tag on another registry, allow the refresh job to reach it. The chart's Cilium policy allows only the seed registry by default.
 
 ## Egress presets
 
