@@ -1,0 +1,51 @@
+provider:
+  type: github
+  existingSecret: ci-runners-github-app
+  github:
+    registrationUrl: https://github.com/example-org/hello
+    scaleSetName: postgres-integration
+
+substrate:
+  atespace: postgres-integration
+  templatePrefix: postgres-integration-gs-
+  tagPrefix: postgres-integration-t-
+  actorPrefix: ci-
+
+workerPool:
+  enabled: true
+  namespace: substrate-postgres-integration
+  name: postgres-integration
+  workloadLabel: postgres-integration
+
+runners:
+  max: 1
+
+egress:
+  presets: [github-actions, pypi]
+
+seedRefresh:
+  enabled: true
+  imageRepo: example-org/hello/postgres-integration
+  snapshotFidelity: memory
+  containerEnv:
+    AGENT_WARM_CMD: /usr/local/bin/warm.sh
+  warmEnv:
+    PGHOST: /pgdata
+    PGUSER: postgres
+    PGDATABASE: hello
+    UV_CACHE_DIR: /uv-cache
+  durableDirs:
+    workspace: /ws
+    pgdata: /pgdata
+    uv-cache: /uv-cache
+
+tagRefresh:
+  enabled: true
+  git:
+    url: &repo https://github.com/example-org/hello.git
+    ref: main
+  extraEnv:
+    REPO_URL: *repo
+  egress:
+    presets: [pypi]
+    allowedHosts: [github.com]

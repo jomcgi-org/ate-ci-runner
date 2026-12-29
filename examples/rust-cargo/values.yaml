@@ -1,0 +1,46 @@
+provider:
+  type: github
+  existingSecret: ci-runners-github-app
+  github:
+    registrationUrl: https://github.com/example-org/hello
+    scaleSetName: rust-cargo
+
+substrate:
+  atespace: rust-cargo
+  templatePrefix: rust-cargo-gs-
+  tagPrefix: rust-cargo-t-
+  actorPrefix: ci-
+
+workerPool:
+  enabled: true
+  namespace: substrate-rust-cargo
+  name: rust-cargo
+  workloadLabel: rust-cargo
+
+runners:
+  max: 1
+
+egress:
+  presets: [github-actions, rust]
+
+seedRefresh:
+  enabled: true
+  imageRepo: example-org/hello/rust-cargo
+  containerEnv:
+    AGENT_WARM_CMD: /usr/local/bin/warm.sh
+  warmEnv:
+    CARGO_HOME: /cargo
+  durableDirs:
+    workspace: /ws
+    cargo: /cargo
+
+tagRefresh:
+  enabled: true
+  git:
+    url: &repo https://github.com/example-org/hello.git
+    ref: main
+  extraEnv:
+    REPO_URL: *repo
+  egress:
+    presets: [rust]
+    allowedHosts: [github.com]

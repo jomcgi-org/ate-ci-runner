@@ -135,6 +135,21 @@ jobs:
             --set provider.existingSecret=github-app \
             --set provider.github.registrationUrl=https://github.com/example/repo
 
+      - name: Render stack examples and check warm scripts
+        run: |
+          set -euo pipefail
+          for values in examples/*/values.yaml; do
+            helm template ate-ci-runner charts/ate-ci-runner \
+              --namespace ate-system -f "$values" > /dev/null
+          done
+          for script in examples/*/warm.sh; do
+            test -x "$script"
+            bash -n "$script"
+          done
+          if command -v shellcheck >/dev/null; then
+            shellcheck examples/*/warm.sh
+          fi
+
       - name: Render full provider × networkPolicy matrix and long release name check
         run: |
           set -euo pipefail
