@@ -24,7 +24,7 @@ With `--tag-prefix` (Helm: `substrate.tagPrefix`), `serve` forks runners from th
 - **Startup warmup:** `--warmup-cmd` (`WARMUP_CMD`) runs once before Substrate captures the golden snapshot.
 - **Incremental warmup:** `--warm-cmd` (`AGENT_WARM_CMD`) runs on `POST /warm`. The first job or remote command [locks this endpoint](../SECURITY.md#snapshot-tag-isolation).
 - **Git sync:** with `--warm-git-sync` (`AGENT_WARM_GIT_SYNC`), the agent checks out the target revision before each `POST /warm` command. See [warm from a script in the repository](#warm-from-a-script-in-the-repository).
-- **File reads:** `GET /files` and `GET /files/list` read the workspace. `--allow-file-root` (repeatable; `AGENT_ALLOW_FILE_ROOTS` as a JSON array; Helm: `seedRefresh.allowFileRoots`) also allows a directory outside of it that a workspace symlink leads to. They return `409` during a warm command, a job or a remote command.
+- **File reads:** `GET /files` and `GET /files/list` read the workspace. `--allow-file-root` (repeatable; `AGENT_ALLOW_FILE_ROOTS` as a JSON array; Helm: `seedRefresh.allowFileRoots`) also allows a directory outside of it that a workspace symlink leads to. They return `409` during a warm command, a job or a remote command, and none of these starts during a read. The agent resolves the directories when it starts. If one becomes a symlink later, the agent refuses it.
 - **Egress CA:** the agent adds Substrate's egress-mitm CA to the trust bundle of each process it starts.
 - **Orphan reaping:** as Linux PID 1, the agent reaps orphaned processes, so clients can detect a stopped daemon.
 

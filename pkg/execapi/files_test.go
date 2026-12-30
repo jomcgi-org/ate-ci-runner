@@ -69,6 +69,7 @@ func TestFileHeaders(t *testing.T) {
 func TestZstdEncoding(t *testing.T) {
 	for value, want := range map[string]bool{
 		"": false, "gzip": false, "zstd": true, "gzip, ZSTD;q=0.5": true, "zstd;q=0": false, "zstd; q=0.0, gzip": false, "*": false,
+		"zstd;Q=0": false, "\tzstd\t; Q=0.8": true, "gzip,\tzstd\t;\tQ\t=\t0.0\t": false, "zstd;x=1;q=0": false, "zstd;q=x": false, "zstdx": false,
 	} {
 		if got := AcceptsZstd(http.Header{"Accept-Encoding": {value}}); got != want {
 			t.Errorf("%q: got %v", value, got)

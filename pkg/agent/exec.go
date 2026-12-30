@@ -36,7 +36,10 @@ type execRun struct {
 	finished chan struct{}
 }
 
-// busyReasonLocked says why the actor cannot serve a session now, or returns "".
+// filesReadingReason refuses a process that could change files during a file request.
+const filesReadingReason = "a file is being read in this actor"
+
+// busyReasonLocked says which process blocks a session now, or returns "".
 func (s *Server) busyReasonLocked() string {
 	switch {
 	case s.runnerStarted:
@@ -54,6 +57,9 @@ func (s *Server) reserveExec(w http.ResponseWriter) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	reason := s.busyReasonLocked()
+	if reason == "" && s.filesReading > 0 {
+		reason = filesReadingReason
+	}
 	if reason != "" {
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": reason})
 		return false
@@ -66,7 +72,7 @@ func (s *Server) reserveExec(w http.ResponseWriter) bool {
 func (s *Server) releaseExec() {
 	s.mu.Lock()
 	s.execRunning = false
-	s.digest = fileDigest{} // the command can have changed the file
+	clear(s.digests) // a write through a memory map can leave the times as they were
 	s.mu.Unlock()
 }
 

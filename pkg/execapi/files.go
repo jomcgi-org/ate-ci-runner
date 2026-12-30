@@ -27,16 +27,27 @@ const (
 	HeaderFileCount = "X-File-Count"
 
 	FileTypeDirectory = "directory"
+
+	// HeaderStaleExec is "true" on the 409 response after a mismatch of QueryIfExec. A retry cannot help.
+	HeaderStaleExec = "X-Stale-Exec"
 )
+
+// QueryIfExec is the query parameter of a file request that names an exec ID. The request then fails with
+// status 409 if that exec is not the last one of the session.
+const QueryIfExec = "if_exec"
 
 const (
 	// DefaultFileChunkBytes is the part of a file that one request to the agent reads. A slow
 	// connection must transfer it well within the 60 second request timeout of the Substrate router.
 	DefaultFileChunkBytes = 8 << 20
+	// MaxListFiles limits the files of one directory or glob.
+	MaxListFiles = 10_000
 	// FormatTarZst is the format of a download of more than one file.
 	FormatTarZst = "tar.zst"
 	// EncodingZstd is the only content encoding of file bodies.
 	EncodingZstd = "zstd"
+
+	httpSpace = " \t" // the optional whitespace of RFC 9110
 
 	zstdEncoderWindow = 1 << 20
 	zstdMaxWindow     = 8 << 20 // the limit that RFC 9659 sets for the content encoding
@@ -107,12 +118,17 @@ func ParseFileMode(s string) (fs.FileMode, error) {
 func AcceptsZstd(h http.Header) bool {
 	for item := range strings.SplitSeq(strings.Join(h.Values("Accept-Encoding"), ","), ",") {
 		name, params, _ := strings.Cut(item, ";")
-		if !strings.EqualFold(strings.TrimSpace(name), EncodingZstd) {
+		if !strings.EqualFold(strings.Trim(name, httpSpace), EncodingZstd) {
 			continue
 		}
-		q, ok := strings.CutPrefix(strings.ReplaceAll(params, " ", ""), "q=")
-		weight, err := strconv.ParseFloat(q, 64)
-		return !ok || (err == nil && weight > 0)
+		for param := range strings.SplitSeq(params, ";") {
+			key, value, _ := strings.Cut(param, "=")
+			if strings.EqualFold(strings.Trim(key, httpSpace), "q") {
+				weight, err := strconv.ParseFloat(strings.Trim(value, httpSpace), 64)
+				return err == nil && weight > 0
+			}
+		}
+		return true
 	}
 	return false
 }

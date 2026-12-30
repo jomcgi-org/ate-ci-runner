@@ -25,11 +25,14 @@ import (
 )
 
 const (
-	// maxListedFiles limits one GET /files/list.
-	maxListedFiles = 10_000
 	// digestMinAge is how old the last change of a file must be before its digest is reused. A write
-	// right after a digest can leave the modification time as it was.
+	// right after a digest can leave the times of the file as they were.
 	digestMinAge = time.Second
+	// maxDigests limits Server.digests.
+	maxDigests = 256
+	// fileWriteTimeout ends a response that nobody reads, because it blocks the next command. The
+	// Substrate router ends every request after 60 seconds.
+	fileWriteTimeout = 2 * time.Minute
 )
 
 // fileError is a file request that the agent refuses.
@@ -42,13 +45,8 @@ type fileError struct {
 func (e *fileError) Error() string { return e.msg }
 
 var (
-	errNoFile      = &fileError{status: http.StatusNotFound, msg: "no such file in the workspace"}
-	errNoMatch     = &fileError{status: http.StatusNotFound, msg: "no file matches the pattern"}
-	errIsDirectory = &fileError{status: http.StatusBadRequest, msg: "path is a directory", directory: true}
-	errNotRegular  = &fileError{status: http.StatusForbidden, msg: "path is not a regular file"}
-	errGitMetadata = &fileError{status: http.StatusForbidden, msg: "path resolves into git metadata"}
-	errOutside     = &fileError{status: http.StatusForbidden, msg: "path resolves outside the workspace and the allowed file roots (see --allow-file-root)"}
-	errFileChanged = &fileError{status: http.StatusConflict, msg: "the file changed while it was read"}
+	errNoFile  = &fileError{status: http.StatusNotFound, msg: "no such file in the workspace"}
+	errNoMatch = &fileError{status: http.StatusNotFound, msg: "no file matches the pattern"}
 )
 
 // asFileError gives errors of the file system the matching status.
@@ -83,142 +81,48 @@ func (s *Server) writeFileError(w http.ResponseWriter, r *http.Request, err erro
 	writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 }
 
-// filePath returns the path parameter of a file request, or writes the refusal. A CI runner, a warm
-// hook, or a running command can still write files, so nothing is served next to them.
-func (s *Server) filePath(w http.ResponseWriter, r *http.Request, validate func(string) error) (string, bool) {
-	s.mu.Lock()
-	reason := s.busyReasonLocked()
-	s.mu.Unlock()
-	if reason != "" {
-		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": reason})
-		return "", false
-	}
-	name := r.URL.Query().Get("path")
-	if err := validate(name); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-		return "", false
-	}
-	return path.Clean(name), true
-}
-
-// fileRoots are canonical directories. Only files below one of them are served.
-type fileRoots struct {
-	workspace string
-	all       []string
-}
-
-func (s *Server) fileRoots() (fileRoots, error) {
-	var roots fileRoots
-	if s.cfg.WorkspaceDir == "" {
-		return roots, errNoFile
-	}
-	dir, err := filepath.Abs(s.cfg.WorkspaceDir)
-	if err != nil {
-		return roots, err
-	}
-	if roots.workspace, err = filepath.EvalSymlinks(dir); err != nil {
-		return roots, err
-	}
-	for i, dir := range append([]string{roots.workspace}, s.cfg.AllowedFileRoots...) {
-		if i > 0 {
-			if dir, err = filepath.EvalSymlinks(dir); err != nil {
-				continue // this image does not have the directory
-			}
+// readFiles wraps a file request. A CI runner, a warm hook, or a running command can write files, so none
+// of them runs at the same time.
+func (s *Server) readFiles(validate func(string) error, serve func(w http.ResponseWriter, r *http.Request, name string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		reason := s.busyReasonLocked()
+		if reason == "" {
+			s.filesReading++
 		}
-		// A symlink to "/" would allow everything.
-		if dir != "/" {
-			roots.all = append(roots.all, dir)
+		s.mu.Unlock()
+		if reason != "" {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": reason})
+			return
 		}
-	}
-	return roots, nil
-}
+		defer func() {
+			s.mu.Lock()
+			s.filesReading--
+			s.mu.Unlock()
+		}()
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(fileWriteTimeout))
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }() // the connection can serve more requests
 
-// within reports whether the canonical path file is dir or below it.
-func within(dir, file string) bool {
-	return file == dir || strings.HasPrefix(file, strings.TrimSuffix(dir, "/")+"/")
-}
-
-// target is a canonical path below one of the file roots.
-type target struct{ root, path string }
-
-// resolve follows all symlinks of an absolute path and refuses a result outside the roots.
-func (r fileRoots) resolve(name string) (target, error) {
-	file, err := filepath.EvalSymlinks(name)
-	if err != nil {
-		return target{}, err
-	}
-	for part := range strings.SplitSeq(file, "/") {
-		if strings.EqualFold(part, ".git") {
-			return target{}, errGitMetadata
+		name := r.URL.Query().Get("path")
+		if err := validate(name); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
 		}
+		serve(w, r, path.Clean(name))
 	}
-	for _, root := range r.all {
-		if within(root, file) {
-			return target{root: root, path: file}, nil
-		}
-	}
-	return target{}, errOutside
 }
 
-func (r fileRoots) resolveRel(name string) (target, error) {
-	return r.resolve(filepath.Join(r.workspace, filepath.FromSlash(name)))
+// fileKey identifies the content of a file. A write changes at least one of the times.
+type fileKey struct {
+	dev, ino            uint64
+	size                int64
+	mtimeSec, mtimeNsec int64
+	ctimeSec, ctimeNsec int64
 }
 
-func checkRegular(info fs.FileInfo) error {
-	switch {
-	case info.IsDir():
-		return errIsDirectory
-	case !info.Mode().IsRegular():
-		return errNotRegular
-	}
-	return nil
-}
-
-// open opens a regular file. A process in the sandbox can replace any part of the path at any time,
-// so the kernel resolves it again below the root, and the file must still be the one that was checked.
-func (t target) open() (*os.File, fs.FileInfo, error) {
-	root, err := os.OpenRoot(t.root)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer root.Close()
-	name, err := filepath.Rel(t.root, t.path)
-	if err != nil {
-		return nil, nil, err
-	}
-	// Check before the open, which can have side effects on a device.
-	before, err := root.Lstat(name)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := checkRegular(before); err != nil {
-		return nil, nil, err
-	}
-	// Without O_NONBLOCK, the open of a FIFO that replaced the file waits for a writer.
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	info, err := f.Stat()
-	if err == nil && !os.SameFile(before, info) {
-		err = errFileChanged
-	}
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	return f, info, nil
-}
-
-// fileDigest is the digest of a file in the state that info describes.
-type fileDigest struct {
-	info fs.FileInfo
-	sum  string
-}
-
-func (d fileDigest) matches(info fs.FileInfo) bool {
-	return d.info != nil && os.SameFile(d.info, info) && d.info.Size() == info.Size() && d.info.ModTime().Equal(info.ModTime())
-}
+// settled reports whether any later write must change the key.
+func (k fileKey) settled() bool { return time.Since(time.Unix(k.ctimeSec, k.ctimeNsec)) > digestMinAge }
 
 type ctxReader struct {
 	ctx context.Context
@@ -232,16 +136,19 @@ func (r ctxReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-// sha256Of returns the digest of an open file. It keeps the last one, because a reader requests a
-// large file in many chunks, and each response has the digest of the whole file.
+// sha256Of returns the digest of an open file. It keeps digests, because a reader requests a large file in
+// many chunks, and each response has the digest of the whole file.
 func (s *Server) sha256Of(ctx context.Context, f *os.File, info fs.FileInfo) (string, error) {
-	s.mu.Lock()
-	last := s.digest
-	s.mu.Unlock()
-	if last.matches(info) {
-		return last.sum, nil
+	key, hasKey := fileKeyOf(info)
+	if hasKey {
+		s.mu.Lock()
+		sum, ok := s.digests[key]
+		s.mu.Unlock()
+		if ok {
+			return sum, nil
+		}
 	}
-	settled := time.Since(info.ModTime()) > digestMinAge
+	keep := hasKey && key.settled() // before the first read
 	h := sha256.New()
 	n, err := io.Copy(h, ctxReader{ctx, f})
 	if err != nil {
@@ -251,25 +158,28 @@ func (s *Server) sha256Of(ctx context.Context, f *os.File, info fs.FileInfo) (st
 	if err != nil {
 		return "", err
 	}
-	digest := fileDigest{info: info, sum: hex.EncodeToString(h.Sum(nil))}
-	if n != info.Size() || !digest.matches(after) {
+	if afterKey, _ := fileKeyOf(after); n != info.Size() || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) || afterKey != key {
 		return "", errFileChanged
 	}
-	if settled {
-		s.mu.Lock()
-		s.digest = digest
-		s.mu.Unlock()
+	sum := hex.EncodeToString(h.Sum(nil))
+	if keep {
+		s.keepDigest(key, sum)
 	}
-	return digest.sum, nil
+	return sum, nil
+}
+
+func (s *Server) keepDigest(key fileKey, sum string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.digests) >= maxDigests {
+		clear(s.digests)
+	}
+	s.digests[key] = sum
 }
 
 // handleFile serves one file, or the byte range of it that the Range header names. The range, the
 // file headers, and the ETag refer to the uncompressed file, also with Content-Encoding: zstd.
-func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
-	name, ok := s.filePath(w, r, execapi.ValidateRelPath)
-	if !ok {
-		return
-	}
+func (s *Server) handleFile(w http.ResponseWriter, r *http.Request, name string) {
 	f, info, err := s.openFile(name)
 	if err != nil {
 		s.writeFileError(w, r, err)
@@ -294,6 +204,7 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 	start, length, status := int64(0), meta.Size, http.StatusOK
 	// An empty file has no byte that a range could name.
 	if raw := r.Header.Get("Range"); raw != "" && meta.Size > 0 {
+		var ok bool
 		if start, length, ok = parseRange(raw, meta.Size); !ok {
 			h.Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
 			writeJSON(w, http.StatusRequestedRangeNotSatisfiable, map[string]any{"ok": false, "error": fmt.Sprintf("invalid range %q for a file of %d bytes", raw, meta.Size)})
@@ -332,10 +243,11 @@ func copyRange(w io.Writer, src io.Reader, length int64, compress bool) error {
 }
 
 func (s *Server) openFile(name string) (*os.File, fs.FileInfo, error) {
-	roots, err := s.fileRoots()
+	roots, err := s.openFileRoots()
 	if err != nil {
 		return nil, nil, err
 	}
+	defer roots.close()
 	t, err := roots.resolveRel(name)
 	if err != nil {
 		return nil, nil, err
@@ -375,11 +287,7 @@ func parseRange(raw string, size int64) (start, length int64, ok bool) {
 }
 
 // handleFileList lists the regular files that a file path, a directory, or a glob names.
-func (s *Server) handleFileList(w http.ResponseWriter, r *http.Request) {
-	name, ok := s.filePath(w, r, execapi.ValidateGlobOrRelPath)
-	if !ok {
-		return
-	}
+func (s *Server) handleFileList(w http.ResponseWriter, r *http.Request, name string) {
 	files, err := s.listFiles(r.Context(), name)
 	if err != nil {
 		s.writeFileError(w, r, err)
@@ -390,26 +298,26 @@ func (s *Server) handleFileList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listFiles(ctx context.Context, name string) ([]execapi.FileEntry, error) {
-	roots, err := s.fileRoots()
+	roots, err := s.openFileRoots()
 	if err != nil {
 		return nil, err
 	}
-	walk := &fileWalk{ctx: ctx, roots: roots, segments: []string{"**", "*"}, limit: s.maxListedFiles, files: []execapi.FileEntry{}}
+	defer roots.close()
+	walk := &fileWalk{ctx: ctx, roots: roots, glob: execapi.NewGlob("**"), limit: s.maxListedFiles, files: []execapi.FileEntry{}}
 	base, isGlob := name, false
 	t, err := roots.resolveRel(name)
 	// A file can have pattern characters in its name, and that file wins.
 	if err != nil && errors.Is(asFileError(err), errNoFile) && execapi.IsGlob(name) {
 		isGlob = true
-		base, walk.segments = execapi.SplitGlob(name)
-		if walk.segments[len(walk.segments)-1] == "**" {
-			walk.segments = append(walk.segments, "*") // at least one file below the directory
-		}
+		var segments []string
+		base, segments = execapi.SplitGlob(name)
+		walk.glob = execapi.NewGlob(segments...)
 		t, err = roots.resolveRel(base)
 	}
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(t.path)
+	info, err := t.lstat()
 	if err != nil {
 		return nil, err
 	}
@@ -423,7 +331,12 @@ func (s *Server) listFiles(ctx context.Context, name string) ([]execapi.FileEntr
 		err := walk.add(name, info)
 		return walk.files, err
 	}
-	if err := walk.dir(t.path, base, walk.start(), []string{t.path}); err != nil {
+	dir, err := t.openDir()
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	if err := walk.dir(dir, t.abs(), base, walk.glob.Start(), []string{t.abs()}); err != nil {
 		return nil, err
 	}
 	if isGlob && len(walk.files) == 0 {
@@ -433,17 +346,13 @@ func (s *Server) listFiles(ctx context.Context, name string) ([]execapi.FileEntr
 	return walk.files, nil
 }
 
-// fileWalk collects the files whose path below the start directory matches segments. Each segment is a
-// pattern of path.Match, or "**" for any number of directories.
-//
-// The set of segments that the next path element can match is a []bool with one more item, which is
-// true if the whole path matches.
+// fileWalk collects the files whose path below the start directory matches glob.
 type fileWalk struct {
-	ctx      context.Context
-	roots    fileRoots
-	segments []string
-	limit    int
-	files    []execapi.FileEntry
+	ctx   context.Context
+	roots fileRoots
+	glob  execapi.Glob
+	limit int
+	files []execapi.FileEntry
 }
 
 func (w *fileWalk) add(name string, info fs.FileInfo) error {
@@ -457,82 +366,57 @@ func (w *fileWalk) add(name string, info fs.FileInfo) error {
 	return nil
 }
 
-func (w *fileWalk) start() []bool {
-	state := make([]bool, len(w.segments)+1)
-	state[0] = true
-	return w.skipDoubleStars(state)
-}
-
-// skipDoubleStars lets each reached "**" match no directory.
-func (w *fileWalk) skipDoubleStars(state []bool) []bool {
-	for i, segment := range w.segments {
-		if state[i] && segment == "**" {
-			state[i+1] = true
-		}
-	}
-	return state
-}
-
-func (w *fileWalk) step(state []bool, element string) []bool {
-	next := make([]bool, len(state))
-	for i, segment := range w.segments {
-		if !state[i] {
-			continue
-		}
-		if segment == "**" {
-			next[i] = true
-		} else if ok, _ := path.Match(segment, element); ok {
-			next[i+1] = true
-		}
-	}
-	return w.skipDoubleStars(next)
-}
-
-// dir walks a canonical directory. name is its path below the workspace, which can pass through
-// symlinks, and parents are the canonical directories of the walk down to dir.
-func (w *fileWalk) dir(dir, name string, state []bool, parents []string) error {
+// dir walks an open directory. abs is its canonical path. name is its path below the workspace, which can
+// pass through symlinks, and parents are the canonical directories of the walk down to it.
+func (w *fileWalk) dir(dir *os.Root, abs, name string, state []bool, parents []string) error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(dir)
+	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil // removed since the listing of its parent
-		}
 		return err
 	}
-	matchesFile := len(w.segments)
 	for _, entry := range entries {
-		if strings.EqualFold(entry.Name(), ".git") {
+		if isGitDir(entry.Name()) {
 			continue
 		}
-		next := w.step(state, entry.Name())
-		if !slices.Contains(next, true) {
+		next := w.glob.Step(state, entry.Name())
+		if !w.glob.Matches(next) && !w.glob.Descends(next) {
 			continue
 		}
-		file := filepath.Join(dir, entry.Name())
+		child, file := path.Join(name, entry.Name()), filepath.Join(abs, entry.Name())
+		lstat := func() (fs.FileInfo, error) { return dir.Lstat(entry.Name()) }
+		open := func() (*os.Root, error) { return openSubdir(dir, entry.Name()) }
 		if entry.Type()&fs.ModeSymlink != 0 {
-			t, err := w.roots.resolve(file)
+			t, err := w.roots.resolve(abs, entry.Name())
 			if err != nil {
 				continue // broken, or not allowed
 			}
-			file = t.path
+			file, lstat, open = t.abs(), t.lstat, t.openDir
 		}
-		info, err := os.Lstat(file)
+		info, err := lstat()
 		if err != nil {
 			continue
 		}
-		child := path.Join(name, entry.Name())
 		switch {
 		case info.IsDir():
 			// A directory that contains one of the parents would repeat the walk without end.
-			if !slices.Contains(next[:matchesFile], true) || slices.ContainsFunc(parents, func(p string) bool { return within(file, p) }) {
+			if !w.glob.Descends(next) || slices.ContainsFunc(parents, func(p string) bool { return within(file, p) }) {
 				continue
 			}
-			if err := w.dir(file, child, next, append(parents, file)); err != nil {
+			sub, err := open()
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // removed since the listing of its parent
+			}
+			if err != nil {
 				return err
 			}
-		case info.Mode().IsRegular() && next[matchesFile]:
+			err = w.dir(sub, file, child, next, append(parents, file))
+			_ = sub.Close()
+			if err != nil {
+				return err
+			}
+		case info.Mode().IsRegular() && w.glob.Matches(next):
 			if err := w.add(child, info); err != nil {
 				return err
 			}

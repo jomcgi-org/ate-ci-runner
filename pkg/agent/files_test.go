@@ -22,6 +22,16 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/execapi"
 )
 
+// fileServer returns an agent that also reads the files of roots.
+func fileServer(t *testing.T, workspace string, roots ...string) *Server {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.WorkspaceDir, cfg.AllowedFileRoots = workspace, roots
+	cfg.WarmCmd = "true"
+	cfg.DefaultWorkDir = "/tmp/ate-ci-runner-exec-test"
+	return New(cfg, nil)
+}
+
 func getFiles(srv *Server, endpoint, name string, headers ...string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodGet, endpoint+"?"+url.Values{"path": {name}}.Encode(), nil)
 	for i := 0; i < len(headers); i += 2 {
@@ -157,9 +167,6 @@ func TestFileIfMatchSeesChanges(t *testing.T) {
 	}
 	set("one", old)
 	etag := getFiles(srv, "/files", "f").Header().Get("ETag")
-	if srv.digest.sum != hexSum([]byte("one")) {
-		t.Error("the digest of a settled file was not kept")
-	}
 	if rec := getFiles(srv, "/files", "f", "If-Match", etag); rec.Code != http.StatusOK {
 		t.Errorf("unchanged = %d", rec.Code)
 	}
@@ -206,7 +213,7 @@ func TestFileContainment(t *testing.T) {
 	if rec := getFiles(srv, "/files", "bazel-bin/app"); rec.Code != http.StatusForbidden {
 		t.Errorf("without an allowed root = %d", rec.Code)
 	}
-	srv.cfg.AllowedFileRoots = []string{filepath.Join(base, "none"), out}
+	srv = fileServer(t, ws, filepath.Join(base, "none"), out)
 	for name, want := range map[string]int{
 		"ok.txt":            http.StatusOK,
 		"./ok.txt":          http.StatusOK,
@@ -254,6 +261,154 @@ func TestFileContainment(t *testing.T) {
 	}
 }
 
+func TestFileRootsArePinned(t *testing.T) {
+	base := t.TempDir()
+	ws, late, real, secret := filepath.Join(base, "ws"), filepath.Join(base, "late"), filepath.Join(base, "real"), filepath.Join(base, "secret")
+	write(t, ws, "f", "workspace")
+	write(t, real, "f", "aliased")
+	write(t, secret, "f", "secret")
+	symlink(t, real, filepath.Join(base, "alias"))
+	symlink(t, ws, filepath.Join(base, "ws-alias"))
+	symlink(t, filepath.Join(base, "alias"), filepath.Join(ws, "by-name"))
+	symlink(t, "../real/f", filepath.Join(ws, "by-path"))
+	symlink(t, "by-path", filepath.Join(ws, "chain"))
+	symlink(t, "../secret/../ws/f", filepath.Join(ws, "detour"))
+	symlink(t, late, filepath.Join(ws, "out"))
+	srv := fileServer(t, filepath.Join(base, "ws-alias"), filepath.Join(base, "alias"), late)
+	want := func(name string, status int, content string) {
+		t.Helper()
+		rec := getFiles(srv, "/files", name)
+		if rec.Code != status || (status == http.StatusOK && rec.Body.String() != content) || strings.Contains(rec.Body.String(), "secret") {
+			t.Errorf("%s = %d %s, want %d", name, rec.Code, rec.Body, status)
+		}
+	}
+	want("f", http.StatusOK, "workspace")
+	want("by-name/f", http.StatusOK, "aliased")
+	want("by-path", http.StatusOK, "aliased")
+	want("chain", http.StatusOK, "aliased")
+	want("detour", http.StatusOK, "workspace")
+
+	// A build can create a root, but not choose where it leads.
+	want("out/f", http.StatusForbidden, "")
+	symlink(t, secret, late)
+	want("out/f", http.StatusForbidden, "")
+	if rec := getFiles(srv, "/files/list", "out*/**"); rec.Code != http.StatusNotFound {
+		t.Errorf("list behind a replaced root = %d %s", rec.Code, rec.Body)
+	}
+	if err := os.Remove(late); err != nil {
+		t.Fatal(err)
+	}
+	write(t, late, "f", "built")
+	want("out/f", http.StatusOK, "built")
+
+	if err := os.Rename(ws, ws+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	symlink(t, secret, ws)
+	want("f", http.StatusForbidden, "")
+	if rec := getFiles(srv, "/files/list", "**"); rec.Code != http.StatusForbidden {
+		t.Errorf("list of a replaced workspace = %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A process in the sandbox can replace a directory between the check of a path and its use.
+func TestFileReadDoesNotFollowReplacedDirectory(t *testing.T) {
+	for name, link := range map[string]string{"outside": "../secret", "git metadata": ".git"} {
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			ws := filepath.Join(base, "ws")
+			write(t, ws, "dir/config", "ok")
+			write(t, ws, ".git/config", "secret")
+			write(t, base, "secret/config", "secret")
+			srv := fileServer(t, ws)
+			roots, err := srv.openFileRoots()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer roots.close()
+			file, err := roots.resolveRel("dir/config")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir, err := roots.resolveRel("dir")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f, _, err := file.open(); err != nil {
+				t.Fatal(err)
+			} else {
+				f.Close()
+			}
+			if err := os.RemoveAll(filepath.Join(ws, "dir")); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, link, filepath.Join(ws, "dir"))
+			if f, _, err := file.open(); err == nil {
+				f.Close()
+				t.Error("the file behind the symlink was opened")
+			}
+			if d, err := dir.openDir(); err == nil {
+				d.Close()
+				t.Error("the directory behind the symlink was opened")
+			}
+		})
+	}
+}
+
+// blockedWriter stands still at the first write of a body.
+type blockedWriter struct {
+	*httptest.ResponseRecorder
+	started, finish chan struct{}
+}
+
+func (w *blockedWriter) Write(p []byte) (int, error) {
+	if w.started != nil {
+		close(w.started)
+		w.started = nil
+		<-w.finish
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestNoProcessStartsDuringFileRead(t *testing.T) {
+	ws := t.TempDir()
+	write(t, ws, "f", "content")
+	for _, endpoint := range []string{"/files", "/files/list"} {
+		srv := execServer(t, ws)
+		started := make(chan struct{})
+		w := &blockedWriter{httptest.NewRecorder(), started, make(chan struct{})}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, endpoint+"?path=f", nil))
+		}()
+		<-started
+		if rec := postExec(t, srv, execapi.Meta{Command: sh("true")}, "", ""); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "being read") {
+			t.Errorf("exec during %s = %d %s", endpoint, rec.Code, rec.Body)
+		}
+		for path, body := range map[string]string{"/warm": "", "/dispatch": `{"command":["/bin/sh","-c","true"]}`} {
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "being read") {
+				t.Errorf("%s during %s = %d %s", path, endpoint, rec.Code, rec.Body)
+			}
+		}
+		if rec := getFiles(srv, "/files", "f"); rec.Code != http.StatusOK {
+			t.Errorf("a second read = %d %s", rec.Code, rec.Body)
+		}
+		close(w.finish)
+		<-done
+		if w.Code != http.StatusOK {
+			t.Errorf("%s = %d", endpoint, w.Code)
+		}
+		run(t, srv, execapi.Meta{Command: sh("true")}, "", "")
+		// A refused request must not block the actor either.
+		getFiles(srv, endpoint, "/etc/passwd")
+		getFiles(srv, endpoint, "missing")
+		run(t, srv, execapi.Meta{Command: sh("true")}, "", "")
+	}
+}
+
 func TestFileReadsNeedAnIdleAgent(t *testing.T) {
 	ws := t.TempDir()
 	write(t, ws, "f", "x")
@@ -298,8 +453,7 @@ func TestListFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(ws, "nothing"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	srv := execServer(t, ws)
-	srv.cfg.AllowedFileRoots = []string{out}
+	srv := fileServer(t, ws, out)
 	for name, want := range map[string][]string{
 		"a.txt":           {"a.txt"},
 		"dir":             {"dir/c.xml", "dir/deep/e.txt", "dir/deep/er/d.xml", "dir/z1", "dir/z2", "dir/z33"},

@@ -16,7 +16,8 @@
 //     output and the exit code; POST /exec/{id}/cancel kills it. The first /exec permanently
 //     locks out /warm and /dispatch.
 //     - GET  /files     Reads one file of the workspace, or a byte range of it. GET /files/list lists the
-//     files below a directory or of a glob. Both return 409 while a command, runner, or warm hook runs.
+//     files below a directory or of a glob. Both return 409 while a command, runner, or warm hook runs, and
+//     none of these can start before the read ends.
 package agent
 
 import (
@@ -214,6 +215,8 @@ type Server struct {
 	maxListedFiles   int
 	warmFetchBackoff []time.Duration // waits between git fetch attempts of a warm sync
 
+	fileRoots []rootPath // the workspace and the allowed file roots, see newRootPaths
+
 	mu            sync.Mutex
 	warmupMS      float64
 	meta          map[string]any
@@ -227,8 +230,9 @@ type Server struct {
 	runnerName    string
 	execUsed      bool // never reset: the actor ran untrusted session commands
 	execRunning   bool
-	exec          *execRun   // the running or last exec
-	digest        fileDigest // of the last file that was read
+	exec          *execRun           // the running or last exec
+	filesReading  int                // file requests in progress
+	digests       map[fileKey]string // SHA-256 digests of files, at most maxDigests
 }
 
 // New constructs a Server with the given config.
@@ -243,7 +247,9 @@ func New(cfg Config, logger *slog.Logger) *Server {
 		logger:     logger,
 		exitFn:     os.Exit,
 
-		maxListedFiles:   maxListedFiles,
+		maxListedFiles:   execapi.MaxListFiles,
+		fileRoots:        newRootPaths(cfg),
+		digests:          make(map[fileKey]string),
 		warmFetchBackoff: []time.Duration{2 * time.Second, 4 * time.Second},
 	}
 }
@@ -307,8 +313,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /exec", s.handleExec)
 	mux.HandleFunc("GET /exec/{exec_id}/logs", s.handleExecLogs)
 	mux.HandleFunc("POST /exec/{exec_id}/cancel", s.handleExecCancel)
-	mux.HandleFunc("GET /files", s.handleFile)
-	mux.HandleFunc("GET /files/list", s.handleFileList)
+	mux.HandleFunc("GET /files", s.readFiles(execapi.ValidateRelPath, s.handleFile))
+	mux.HandleFunc("GET /files/list", s.readFiles(execapi.ValidateGlobOrRelPath, s.handleFileList))
 	return mux
 }
 
@@ -453,6 +459,11 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
 			"ok":    false,
 			"error": "warm already in progress",
 		})
+		return
+	}
+	if s.filesReading > 0 {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": filesReadingReason})
 		return
 	}
 	s.warming = true
@@ -765,6 +776,11 @@ func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []s
 			"error":      "runner already started in this single-use actor",
 			"runner_pid": pid,
 		})
+		return
+	}
+	if s.filesReading > 0 {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": filesReadingReason})
 		return
 	}
 	s.runnerStarted = true
