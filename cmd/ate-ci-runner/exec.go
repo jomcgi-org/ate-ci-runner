@@ -83,6 +83,7 @@ type execClient struct {
 	remoteClient
 	opts   execOptions
 	stdout io.Writer
+	execID string // from the exit frame; empty with an older server
 }
 
 func (c *execClient) run(ctx context.Context) (int, error) {
@@ -128,6 +129,7 @@ func (c *execClient) run(ctx context.Context) (int, error) {
 	if err != nil || !ran || len(c.opts.outputs) == 0 {
 		return code, err
 	}
+	local.execID = c.execID
 	return c.pullOutputs(ctx, local, code)
 }
 
@@ -210,6 +212,7 @@ func (c *execClient) stream(ctx context.Context, resp *http.Response) (code int,
 			if frame.Code == nil {
 				return 0, false, errors.New("the server sent no exit code")
 			}
+			c.execID = frame.ExecID
 			// The sandbox agent already writes some errors to stderr.
 			if frame.Error != "" && !bytes.Contains(lastErrOutput, []byte(frame.Error)) {
 				c.printf("%s", frame.Error)

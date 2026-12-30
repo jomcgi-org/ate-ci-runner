@@ -37,6 +37,7 @@ const (
 	// busyRetryTimeout covers a previous command of the session that is still being cancelled.
 	busyRetryTimeout = 15 * time.Second
 	maxErrorBody     = 64 << 10
+	maxProxyError    = 300 // of an error body that is not from the API
 
 	tokenCmdTimeout = 30 * time.Second
 	maxTokenFile    = 64 << 10
@@ -275,6 +276,7 @@ type checkout struct {
 	dir     string // the root of the git working tree, or the current directory outside of one
 	repoErr error  // why dir is not a git working tree, or nil
 	session string
+	execID  string // if set, a pull fails after any other command in the session
 }
 
 func (c *remoteClient) locate(ctx context.Context) (checkout, error) {
@@ -378,7 +380,7 @@ func (c *remoteClient) send(ctx context.Context, session, endpoint, busyHint str
 		if resp.StatusCode == http.StatusOK {
 			return resp, nil
 		}
-		msg := redactSecret(errorMessage(resp), c.token)
+		msg := errorMessage(resp, c.token)
 		refused := func(format string, args ...any) error {
 			return &serverError{status: resp.StatusCode, directory: resp.Header.Get(execapi.HeaderFileType) == execapi.FileTypeDirectory, msg: fmt.Sprintf(format, args...)}
 		}
@@ -393,6 +395,8 @@ func (c *remoteClient) send(ctx context.Context, session, endpoint, busyHint str
 				waiting = true
 			}
 			waited, rotated = true, false
+		case resp.StatusCode == http.StatusConflict && resp.Header.Get(execapi.HeaderStaleExec) != "":
+			return nil, refused("session %s: %s", session, msg)
 		case resp.StatusCode == http.StatusConflict && time.Since(started) < busyRetryTimeout:
 			waited, rotated = true, false
 		case resp.StatusCode == http.StatusConflict:
@@ -424,18 +428,23 @@ func redactSecret(msg, secret string) string {
 	return strings.ReplaceAll(msg, secret, "[redacted]")
 }
 
-// errorMessage reads the JSON error of the API, or the text of a proxy in front of it.
-func errorMessage(resp *http.Response) string {
+// errorMessage reads the JSON error of the API, or the text of a proxy in front of it. It masks secret before
+// it shortens or quotes the text, because a part of the secret would not be found any more.
+func errorMessage(resp *http.Response, secret string) string {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 	var payload struct {
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(raw, &payload) == nil && payload.Error != "" {
-		return payload.Error
+		return redactSecret(payload.Error, secret)
 	}
-	if msg := strings.TrimSpace(string(raw)); msg != "" {
-		return strconv.Quote(msg[:min(len(msg), 300)])
+	text := redactSecret(string(raw), secret)
+	if len(raw) == maxErrorBody {
+		text = text[:max(0, len(text)-len(secret))] // can end with a part of the secret
+	}
+	if text = strings.TrimSpace(text); text != "" {
+		return strconv.Quote(text[:min(len(text), maxProxyError)])
 	}
 	return http.StatusText(resp.StatusCode)
 }

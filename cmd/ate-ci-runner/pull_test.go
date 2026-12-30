@@ -5,6 +5,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -277,7 +280,7 @@ func TestPullRejectsUnsafeArchives(t *testing.T) {
 		"traversal":      {archive(t, reg("d/../../evil")), "1", `".."`},
 		"absolute":       {archive(t, reg("/tmp/evil")), "1", "absolute"},
 		"git metadata":   {archive(t, reg("d/.git/hooks/post-checkout")), "1", "git metadata"},
-		"other place":    {archive(t, reg("evil")), "1", "not below"},
+		"other place":    {archive(t, reg("evil")), "1", "outside the requested path"},
 		"symlink":        {archive(t, tar.Header{Typeflag: tar.TypeSymlink, Name: "d/l", Linkname: "/etc"}), "1", "not a regular file"},
 		"hard link":      {archive(t, tar.Header{Typeflag: tar.TypeLink, Name: "d/l", Linkname: "/etc/passwd"}), "1", "not a regular file"},
 		"device":         {archive(t, tar.Header{Typeflag: tar.TypeChar, Name: "d/n"}), "1", "not a regular file"},
@@ -317,6 +320,210 @@ func TestPullRejectsUnsafeArchives(t *testing.T) {
 				t.Error("the archive wrote outside the directory")
 			}
 		})
+	}
+}
+
+// archiveServer sends body as the archive of a glob, or of the directory dir.
+func archiveServer(t *testing.T, dir string, count int, body []byte) {
+	t.Helper()
+	fileServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("format") == "" {
+			status := http.StatusNotFound
+			if r.URL.Query().Get("path") == dir {
+				w.Header().Set(execapi.HeaderFileType, execapi.FileTypeDirectory)
+				status = http.StatusBadRequest
+			}
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set(execapi.HeaderFileCount, strconv.Itoa(count))
+		_, _ = w.Write(body)
+	})
+}
+
+func regular(name string) tar.Header {
+	return tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: 0o644}
+}
+
+func TestPullRefusesFilesOutsideTheRequest(t *testing.T) {
+	for _, tc := range []struct{ remote, good, bad string }{
+		{"bazel-testlogs/**", "bazel-testlogs/a/test.log", "Makefile"},
+		{"bazel-testlogs/**", "bazel-testlogs/a/test.log", "bazel-testlogs-2/x"},
+		{"bazel-testlogs", "bazel-testlogs/a/test.log", "Makefile"},
+		{"bazel-testlogs", "bazel-testlogs/a/test.log", "bazel-testlogs"},
+		{"reports/*.xml", "reports/a.xml", "reports/run.sh"},
+		{"reports/*.xml", "reports/a.xml", "reports/deep/b.xml"},
+		{"**/*.xml", "a/b.xml", ".envrc"},
+		{"*/*.xml", "a/b.xml", "a/../Makefile.xml"},
+	} {
+		for _, args := range [][]string{{tc.remote}, {tc.remote, "out"}} {
+			archiveServer(t, "bazel-testlogs", 2, archive(t, regular(tc.good), regular(tc.bad)))
+			write(t, ".", "Makefile", "old")
+			code, stderr := pull(args...)
+			if code != execapi.ExitInfra || !strings.Contains(stderr, "archive entry") {
+				t.Errorf("%q with %s: code=%d stderr=%s", args, tc.bad, code, stderr)
+			}
+			wantFile(t, "Makefile", "old", 0o644)
+			if got := localFiles(t, "."); len(got) != 2 {
+				t.Errorf("%q with %s: files = %q, want only the good one and Makefile", args, tc.bad, got)
+			}
+		}
+	}
+}
+
+// sparseArchive has one file of size zero bytes, of which the archive stores only one.
+func sparseArchive(t *testing.T, name string, size int64) []byte {
+	t.Helper()
+	records := ""
+	for _, kv := range []string{"GNU.sparse.major=1", "GNU.sparse.minor=0", "GNU.sparse.name=" + name, "GNU.sparse.realsize=" + strconv.FormatInt(size, 10)} {
+		records += fmt.Sprintf("%d %s\n", len(kv)+4, kv) // two digits, a space, and the newline
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	sparseMap := fmt.Sprintf("1\n%d\n1\n", size-1)
+	for _, content := range []string{records, sparseMap + strings.Repeat("\x00", 512-len(sparseMap)) + "x"} {
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: 0o644, Size: int64(len(content))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(tw, content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The writer refuses these records, so turn the first file into their header.
+	raw := buf.Bytes()
+	raw[156] = tar.TypeXHeader
+	copy(raw[148:156], "        ")
+	sum := 0
+	for _, b := range raw[:512] {
+		sum += int(b)
+	}
+	copy(raw[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	var out bytes.Buffer
+	enc, err := execapi.NewZstdWriter(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func TestPullLimitsArchives(t *testing.T) {
+	limit := maxArchiveExtractBytes
+	t.Cleanup(func() { maxArchiveExtractBytes = limit })
+	three := archive(t, regular("d/1"), regular("d/2"), regular("d/3")) // 4 KiB with the headers and the end
+	large := func() []byte {
+		var buf bytes.Buffer
+		enc, err := execapi.NewZstdWriter(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tw := tar.NewWriter(enc)
+		for _, size := range []int64{1, 1 << 20} {
+			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "d/" + strconv.FormatInt(size, 10), Mode: 0o644, Size: size}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(make([]byte, size)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := errors.Join(tw.Close(), enc.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}()
+	// Data after the end of the archive is part of the stream.
+	trailing := func() []byte {
+		var buf bytes.Buffer
+		enc, err := execapi.NewZstdWriter(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := enc.Write(make([]byte, 1<<20)); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return append(slices.Clone(three), buf.Bytes()...)
+	}()
+	for name, tc := range map[string]struct {
+		body  []byte
+		count int
+		limit int64
+		want  string // "" if the archive is good
+		files []string
+	}{
+		"at the limit":           {three, 3, 4096, "", []string{"d/1", "d/2", "d/3"}},
+		"too many announced":     {three, execapi.MaxListFiles + 1, limit, "more than the limit", []string{}},
+		"more than announced":    {three, 2, limit, "more files than the 2", []string{"d/1", "d/2"}},
+		"none announced":         {three, 0, limit, "more files than the 0", []string{}},
+		"file above the limit":   {large, 2, 1 << 20, "larger than 1048576 bytes", []string{"d/1"}},
+		"sparse file":            {sparseArchive(t, "d/s", 1<<20), 1, 1 << 20, "", []string{"d/s"}},
+		"large sparse file":      {sparseArchive(t, "d/s", 1<<20+1), 1, 1 << 20, "larger than 1048576 bytes", []string{}},
+		"stream above the limit": {three, 3, 2500, "larger than 2500 bytes", []string{"d/1", "d/2"}},
+		"data after the archive": {trailing, 3, 1 << 19, "larger than 524288 bytes", []string{"d/1", "d/2", "d/3"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			maxArchiveExtractBytes = tc.limit
+			archiveServer(t, "d", tc.count, tc.body)
+			code, stderr := pull("d")
+			if (code == 0) != (tc.want == "") || !strings.Contains(stderr, tc.want) {
+				t.Errorf("code=%d stderr=%s", code, stderr)
+			}
+			if got := localFiles(t, "."); !slices.Equal(got, tc.files) {
+				t.Errorf("files = %q, want %q", got, tc.files)
+			}
+		})
+	}
+}
+
+func TestOutputBelongsToTheExec(t *testing.T) {
+	var queries []string
+	stale := false
+	fileServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_, _ = io.Copy(io.Discard, r.Body)
+			_, _ = io.WriteString(w, `{"type":"exit","code":0,"exec_id":"e1"}`+"\n")
+			return
+		}
+		queries = append(queries, r.URL.RawQuery)
+		if stale {
+			w.Header().Set(execapi.HeaderStaleExec, "true")
+			http.Error(w, `{"error":"another command ran in this session since the exec finished"}`, http.StatusConflict)
+			return
+		}
+		fileInfo("content", 0o600).SetHeaders(w.Header())
+		_, _ = w.Write([]byte("content"))
+	})
+	run := func() (int, string) {
+		var out bytes.Buffer
+		code := runExec([]string{"--no-sync", "--output=f", "--", "true"}, &out, &out)
+		return code, out.String()
+	}
+	if code, out := run(); code != 0 {
+		t.Errorf("code=%d output=%s", code, out)
+	}
+	mustPull(t, "f")
+	if want := []string{"if_exec=e1&path=f", "path=f"}; !slices.Equal(queries, want) {
+		t.Errorf("queries = %q, want %q", queries, want)
+	}
+	if err := os.Remove("f"); err != nil {
+		t.Fatal(err)
+	}
+	stale, queries = true, nil
+	if code, out := run(); code != execapi.ExitInfra || !strings.Contains(out, "another command ran") || len(queries) != 1 {
+		t.Errorf("after another command: code=%d output=%s queries=%q", code, out, queries)
+	}
+	if got := localFiles(t, "."); len(got) != 0 {
+		t.Errorf("files = %q", got)
 	}
 }
 

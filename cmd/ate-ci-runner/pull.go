@@ -23,6 +23,10 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/execapi"
 )
 
+// maxArchiveExtractBytes limits the uncompressed size of an archive, because a small one could fill the local
+// disk. Tests change it.
+var maxArchiveExtractBytes int64 = 4 << 30
+
 // output is a file, a directory, or a glob in the remote workspace, and where it goes on this machine.
 type output struct {
 	remote string // clean and relative to the workspace
@@ -111,17 +115,20 @@ func (c *remoteClient) pull(ctx context.Context, local checkout, out output) err
 	}
 	switch {
 	case refused.directory:
-		return c.pullArchive(ctx, local, out, out.remote)
+		return c.pullArchive(ctx, local, out, out.remote, func(name string) bool { return execapi.IsBelow(out.remote, name) })
 	case refused.status == http.StatusNotFound && execapi.IsGlob(out.remote):
 		base, _ := execapi.SplitGlob(out.remote)
-		return c.pullArchive(ctx, local, out, base)
+		return c.pullArchive(ctx, local, out, base, func(name string) bool { return execapi.MatchGlob(out.remote, name) })
 	default:
 		return err
 	}
 }
 
-func (c *remoteClient) getFiles(ctx context.Context, session string, query url.Values) (*http.Response, error) {
-	return c.send(ctx, session, "/files?"+query.Encode(), "(wait for the other command)", func(url string) (*http.Request, error) {
+func (c *remoteClient) getFiles(ctx context.Context, local checkout, query url.Values) (*http.Response, error) {
+	if local.execID != "" {
+		query.Set(execapi.QueryIfExec, local.execID)
+	}
+	return c.send(ctx, local.session, "/files?"+query.Encode(), "(wait for the other command)", func(url string) (*http.Request, error) {
 		req, err := http.NewRequest(http.MethodGet, url, nil)
 		if err != nil {
 			return nil, err
@@ -133,7 +140,7 @@ func (c *remoteClient) getFiles(ctx context.Context, session string, query url.V
 }
 
 func (c *remoteClient) pullFile(ctx context.Context, local checkout, out output) error {
-	resp, err := c.getFiles(ctx, local.session, url.Values{"path": {out.remote}})
+	resp, err := c.getFiles(ctx, local, url.Values{"path": {out.remote}})
 	if err != nil {
 		return err
 	}
@@ -189,9 +196,9 @@ func openFileTarget(dir string, out output) (root *os.Root, name, shown string, 
 }
 
 // pullArchive copies all files of a directory or a glob. base is the directory that an explicit local path
-// stands for.
-func (c *remoteClient) pullArchive(ctx context.Context, local checkout, out output, base string) error {
-	resp, err := c.getFiles(ctx, local.session, url.Values{"path": {out.remote}, "format": {execapi.FormatTarZst}})
+// stands for, and requested reports whether the archive may have a file.
+func (c *remoteClient) pullArchive(ctx context.Context, local checkout, out output, base string, requested func(name string) bool) error {
+	resp, err := c.getFiles(ctx, local, url.Values{"path": {out.remote}, "format": {execapi.FormatTarZst}})
 	if err != nil {
 		return err
 	}
@@ -199,6 +206,9 @@ func (c *remoteClient) pullArchive(ctx context.Context, local checkout, out outp
 	want, err := strconv.Atoi(resp.Header.Get(execapi.HeaderFileCount))
 	if err != nil || want < 0 {
 		return fmt.Errorf("the response has no valid %s header", execapi.HeaderFileCount)
+	}
+	if want > execapi.MaxListFiles {
+		return fmt.Errorf("the server announced %d files, more than the limit of %d", want, execapi.MaxListFiles)
 	}
 	body := newIdleReader(ctx, resp.Body)
 	defer body.stop()
@@ -215,58 +225,82 @@ func (c *remoteClient) pullArchive(ctx context.Context, local checkout, out outp
 		return err
 	}
 	defer root.Close()
-	files, size, err := extractArchive(root, body, prefix)
+	size, err := extractArchive(root, body, prefix, want, requested)
 	if err != nil {
 		return err
 	}
-	if files != want {
-		return fmt.Errorf("the archive has %d files, but the server announced %d", files, want)
-	}
-	c.status("pulled %s to %s (%d files, %d bytes)", out.remote, shown, files, size)
+	c.status("pulled %s to %s (%d files, %d bytes)", out.remote, shown, want, size)
 	return nil
 }
 
-// extractArchive writes the regular files of a tar.zst archive below root, without the prefix of their
-// names. The commands of a session control the names, so it does not trust them.
-func extractArchive(root *os.Root, r io.Reader, prefix string) (files int, size int64, err error) {
+// extractArchive writes the want files of a tar.zst archive below root, without the prefix of their names, and
+// returns their size. The commands of a session control the archive, so it checks each entry before it writes
+// the file.
+func extractArchive(root *os.Root, r io.Reader, prefix string, want int, requested func(name string) bool) (size int64, err error) {
 	dec, err := execapi.NewZstdReader(r)
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	defer dec.Close()
-	tr := tar.NewReader(dec)
+	tooLarge := fmt.Errorf("the archive is larger than %d bytes; use a narrower path", maxArchiveExtractBytes)
+	// The limit covers the whole stream, also what the tar reader skips. One more byte shows that it was reached.
+	stream := &io.LimitedReader{R: dec, N: maxArchiveExtractBytes + 1}
+	readError := func(err error) error {
+		if stream.N <= 0 {
+			return tooLarge
+		}
+		return fmt.Errorf("read archive: %w", err)
+	}
+	tr := tar.NewReader(stream)
+	files := 0
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return files, size, fmt.Errorf("read archive: %w", err)
+			return size, readError(err)
+		}
+		if files == want {
+			return size, fmt.Errorf("the archive has more files than the %d that the server announced", want)
 		}
 		if hdr.Typeflag != tar.TypeReg {
-			return files, size, fmt.Errorf("the archive entry %q is not a regular file", hdr.Name)
+			return size, fmt.Errorf("the archive entry %q is not a regular file", hdr.Name)
 		}
 		if err := execapi.ValidateRelPath(hdr.Name); err != nil {
-			return files, size, fmt.Errorf("invalid archive entry: %w", err)
+			return size, fmt.Errorf("invalid archive entry: %w", err)
 		}
 		name := path.Clean(hdr.Name)
+		if !requested(name) {
+			return size, fmt.Errorf("the archive entry %q is outside the requested path", hdr.Name)
+		}
 		if prefix != "" && prefix != "." {
 			var ok bool
 			if name, ok = strings.CutPrefix(name, prefix+"/"); !ok {
-				return files, size, fmt.Errorf("the archive entry %q is not below %q", hdr.Name, prefix)
+				return size, fmt.Errorf("the archive entry %q is not below %q", hdr.Name, prefix)
 			}
 		}
+		// The size of a sparse file can be much larger than its part of the stream.
+		if hdr.Size > maxArchiveExtractBytes-size {
+			return size, tooLarge
+		}
 		if err := writeFile(root, name, fs.FileMode(hdr.Mode).Perm(), tr, hdr.Size, ""); err != nil {
-			return files, size, err
+			if stream.N <= 0 {
+				err = tooLarge
+			}
+			return size, err
 		}
 		files++
 		size += hdr.Size
 	}
 	// The tar reader stops before the end of the compressed stream, whose checksum covers all files.
-	if _, err := io.Copy(io.Discard, dec); err != nil {
-		return files, size, fmt.Errorf("read archive: %w", err)
+	if _, err := io.Copy(io.Discard, stream); err != nil || stream.N <= 0 {
+		return size, readError(err)
 	}
-	return files, size, nil
+	if files != want {
+		return size, fmt.Errorf("the archive has %d files, but the server announced %d", files, want)
+	}
+	return size, nil
 }
 
 // writeFile replaces name below root with size bytes of content. A failure leaves an old file as it is, and

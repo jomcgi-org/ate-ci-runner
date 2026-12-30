@@ -154,10 +154,10 @@ ate-ci-runner pull 'reports/**/*.xml'
 | Glob (`*`, `?`, `[...]`, `**` for any number of directories) | The same | The files go below this path, without the directories before the first pattern |
 
 - **Content:** `pull` checks the SHA-256 digest of a single file and the checksum of an archive, and replaces each local file in one step. It keeps the permission bits. An archive that fails midway can leave the files before the failure.
-- **Not copied:** `.git`, empty directories, and anything that is not a regular file. The limit is 10,000 files for each path.
+- **Not copied:** `.git`, empty directories, and anything that is not a regular file. The limits for each directory or glob are 10,000 files and 4 GiB.
 - **Symlinks in the sandbox:** `pull` follows them in the workspace and in the directories of `seedRefresh.allowFileRoots`. For `bazel-bin`, set it to the volume of the output base, such as `[/bazel-out]`. A path that leads elsewhere gets `403`.
 - **Local symlinks:** the default local path never passes through one. If `bazel-bin` is also a local symlink, give an explicit local path.
-- **One at a time:** a download and a command of the same session exclude each other. The second one waits 15 seconds, then fails.
+- **One at a time:** a download and a command of the same session exclude each other. The second one waits 15 seconds, then fails. `--output` also fails if another command ran in the session after its own.
 
 `pull` has the connection flags of `exec`: `--server`, `--session`, `--token`, `--token-file`, `--token-cmd`, `--auth-header`, `--header`, `--timeout` and `--quiet`. It exits with `0`, `2`, `124`, `125`, `130` or `143`. The agent in the seed image must support file reads.
 
@@ -304,6 +304,7 @@ With `remote.enabled`, the cold-queue gate counts sessions too (`tagRefresh.cold
 | `GET /v1/sessions/{id}/files?path=<path>` | One file. `X-File-Size`, `X-File-Sha256` and `X-File-Mode` describe it. The body is zstd-compressed if the client accepts that. A directory gets `400` with `X-File-Type: directory`. |
 | `GET /v1/sessions/{id}/files?path=<path>&format=tar.zst` | The files of a path or glob as an archive. `X-File-Count` is their number. |
 | `GET /v1/sessions/{id}/files/list?path=<path>` | Path, size and mode of the same files as JSON |
+| `&if_exec=<exec_id>` on the three requests above | `409` with `X-Stale-Exec: true` if another command ran since. `exec_id` is in the `exit` frame. |
 | `GET /v1/sessions`, `GET /v1/sessions/{id}` | Session state |
 | `DELETE /v1/sessions/{id}` | Deletes an idle session |
 

@@ -68,7 +68,7 @@ With `remote.enabled: true` or `provider.type: remote`, a client can run any com
 - **Egress:** `egress` applies to every session in the release, so avoid adding single-user credentials or broader cache write access than all session callers should share.
 - **Isolation:** sessions never become snapshots, and CI jobs never run inside them. Commands in the same session share a sandbox.
 - **Uploads:** they are size-limited. The agent writes only below the workspace, never through a symlink, and never into `.git`.
-- **Downloads:** the agent reads only regular files in the workspace and in `seedRefresh.allowFileRoots`. It resolves symlinks first, and refuses `.git` and every other target. This prevents accidents; it does not limit the caller, whose commands can read the whole sandbox. The CLI does not trust the sandbox: it refuses absolute paths, `..`, `.git`, links and local symlinks in what it receives. Treat the content of a file as output of untrusted code.
+- **Downloads:** the agent reads only regular files in the workspace and in `seedRefresh.allowFileRoots`. It opens these directories first, follows symlinks only inside them and between them, and refuses `.git` and every other target. A directory that a command replaces with a symlink is refused too. The allowlist prevents accidents; it does not limit the caller, whose commands can read the whole sandbox. The CLI does not trust the sandbox: it refuses files outside the requested path, absolute paths, `..`, `.git`, links and local symlinks in what it receives, and limits the number and the size of the files in an archive. Treat the content of a file as output of untrusted code.
 
 ### Authentication per user
 
