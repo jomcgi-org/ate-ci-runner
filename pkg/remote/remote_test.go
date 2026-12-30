@@ -57,6 +57,7 @@ type fakeRuntime struct {
 	// Hooks, called without the lock. A non-nil error fails the call.
 	onCreate  func()
 	onSuspend func(ctx context.Context) error
+	onStart   func(ctx context.Context) error // before the agent accepts the command
 	onStarted func(ctx context.Context) error // after the agent accepted the command
 	onPoll    func(ctx context.Context, wait time.Duration) (substrate.ExecLogsResponse, error)
 	onFetch   func(ctx context.Context, f fetch) error
@@ -206,6 +207,11 @@ func (f *fakeRuntime) StartExec(ctx context.Context, name, contentType string, b
 	req, err := execapi.ReadRequest(multipart.NewReader(body, params["boundary"]), dir)
 	if err != nil {
 		return "", err
+	}
+	if fn := hook(f, func() func(context.Context) error { return f.onStart }); fn != nil {
+		if err := fn(ctx); err != nil {
+			return "", err
+		}
 	}
 	if err := f.accept(name, req.Meta); err != nil {
 		return "", err

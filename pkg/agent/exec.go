@@ -37,7 +37,7 @@ type execRun struct {
 }
 
 // filesReadingReason refuses a process that could change files during a file request.
-const filesReadingReason = "a file is being read in this actor"
+const filesReadingReason = execapi.FileReadBusyMessage
 
 // busyReasonLocked says which process blocks a session now, or returns "".
 func (s *Server) busyReasonLocked() string {

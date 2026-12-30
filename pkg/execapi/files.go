@@ -30,6 +30,9 @@ const (
 
 	// HeaderStaleExec is "true" on the 409 response after a mismatch of QueryIfExec. A retry cannot help.
 	HeaderStaleExec = "X-Stale-Exec"
+
+	// FileReadBusyMessage is the agent 409 error when an active file read blocks another operation.
+	FileReadBusyMessage = "a file is being read in this actor"
 )
 
 // QueryIfExec is the query parameter of a file request that names an exec ID. The request then fails with

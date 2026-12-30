@@ -123,6 +123,8 @@ type Config struct {
 	shutdownTimeout    time.Duration // for requests to end by themselves
 	// fileChunkBytes is the part of a file that a download holds in memory.
 	fileChunkBytes int64
+	// agentBusyTimeout covers a file read that the agent has not ended yet, although its client is gone.
+	agentBusyTimeout time.Duration
 }
 
 // DefaultConfig returns the production defaults.
@@ -144,6 +146,7 @@ func DefaultConfig() Config {
 		resumeCapacityWait:  10 * time.Second,
 		shutdownTimeout:     12 * time.Second,
 		fileChunkBytes:      execapi.DefaultFileChunkBytes,
+		agentBusyTimeout:    5 * time.Second,
 	}
 }
 

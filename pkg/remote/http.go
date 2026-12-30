@@ -35,8 +35,6 @@ const (
 	minPollRetryWait = 250 * time.Millisecond
 	maxPollRetryWait = 2 * time.Second
 	maxControlBody   = 64 << 10
-	// agentBusyTimeout covers a file read that the agent has not ended yet, although its client is gone.
-	agentBusyTimeout = 5 * time.Second
 )
 
 // errOutcomeUnknown says that a command may have run, so only the user can decide to repeat it.
@@ -439,7 +437,7 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 		}
 		// The agent refused the request itself, so the actor is still good. Otherwise the actor
 		// is deleted, which also stops a command that it did start.
-		c.release(ctx, s, code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge)
+		c.release(ctx, s, code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge || isFileReadBusy(err))
 		return failed(err)
 	}
 	c.mu.Lock()
@@ -483,21 +481,35 @@ func exitFrame(code int, durationMS int64, errMsg string) execapi.Frame {
 	return execapi.Frame{Type: execapi.FrameExit, Code: &code, DurationMS: durationMS, Error: errMsg}
 }
 
-// startExec uploads the request. It ignores a disconnected client: without the exec ID there is
-// no way to cancel a command that the agent already started.
+// isFileReadBusy reports whether the agent explicitly refused to start a command because a file
+// read is still active in the actor.
+func isFileReadBusy(err error) bool {
+	var refused *substrate.HTTPStatusError
+	return errors.As(err, &refused) && refused.FromAgent &&
+		refused.StatusCode == http.StatusConflict && refused.Message == execapi.FileReadBusyMessage
+}
+
+// startExec uploads the request. Each single attempt ignores a disconnected client (without the
+// exec ID there is no way to cancel a command that the agent already started), but confirmed
+// file-read busy refusals stop retrying as soon as the caller disconnects.
 func (c *Controller) startExec(ctx context.Context, actor string, req execapi.Request) (string, error) {
-	ctx, cancel := c.detach(ctx, startExecTimeout)
-	defer cancel()
-	for busyUntil := time.Now().Add(agentBusyTimeout); ; {
-		execID, err := c.startExecOnce(ctx, actor, req)
-		// The agent did not start the command, so it is safe to repeat the request.
-		var refused *substrate.HTTPStatusError
-		busy := errors.As(err, &refused) && refused.FromAgent && refused.StatusCode == http.StatusConflict
-		if !busy || time.Now().After(busyUntil) {
+	busyWindow := c.cfg.agentBusyTimeout
+	if busyWindow <= 0 {
+		busyWindow = 5 * time.Second
+	}
+	for busyUntil := time.Now().Add(busyWindow); ; {
+		attemptCtx, cancel := c.detach(ctx, startExecTimeout)
+		execID, err := c.startExecOnce(attemptCtx, actor, req)
+		cancel()
+		// The agent did not start the command, so it is safe to repeat the request unless the
+		// caller already disconnected.
+		if !isFileReadBusy(err) || ctx.Err() != nil || time.Now().After(busyUntil) {
 			return execID, err
 		}
 		select {
 		case <-ctx.Done():
+			return execID, err
+		case <-c.stopping.Done():
 			return execID, err
 		case <-time.After(minPollRetryWait):
 		}

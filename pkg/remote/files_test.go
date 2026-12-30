@@ -18,6 +18,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -487,10 +488,79 @@ func TestExecWaitsForTheEndOfAFileRead(t *testing.T) {
 	h.exec("s", echo("1"))
 	h.rt.take()
 	h.rt.set(func() {
-		h.rt.startErrs = []error{agentRefusal(http.StatusConflict, "a file is being read in this actor")}
+		h.rt.startErrs = []error{agentRefusal(http.StatusConflict, execapi.FileReadBusyMessage)}
 	})
 	if frames := h.exec("s", echo("2")); *frames[len(frames)-1].Code != 0 {
 		t.Errorf("frames = %+v", frames)
+	}
+	h.wantCalls() // the session keeps its runner
+}
+
+func TestExecPersistentFileReadBusyPreservesSession(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.agentBusyTimeout = 20 * time.Millisecond })
+	h.exec("s", echo("1"))
+	h.rt.take()
+	h.rt.set(func() {
+		busy := agentRefusal(http.StatusConflict, execapi.FileReadBusyMessage)
+		h.rt.startErrs = []error{busy, busy, busy}
+	})
+	frames := h.exec("s", echo("2"))
+	last := frames[len(frames)-1]
+	if last.Code == nil || *last.Code != execapi.ExitInfra || !strings.Contains(last.Error, execapi.FileReadBusyMessage) {
+		t.Fatalf("frames = %+v, want infra error with busy message", frames)
+	}
+	// The runner was not deleted and stays usable once the file read ends.
+	h.wantCalls()
+	h.rt.set(func() { h.rt.startErrs = nil })
+	if frames := h.exec("s", echo("3")); *frames[len(frames)-1].Code != 0 {
+		t.Errorf("follow-up exec frames = %+v", frames)
+	}
+	h.wantCalls()
+}
+
+func TestExecStopsBusyRetryOnCallerCancel(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.agentBusyTimeout = 5 * time.Second })
+	h.exec("s", echo("1"))
+	h.rt.take()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var attempts atomic.Int32
+	h.rt.set(func() {
+		h.rt.onStart = func(context.Context) error {
+			attempts.Add(1)
+			cancel()
+			return agentRefusal(http.StatusConflict, execapi.FileReadBusyMessage)
+		}
+	})
+	body, err := execapi.NewBody(echo("2"), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.srv.URL+"/v1/sessions/s/exec", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", body.ContentType)
+	resp, _ := h.srv.Client().Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	// Wait for the server handler to release the session.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.c.mu.Lock()
+		s := h.c.sessions[sessionKey{id: "s"}]
+		ready := s != nil && s.state == StateRunning
+		h.c.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("start attempts after cancel = %d, want 1", got)
 	}
 	h.wantCalls() // the session keeps its runner
 }
