@@ -145,7 +145,8 @@ remote:
   # fewer runners than runners.max. The derived hpa and keda maximums add both, because sessions can
   # start while runners.max jobs run.
   max: 2
-  # Prefix of the session actors (default: "<substrate.actorPrefix>remote-").
+  # Prefix of the session actors (default: "<substrate.actorPrefix>remote-"). It must not continue
+  # substrate.actorPrefix with a hex digit (0-9, a-f), because CI runners have a hex suffix.
   actorPrefix: ""
   port: 8080
   host: ""
@@ -424,8 +425,9 @@ tagRefresh:
   # Egress of the maintenance actors, which runners never get, so that trusted maintenance can reach
   # writable caches without exposing them to PRs. An https git.url adds its host.
   egress:
-    # Also allow what the top-level egress allows. A rule or an extraPresets entry below replaces the
-    # inherited one for the same hostname and port, or the same name. false uses only this section.
+    # Also allow what the top-level egress allows. A rule below replaces the inherited one for the same
+    # hostname and port only, and an extraPresets entry the one with the same name. false uses only
+    # this section.
     inherit: true
     presets: []
     extraPresets: {}
@@ -572,6 +574,7 @@ networkPolicy:
   mode: none
   substrateNamespace: ate-system
   allowSubstrateApiIngress: true
+  # The selectors below take matchLabels and matchExpressions. {} for both selectors allows all clients.
   metricsIngress:
     namespaceSelector: {}
     podSelector: {}
@@ -603,6 +606,7 @@ networkPolicy:
       - ghcr.io
       - pkg-containers.githubusercontent.com
     seedBuilderDnsPatterns: []
+    # The host of the tagRefresh git URL is added automatically.
     tagRefreshDnsHostnames:
       - github.com
     tagRefreshDnsPatterns: []

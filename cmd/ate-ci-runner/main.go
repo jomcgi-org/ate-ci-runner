@@ -353,6 +353,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		MaxRunners:          *maxRunners,
 		RunnersPerWorker:    *runnersPerWorker,
 		ActorPrefix:         *actorPrefix,
+		ExcludeActorPrefix:  *excludePrefix,
 		SpawnTimeout:        *spawnTimeout,
 		MaxConcurrentSpawns: *maxSpawns,
 		DeleteOnShutdown:    *deleteOnShutdown,

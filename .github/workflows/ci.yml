@@ -141,6 +141,11 @@ jobs:
           for values in examples/*/values.yaml; do
             helm template ate-ci-runner charts/ate-ci-runner \
               --namespace ate-system -f "$values" > /dev/null
+            # The webhook flags of docs/providers.md.
+            helm template ate-ci-runner charts/ate-ci-runner \
+              --namespace ate-system -f "$values" \
+              --set provider.type=webhook,provider.existingSecret=webhook-runner-secret \
+              --set tagRefresh.git.url=https://github.com/example-org/hello.git > /dev/null
           done
           for script in examples/*/warm.sh; do
             test -x "$script"
@@ -694,6 +699,19 @@ jobs:
             --show-only templates/networkpolicy.yaml > /tmp/image-registry.yaml
           grep -A4 'toFQDNs' /tmp/image-registry.yaml | grep -qF 'registry.example.com'
           has 'port: "5000"' /tmp/image-registry.yaml
+          # The Kubernetes policy opens the ports of the registries, for the seed refresh only.
+          policy() { render --show-only templates/networkpolicy.yaml "$@"; }
+          doc() { awk -v name="$1" 'BEGIN{RS="---\n"} index($0, "\n  name: " name "\n")' "$2"; }
+          policy --set networkPolicy.mode=kubernetes > /tmp/image-ports.yaml
+          test "$(doc ate-ci-runner-refresh /tmp/image-ports.yaml | grep -c 'port: 443')" -eq 2
+          digest="sha256:$(printf '%064d' 1)"
+          policy --set networkPolicy.mode=kubernetes,seedRefresh.image=registry.example.com:5000/org/seed:main \
+            --set 'seedRefresh.imageVolumes[0].name=tools,seedRefresh.imageVolumes[0].mountPath=/tools,seedRefresh.imageVolumes[0].reference=tools.example.com:5001/tools:main' \
+            --set "seedRefresh.imageVolumes[1].name=data,seedRefresh.imageVolumes[1].mountPath=/data,seedRefresh.imageVolumes[1].reference=data.example.com:5002/data@${digest}" \
+            > /tmp/image-ports.yaml
+          doc ate-ci-runner-refresh /tmp/image-ports.yaml | grep -A12 'ipBlock:' > /tmp/image-ports-refresh.yaml
+          for port in 443 5000 5001; do has "- port: ${port}" /tmp/image-ports-refresh.yaml; done
+          test "$(grep -cE 'port: 500[0-9]' /tmp/image-ports.yaml)" -eq 2
 
           # /ws gets a volume with tagRefresh, unless the values opt out or already use the name or the path.
           dirs() { render "$@" --show-only templates/cronjob-refresh.yaml | grep -F -- --durable-dir= || true; }
@@ -714,6 +732,25 @@ jobs:
           render --set provider.github.registrationUrl=https://github.com/example \
             --set tagRefresh.git.url=https://git.example.com/repo.git > /tmp/git-url.yaml
           has '"--git-url=https://git.example.com/repo.git"' /tmp/git-url.yaml
+
+          # The tag-refresh pod polls that host itself, so its Cilium policy allows it for DNS and HTTPS.
+          git_policy() {
+            policy --set networkPolicy.mode=cilium "$@" > /tmp/git-policies.yaml
+            doc ate-ci-runner-tag-refresh /tmp/git-policies.yaml > /tmp/git-policy.yaml
+          }
+          git_policy --set provider.github.registrationUrl=https://ghe.example.com/example/repo
+          test "$(grep -cF 'matchName: "ghe.example.com"' /tmp/git-policy.yaml)" -eq 2
+          sed -n '/toFQDNs:/,$p' /tmp/git-policy.yaml > /tmp/git-policy-fqdn.yaml
+          has 'matchName: "ghe.example.com"' /tmp/git-policy-fqdn.yaml
+          has 'port: "443"' /tmp/git-policy-fqdn.yaml
+          git_policy --set tagRefresh.git.url=https://git.example.com:8443/repo.git
+          test "$(grep -cF 'matchName: "git.example.com"' /tmp/git-policy.yaml)" -eq 2
+          grep -A4 'toFQDNs:' /tmp/git-policy.yaml | grep -A3 'matchName: "git.example.com"' | grep -qF 'port: "8443"'
+          git_policy
+          test "$(grep -cF 'matchName: "github.com"' /tmp/git-policy.yaml)" -eq 2
+          # toFQDNs cannot match a host in the cluster.
+          git_policy --set tagRefresh.git.url=https://git.forge.svc/repo.git
+          lacks git.forge /tmp/git-policy.yaml
 
           # Maintenance actors get the runner egress too, unless inherit is off. Runners never get theirs.
           cat > /tmp/egress-values.yaml <<'EOF'
@@ -746,6 +783,53 @@ jobs:
           for f in inherit own; do lacks 'inherit:' "/tmp/egress-${f}.yaml"; done
           render -f /tmp/egress-values.yaml --show-only templates/configmap-egress.yaml > /tmp/egress-runner.yaml
           for s in maintenance cache-rw npm; do lacks "$s" /tmp/egress-runner.yaml; done
+
+          # An override replaces only its own hostname and port of an inherited rule.
+          cat > /tmp/egress-ports-values.yaml <<'EOF'
+          egress:
+            httpRules:
+              - {hostnames: [foo.example.svc, bar.example.svc], ports: [80, 8080]}
+            httpsRules:
+              - hostnames: [api.example.com]
+                ports: [443, 8443]
+                effects: {replaceHeaders: [{header: x-runner, credentialUri: runner}]}
+          tagRefresh:
+            egress:
+              httpRules:
+                - {hostnames: [foo.example.svc.cluster.local], ports: [80]}
+              httpsRules:
+                - {hostnames: [api.example.com]}
+          EOF
+          render -f /tmp/egress-ports-values.yaml --show-only templates/configmap-tag-refresh-egress.yaml \
+            | sed -n '/httpRules:/,$p' | sed 's/^    //' > /tmp/egress-ports.yaml
+          diff - /tmp/egress-ports.yaml <<'EOF'
+          httpRules:
+          - hostnames:
+            - foo.example.svc.cluster.local
+            ports:
+            - 80
+          - hostnames:
+            - bar.example.svc
+            ports:
+            - 80
+            - 8080
+          - hostnames:
+            - foo.example.svc
+            ports:
+            - 8080
+          httpsRules:
+          - hostnames:
+            - api.example.com
+          - effects:
+              replaceHeaders:
+              - credentialUri: runner
+                header: x-runner
+            hostnames:
+            - api.example.com
+            ports:
+            - 8443
+          presets: []
+          EOF
 
           # An autoscaler turns pod protection on, if this release has the pool. Explicit values win.
           keda=(--set keda.enabled=true --set keda.prometheus.serverAddress=http://prometheus.example:9090)
@@ -853,6 +937,32 @@ jobs:
             done
           done
           lacks 'kind: NetworkPolicy' /tmp/bundled-off.yaml
+
+          # Cilium gets the matchExpressions of both selectors. A selector never becomes empty.
+          for peer in remoteIngress metricsIngress; do
+            ns="networkPolicy.${peer}.namespaceSelector"
+            pod="networkPolicy.${peer}.podSelector"
+            expression() { echo "$1.matchExpressions[0].key=$2,$1.matchExpressions[0].operator=In,$1.matchExpressions[0].values[0]=$3"; }
+            render --set networkPolicy.mode=cilium --set "$(expression "$ns" team dev)" \
+              --show-only templates/networkpolicy.yaml > /tmp/peer-policy.yaml
+            doc ate-ci-runner-remote /tmp/peer-policy.yaml > /tmp/peer-remote.yaml
+            grep -A9 'fromEndpoints:' /tmp/peer-remote.yaml > /tmp/peer.yaml
+            sed 's/^        //' /tmp/peer.yaml | sed -n '2,8p' | diff - <(printf '%s\n' \
+              '-' '  matchExpressions:' '  - key: k8s:io.kubernetes.pod.namespace' '    operator: Exists' \
+              '  - key: k8s:io.cilium.k8s.namespace.labels.team' '    operator: In' '    values:')
+            has '  - dev' /tmp/peer.yaml
+            lacks matchLabels /tmp/peer.yaml
+            render --set networkPolicy.mode=cilium --set "$(expression "$pod" app client)" \
+              --set "${ns}.matchLabels.team=dev" --show-only templates/networkpolicy.yaml > /tmp/peer-policy.yaml
+            for s in 'key: app' 'k8s:io.cilium.k8s.namespace.labels.team: dev'; do has "$s" /tmp/peer-policy.yaml; done
+            for mode in kubernetes cilium; do
+              expect_fail "${ns}: unknown key matchLabel " --set "networkPolicy.mode=${mode}" --set "${ns}.matchLabel.team=dev"
+              expect_fail "${pod} needs matchLabels or matchExpressions" --set "networkPolicy.mode=${mode}" \
+                --set-json "${pod}={\"matchLabels\":{}}"
+              expect_fail 'each entry needs key and operator' --set "networkPolicy.mode=${mode}" \
+                --set "${ns}.matchExpressions[0].key=team"
+            done
+          done
           render --set networkPolicy.mode=cilium,remote.existingSecret= --show-only templates/networkpolicy.yaml \
             --set remote.auth.oidc.issuer=https://idp.example.com,remote.auth.oidc.audience=ate > /tmp/bundled-policy.yaml
           test "$(grep -c 'matchName: "idp.example.com"' /tmp/bundled-policy.yaml)" -eq 2
@@ -903,6 +1013,18 @@ jobs:
           expect_fail 'use either provider.type=remote or remote.enabled=true, not both' --set provider.type=remote
           expect_fail 'remote.existingSecret must not be' --set remote.existingSecret=github-app
           expect_fail 'remote.actorPrefix' --set remote.actorPrefix=ate-ci-runner-
+          # Generated CI runners are ci-<8 hex digits>, so a remote prefix must not match some of them.
+          for prefix in ci-a ci-0 ci-dead-; do
+            expect_fail 'generated CI runners have a hex suffix' --set "substrate.actorPrefix=ci-,remote.actorPrefix=${prefix}"
+          done
+          expect_fail 'must not be the start of it' --set substrate.actorPrefix=ci-,remote.actorPrefix=c
+          for prefix in ci-remote- sessions-; do
+            remote --set "substrate.actorPrefix=ci-,remote.actorPrefix=${prefix}" > /tmp/bundled-prefix.yaml
+            has "--actor-prefix=${prefix}" /tmp/bundled-prefix.yaml
+          done
+          expect_fail 'remote.port and metrics.port must differ' --set remote.port=9090
+          expect_fail 'provider.remote.port and metrics.port must differ' --set remote.enabled=false \
+            --set provider.type=remote,provider.remote.port=9090 --set tagRefresh.git.url=https://github.com/example/repo.git
           expect_fail 'mutually exclusive' "${oidc[@]}" --set remote.auth.identityHeader=X-User
           expect_fail 'at most 52 characters' --set remote.statefulSet=true \
             --set fullnameOverride=a-name-that-is-too-long-with-the-remote-suffix-1

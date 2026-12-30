@@ -147,7 +147,8 @@ true
 
 {{/*
 Egress config of the maintenance actors as YAML. The rules of tagRefresh.egress come first and
-replace an inherited rule for the same hostname and port, which can carry other credentials.
+replace an inherited rule for the same hostname and port, which can carry other credentials. The other
+hostnames and ports of the inherited rule stay.
 */}}
 {{- define "ate-ci-runner.tagRefreshEgressYaml" -}}
 {{- $own := .Values.tagRefresh.egress -}}
@@ -176,21 +177,26 @@ replace an inherited rule for the same hostname and port, which can carry other 
 {{- end -}}
 {{- end -}}
 {{- range $rule := default list (index $base $key) -}}
+{{- $ports := default $defaultPorts $rule.ports -}}
 {{- $hosts := list -}}
+{{- $split := list -}}
 {{- range $host := $rule.hostnames -}}
-{{- $keep := true -}}
-{{- range $port := default $defaultPorts $rule.ports -}}
-{{- if hasKey $replaced (printf "%s:%d" (lower $host | replace $domain ".svc") (int $port)) -}}
-{{- $keep = false -}}
+{{- $left := list -}}
+{{- range $port := $ports -}}
+{{- if not (hasKey $replaced (printf "%s:%d" (lower $host | replace $domain ".svc") (int $port))) -}}
+{{- $left = append $left $port -}}
 {{- end -}}
 {{- end -}}
-{{- if $keep -}}
+{{- if eq (len $left) (len $ports) -}}
 {{- $hosts = append $hosts $host -}}
+{{- else if $left -}}
+{{- $split = append $split (merge (dict "hostnames" (list $host) "ports" $left) (deepCopy $rule)) -}}
 {{- end -}}
 {{- end -}}
 {{- if $hosts -}}
 {{- $rules = append $rules (set (deepCopy $rule) "hostnames" $hosts) -}}
 {{- end -}}
+{{- $rules = concat $rules $split -}}
 {{- end -}}
 {{- $_ := set $out $key (uniq $rules) -}}
 {{- end -}}
@@ -231,22 +237,46 @@ replace an inherited rule for the same hostname and port, which can carry other 
 {{- end -}}
 
 {{/*
-Registry of the seed image as YAML (hosts, port), for network policies. Like the refresher, it takes
-the first path component as the registry only if that has a "." or ":".
+Registry of an image reference. Like the refresher, it takes the first path component as the registry
+only if that has a "." or ":".
 */}}
+{{- define "ate-ci-runner.imageRegistry" -}}
+{{- $parts := splitList "/" (toString . | trim) -}}
+{{- if and (gt (len $parts) 1) (regexMatch "[.:]" (first $parts)) -}}
+{{- first $parts -}}
+{{- else -}}
+docker.io
+{{- end -}}
+{{- end -}}
+
+{{/* Registry of the seed image as YAML (hosts, port), for network policies. */}}
 {{- define "ate-ci-runner.seedRegistry" -}}
 {{- $registry := .Values.seedRefresh.registryHost -}}
 {{- with .Values.seedRefresh.image -}}
-{{- $parts := splitList "/" (trim .) -}}
-{{- $registry = "docker.io" -}}
-{{- if and (gt (len $parts) 1) (regexMatch "[.:]" (first $parts)) -}}
-{{- $registry = first $parts -}}
-{{- end -}}
+{{- $registry = include "ate-ci-runner.imageRegistry" . -}}
 {{- end -}}
 {{- $port := regexFind ":[0-9]+$" $registry -}}
 {{- $host := trimSuffix $port $registry -}}
 {{- $hosts := has $host (list "docker.io" "index.docker.io") | ternary (list "index.docker.io" "auth.docker.io") (list $host) -}}
 {{- toYaml (dict "hosts" $hosts "port" (default "443" (trimPrefix ":" $port))) -}}
+{{- end -}}
+
+{{/*
+Ports of the registries that seedRefresh reads, as a YAML list that starts with 443. It does not look
+up image volumes with a digest.
+*/}}
+{{- define "ate-ci-runner.seedRegistryPorts" -}}
+{{- $ports := list 443 (include "ate-ci-runner.seedRegistry" . | fromYaml).port -}}
+{{- range .Values.seedRefresh.imageVolumes -}}
+{{- if not (contains "@" (toString .reference)) -}}
+{{- $ports = append $ports (include "ate-ci-runner.imageRegistry" .reference | regexFind ":[0-9]+$" | trimPrefix ":" | default "443") -}}
+{{- end -}}
+{{- end -}}
+{{- $unique := list -}}
+{{- range $ports -}}
+{{- $unique = append $unique (int .) -}}
+{{- end -}}
+{{- toYaml (uniq $unique) -}}
 {{- end -}}
 
 {{- define "ate-ci-runner.tagRefreshServiceAccountName" -}}
@@ -270,13 +300,17 @@ true
 {{/*
 Prefix of the session actors of the remote pod. Each controller deletes the unknown actors with its
 prefix. The default starts with the prefix of the CI runners, so the controller gets
---exclude-actor-prefix. The remote pod has no exclusion, so its prefix must not cover other actors.
+--exclude-actor-prefix. The remote pod has no exclusion, so its prefix must not cover other actors. CI
+runners are named <substrate.actorPrefix><8 hex digits>.
 */}}
 {{- define "ate-ci-runner.remoteActorPrefix" -}}
 {{- $ci := include "ate-ci-runner.actorPrefix" . -}}
 {{- $prefix := default (printf "%sremote-" $ci) .Values.remote.actorPrefix -}}
 {{- if hasPrefix $prefix $ci -}}
 {{- fail (printf "remote.actorPrefix (%s) must differ from substrate.actorPrefix (%s) and must not be the start of it" $prefix $ci) -}}
+{{- end -}}
+{{- if and (hasPrefix $ci $prefix) (regexMatch "^[0-9a-f]" (trimPrefix $ci $prefix)) -}}
+{{- fail (printf "remote.actorPrefix (%s) must not continue substrate.actorPrefix (%s) with a hex digit (0-9, a-f), because the names of generated CI runners have a hex suffix; use for example %sremote-" $prefix $ci $ci) -}}
 {{- end -}}
 {{- if and .Values.tagRefresh.enabled (hasPrefix $prefix .Values.tagRefresh.maintActorPrefix) -}}
 {{- fail (printf "remote.actorPrefix (%s) must not be the start of tagRefresh.maintActorPrefix (%s)" $prefix .Values.tagRefresh.maintActorPrefix) -}}
@@ -453,6 +487,30 @@ true
 {{- end -}}
 
 {{/*
+Host and port of an http or https URL as YAML, for network policies. Empty for other URLs. Pass
+(dict "ctx" . "url" <url>).
+  internal: true for a Service in the cluster
+  fqdn:     true if toFQDNs can match the host: not in the cluster, localhost, or an IP address
+*/}}
+{{- define "ate-ci-runner.urlAddress" -}}
+{{- $url := toString .url | trim -}}
+{{- if regexMatch "(?i)^https?://" $url -}}
+{{- $parsed := urlParse $url -}}
+{{- $address := lower $parsed.host -}}
+{{- $port := regexFind ":[0-9]+$" $address -}}
+{{- $host := trimSuffix $port $address -}}
+{{- $clusterDomain := default "cluster.local" .ctx.Values.substrate.clusterDomain -}}
+{{- $internal := or (hasSuffix ".svc" $host) (hasSuffix ".svc.cluster.local" $host) (hasSuffix (printf ".svc.%s" $clusterDomain) $host) -}}
+{{- toYaml (dict
+  "host" $host
+  "port" (default (eq (lower $parsed.scheme) "http" | ternary "80" "443") (trimPrefix ":" $port))
+  "internal" $internal
+  "fqdn" (not (or $internal (eq $host "localhost") (regexMatch "^([0-9.]+|\\[.*\\])$" $host)))
+) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Where the pod fetches the OIDC signing keys from, as YAML. Empty without OIDC. Pass
 (dict "ctx" . "pod" <pod>).
   host, port:   only for a host outside the cluster; toFQDNs cannot match one inside the cluster
@@ -463,21 +521,18 @@ Where the pod fetches the OIDC signing keys from, as YAML. Empty without OIDC. P
 {{- define "ate-ci-runner.oidcEgress" -}}
 {{- $oidc := default dict (.pod.config.auth).oidc -}}
 {{- if and (eq .pod.type "remote") $oidc.issuer -}}
-{{- $address := (urlParse (default $oidc.issuer $oidc.jwksUrl)).host | lower -}}
-{{- $port := regexFind ":[0-9]+$" $address -}}
-{{- $host := trimSuffix $port $address -}}
+{{- $address := include "ate-ci-runner.urlAddress" (dict "ctx" .ctx "url" (default $oidc.issuer $oidc.jwksUrl)) | fromYaml -}}
 {{- $clusterDomain := default "cluster.local" .ctx.Values.substrate.clusterDomain -}}
-{{- $internal := or (hasSuffix ".svc" $host) (hasSuffix ".svc.cluster.local" $host) (hasSuffix (printf ".svc.%s" $clusterDomain) $host) -}}
-{{- if not (or $internal (eq $host "localhost") (regexMatch "^([0-9.]+|\\[.*\\])$" $host)) -}}
-host: {{ $host | quote }}
-port: {{ default "443" (trimPrefix ":" $port) | quote }}
+{{- if $address.fqdn -}}
+host: {{ $address.host | quote }}
+port: {{ $address.port | quote }}
 {{- end }}
 {{- if $oidc.useSubstrateCA }}
 substrateIDP: true
-{{- if $internal }}
-clusterHost: {{ $host | quote }}
-{{- if hasSuffix ".svc" $host }}
-clusterFQDN: {{ printf "%s.%s" $host $clusterDomain | quote }}
+{{- if $address.internal }}
+clusterHost: {{ $address.host | quote }}
+{{- if hasSuffix ".svc" $address.host }}
+clusterFQDN: {{ printf "%s.%s" $address.host $clusterDomain | quote }}
 {{- end }}
 {{- end }}
 {{- end -}}

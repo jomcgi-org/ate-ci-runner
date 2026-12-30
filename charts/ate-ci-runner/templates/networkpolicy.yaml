@@ -111,8 +111,10 @@ spec:
             {{- toYaml . | nindent 12 }}
         {{- end }}
       ports:
-        - port: 443
+        {{- range include "ate-ci-runner.seedRegistryPorts" $ | fromYamlArray }}
+        - port: {{ int . }}
           protocol: TCP
+        {{- end }}
     {{- end }}
 {{- end }}
 {{- if .Values.tagRefresh.enabled }}
@@ -399,6 +401,20 @@ spec:
               protocol: TCP
 {{- end }}
 {{- if .Values.tagRefresh.enabled }}
+{{- $gitUrl := include "ate-ci-runner.tagRefreshGitUrl" . }}
+{{- $git := include "ate-ci-runner.urlAddress" (dict "ctx" . "url" $gitUrl) | fromYaml }}
+{{- /* The pod polls the git host itself. $hosts are on port 443. */}}
+{{- $hosts := default list .Values.networkPolicy.cilium.tagRefreshDnsHostnames }}
+{{- if .Values.tagRefresh.git.appSecret }}
+{{- $hosts = append $hosts "api.github.com" | uniq }}
+{{- end }}
+{{- $dnsHosts := $hosts }}
+{{- if $git.fqdn }}
+{{- $dnsHosts = append $hosts $git.host | uniq }}
+{{- if eq $git.port "443" }}
+{{- $hosts = $dnsHosts }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
@@ -425,11 +441,8 @@ spec:
             dns:
               - matchPattern: {{ printf "%s*" .Values.substrate.ateApiServerName | quote }}
               - matchPattern: {{ printf "%s*" .Values.substrate.routerServerName | quote }}
-              {{- range .Values.networkPolicy.cilium.tagRefreshDnsHostnames }}
+              {{- range $dnsHosts }}
               - matchName: {{ . | quote }}
-              {{- end }}
-              {{- if and .Values.tagRefresh.git.appSecret (not (has "api.github.com" .Values.networkPolicy.cilium.tagRefreshDnsHostnames)) }}
-              - matchName: "api.github.com"
               {{- end }}
               {{- range .Values.networkPolicy.cilium.tagRefreshDnsPatterns }}
               - matchPattern: {{ . | quote }}
@@ -452,12 +465,10 @@ spec:
               protocol: TCP
             - port: "8443"
               protocol: TCP
+    {{- if or $hosts .Values.networkPolicy.cilium.tagRefreshDnsPatterns }}
     - toFQDNs:
-        {{- range .Values.networkPolicy.cilium.tagRefreshDnsHostnames }}
+        {{- range $hosts }}
         - matchName: {{ . | quote }}
-        {{- end }}
-        {{- if and .Values.tagRefresh.git.appSecret (not (has "api.github.com" .Values.networkPolicy.cilium.tagRefreshDnsHostnames)) }}
-        - matchName: "api.github.com"
         {{- end }}
         {{- range .Values.networkPolicy.cilium.tagRefreshDnsPatterns }}
         - matchPattern: {{ . | quote }}
@@ -466,6 +477,15 @@ spec:
         - ports:
             - port: "443"
               protocol: TCP
+    {{- end }}
+    {{- if and $git.fqdn (ne $git.port "443") }}
+    - toFQDNs:
+        - matchName: {{ $git.host | quote }}
+      toPorts:
+        - ports:
+            - port: {{ $git.port | quote }}
+              protocol: TCP
+    {{- end }}
     {{- with .Values.networkPolicy.cilium.tagRefreshExtraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

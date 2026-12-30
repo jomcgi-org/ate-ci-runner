@@ -10,6 +10,9 @@ differ. Pass (dict "ctx" . "pod" <pod>).
 {{- $api := include "ate-ci-runner.httpAPI" $args | fromYaml -}}
 {{- $statefulSet := include "ate-ci-runner.statefulSet" $pod -}}
 {{- $kubeAPI := include "ate-ci-runner.needsKubeAPI" $args -}}
+{{- if and $api (eq (int $api.port) (int $ctx.Values.metrics.port)) -}}
+{{- fail (printf "%s.port and metrics.port must differ (both are %d)" $pod.path (int $api.port)) -}}
+{{- end -}}
 {{- with $ctx -}}
 apiVersion: apps/v1
 kind: {{ if $statefulSet }}StatefulSet{{ else }}Deployment{{ end }}

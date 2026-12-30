@@ -6,7 +6,13 @@ The [README](../README.md) compares the `github`, `webhook` and `remote` modes.
 
 Create a Secret named `webhook-runner-secret` with a `token` key (Bearer), an `hmac-secret` key (v1 HMAC), or both. Then choose where the seed image comes from:
 
-- **Stack example:** add `--set provider.type=webhook,provider.existingSecret=webhook-runner-secret` to the [install command](../README.md#run-a-stack-example).
+- **Stack example:** add these flags to the [install command](../README.md#run-a-stack-example). Only the `github` provider can infer `tagRefresh.git.url`, so set it to your repository:
+
+  ```bash
+  --set provider.type=webhook,provider.existingSecret=webhook-runner-secret \
+  --set tagRefresh.git.url=https://github.com/example-org/hello.git
+  ```
+
 - **Seed built in the cluster:** [examples/webhook-values.yaml](../examples/webhook-values.yaml) builds a Bazel seed with `seedBuilder`. First replace its `my-org` base image, Git URL and image repositories, and create `registry-push-secret` with registry push credentials.
 
 [Authenticate](../SECURITY.md#webhook-provider-authentication--tls) a `POST /v1/jobs` request. This body tests the Rust snapshot at its warmed revision:
@@ -57,7 +63,7 @@ kubectl -n ate-system port-forward deploy/ate-ci-runner-remote 8080:8080
 - **Settings:** `remote` has the settings of `provider.remote`. The pod uses the `egress`, `substrate`, `workerPool`, `runners` and ServiceAccount settings of the release.
 - **Credentials:** the pod mounts only `remote.existingSecret`, never `provider.existingSecret`. The chart fails if both name the same Secret, or if there is no Secret, `auth.oidc.issuer` or `allowUnauthenticated`.
 - **Capacity:** `remote.max` limits the sessions that hold a worker. For each of them, the CI controller starts one runner fewer than `runners.max`.
-- **Actor prefix:** sessions use `<substrate.actorPrefix>remote-`, and the CI controller leaves these actors alone.
+- **Actor prefix:** sessions use `<substrate.actorPrefix>remote-`, and the CI controller leaves these actors alone. A custom `remote.actorPrefix` must not continue `substrate.actorPrefix` with a hex digit (`0-9`, `a-f`), because CI runners have a hex suffix.
 - **Loopback:** `remote.host=127.0.0.1` disables the Service, so clients connect over port-forward at `http://127.0.0.1:8080`.
 
 To let RBAC for `pods/portforward` name the pod in `resourceNames`, set `remote.statefulSet: true`. The pod is then always `<fullname>-remote-0`:
