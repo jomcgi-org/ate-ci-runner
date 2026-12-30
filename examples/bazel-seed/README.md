@@ -33,6 +33,18 @@ printf 'FROM scratch\nCOPY . /\n' |
 - **JVM memory:** each snapshot keeps the server of the one before, so its RSS only grows. The script limits the heap and restarts the server above about 3.5 GB.
 - **`tagRefresh.rebaseSchedule`:** starts a new chain at a quiet time, which removes all other leftovers.
 
+## Thin remote workspaces (`cas-pull`)
+
+With `--remote_download_outputs=minimal`, the outputs of a remote build stay in the remote cache, and the sandbox does not store them. [cas-pull](cas-pull/README.md) reads the build event file of an [`ate-ci-runner exec`](../../docs/providers.md#run-a-command) build and downloads the outputs from the cache to your machine:
+
+```bash
+ate-ci-runner exec --output .bep.json -- \
+  bazel build --remote_download_outputs=minimal --build_event_json_file=.bep.json //app &&
+  cas-pull --bep .bep.json --cas grpc://nativelink.example.com:50051
+```
+
+It skips files that did not change, and uses `ate-ci-runner pull` for outputs that are only in the sandbox.
+
 ## Three-layer seed image
 
 [build-seed.sh](build-seed.sh) builds a warm Bazel seed image in three layers, with `docker build` and `crane append`. It rebuilds a layer only when that layer's inputs change:
