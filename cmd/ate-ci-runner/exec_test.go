@@ -616,6 +616,65 @@ func TestExecTokenFromPipe(t *testing.T) {
 	}
 }
 
+// Kubelet rotates projected ServiceAccount tokens by swapping the ..data symlink atomically.
+func TestExecTokenFileProjectedSymlinkSwap(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_FILE", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
+		t.Setenv(name, "")
+	}
+	dir := t.TempDir()
+	write(t, dir, "..v1/token", "projected-1\n")
+	write(t, dir, "..v2/token", "projected-2\n")
+	if err := os.Symlink("..v1", filepath.Join(dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(dir, "token")
+	if err := os.Symlink("..data/token", tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if len(got) == 1 {
+			tmpLink := filepath.Join(dir, "..data_tmp")
+			if err := os.Symlink("..v2", tmpLink); err != nil {
+				t.Error(err)
+			} else if err := os.Rename(tmpLink, filepath.Join(dir, "..data")); err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		zero := 0
+		_ = json.NewEncoder(w).Encode(execapi.Frame{Type: execapi.FrameExit, Code: &zero})
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := runExec([]string{"--server=" + srv.URL, "--token-file=" + tokenPath, "--no-sync", "--", "true"}, &stdout, &stderr)
+	if code != 0 || !slices.Equal(got, []string{"projected-1", "projected-2"}) {
+		t.Errorf("code=%d tokens=%q stderr=%s", code, got, stderr.String())
+	}
+}
+
+func TestExecRedactsReflectedTokenInError(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_FILE", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
+		t.Setenv(name, "")
+	}
+	const secret = "super-secret-bearer-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("proxy rejected header: Bearer " + secret))
+	}))
+	defer srv.Close()
+	var stdout, stderr bytes.Buffer
+	code := runExec([]string{"--server=" + srv.URL, "--token=" + secret, "--no-sync", "--", "true"}, &stdout, &stderr)
+	if code != execapi.ExitInfra || strings.Contains(stderr.String(), secret) || !strings.Contains(stderr.String(), "[redacted]") {
+		t.Errorf("code=%d stderr=%s", code, stderr.String())
+	}
+}
+
 // cancelWriter cancels a context after the first bytes.
 type cancelWriter struct {
 	cancel context.CancelFunc

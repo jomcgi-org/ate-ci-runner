@@ -105,28 +105,33 @@ func isToken(s string) bool {
 	return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
 }
 
-// readTokenFile returns the token in a file. Its errors never show the content.
-func readTokenFile(path string) (string, error) {
+// readTokenFile returns the token in a file and whether the opened descriptor is a regular file.
+// Its errors never show the content.
+func readTokenFile(path string) (string, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("read the token file: %w", err)
+		return "", false, fmt.Errorf("read the token file: %w", err)
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", false, fmt.Errorf("stat the token file: %w", err)
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxTokenFile+1))
 	if err != nil {
-		return "", fmt.Errorf("read the token file: %w", err)
+		return "", false, fmt.Errorf("read the token file: %w", err)
 	}
 	if len(raw) > maxTokenFile {
-		return "", fmt.Errorf("the token file %s is larger than %d bytes", path, maxTokenFile)
+		return "", false, fmt.Errorf("the token file %s is larger than %d bytes", path, maxTokenFile)
 	}
 	token := strings.TrimSpace(string(raw))
 	switch {
 	case token == "":
-		return "", fmt.Errorf("the token file %s is empty", path)
+		return "", false, fmt.Errorf("the token file %s is empty", path)
 	case !isToken(token):
-		return "", fmt.Errorf("the token file %s must hold one token and nothing else", path)
+		return "", false, fmt.Errorf("the token file %s must hold one token and nothing else", path)
 	}
-	return token, nil
+	return token, info.Mode().IsRegular(), nil
 }
 
 func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
@@ -186,12 +191,12 @@ func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
 		}
 	}
 	if opts.tokenFile != "" {
-		token, err := readTokenFile(opts.tokenFile)
+		token, regular, err := readTokenFile(opts.tokenFile)
 		if err != nil {
 			return opts, err
 		}
 		// A pipe, such as the <(command) of a shell, has its content only once.
-		if info, err := os.Stat(opts.tokenFile); err == nil && !info.Mode().IsRegular() {
+		if !regular {
 			opts.token, opts.tokenFile = token, ""
 		}
 	}
@@ -369,7 +374,7 @@ func (c *execClient) tokenFileChanged(sent string) bool {
 	if c.opts.tokenFile == "" {
 		return false
 	}
-	token, err := readTokenFile(c.opts.tokenFile)
+	token, _, err := readTokenFile(c.opts.tokenFile)
 	return err == nil && token != sent
 }
 
@@ -383,7 +388,7 @@ func (c *execClient) start(ctx context.Context, session string, meta execapi.Met
 	for {
 		if c.opts.tokenFile != "" {
 			var err error
-			if token, err = readTokenFile(c.opts.tokenFile); err != nil {
+			if token, _, err = readTokenFile(c.opts.tokenFile); err != nil {
 				return nil, err
 			}
 		} else if token == "" && c.opts.tokenCmd != "" {
@@ -400,7 +405,7 @@ func (c *execClient) start(ctx context.Context, session string, meta execapi.Met
 		if resp.StatusCode == http.StatusOK {
 			return resp, nil
 		}
-		msg := errorMessage(resp)
+		msg := redactSecret(errorMessage(resp), token)
 		wait := time.Second
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
@@ -457,6 +462,14 @@ func (c *execClient) post(ctx context.Context, endpoint, token string, meta exec
 		req.Header.Set(c.opts.authHeader, "Bearer "+token)
 	}
 	return c.http.Do(req)
+}
+
+// redactSecret masks any occurrence of secret that a server or proxy reflected in an error body.
+func redactSecret(msg, secret string) string {
+	if secret == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, secret, "[redacted]")
 }
 
 // errorMessage reads the JSON error of the API, or the text of a proxy in front of it.

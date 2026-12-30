@@ -13,9 +13,10 @@
 #     ecr:GetAuthorizationToken, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer
 #   Both, for the repositories of a pull-through cache, also:
 #     ecr:BatchImportUpstreamImage, ecr:CreateRepository, ecr:TagResource
-#   seedBuilder, if it pushes to ECR, the permissions above for its base image, and for its target:
-#     ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart,
-#     ecr:CompleteLayerUpload, ecr:PutImage
+#   seedBuilder, if it pushes to ECR: the pull permissions above for its base image, and for both
+#   targetRepo and cacheRepo (by default <targetRepo>-cache):
+#     ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability,
+#     ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage
 #
 # - atelet pulls with its own identity: the node role, or the role of its pod. The login below and the
 #   role of seedRefresh do not cover it.
@@ -27,7 +28,11 @@
 # - ECR checks upstream for a new image only if the last check is over 24 hours old, so a moving tag can
 #   lag by a day. Use a digest for an exact version.
 #
-# seedBuilder takes the same init container; see examples/generated-bazel-values.yaml.
+# Warning for seedBuilder: EKS Pod Identity and IRSA apply to every container in a pod, including
+# the `warm` initContainer that runs repository code (see SECURITY.md). Do not bind a push role to
+# the seedBuilder ServiceAccount unless `warm` is excluded from credential injection (for IRSA,
+# `eks.amazonaws.com/skip-containers: checkout,warm,publish` in seedBuilder.podAnnotations), or use
+# seedBuilder.registryPushSecret instead.
 
 provider:
   existingSecret: ci-runners-github-app
@@ -73,8 +78,13 @@ seedRefresh:
         umask 077
         REG="123456789012.dkr.ecr.us-west-2.amazonaws.com"
         PASS="$(aws ecr get-login-password --region us-west-2)"
-        AUTH="$(printf 'AWS:%s' "${PASS}" | base64 | tr -d '\n')"
-        printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${REG}" "${AUTH}" > /var/run/registry/.dockerconfigjson
+        # Remove any STS cache that IRSA writes under HOME before refresh starts.
+        rm -rf /var/run/registry/.aws
+        B64="$(printf 'AWS:%s' "${PASS}" | base64)"
+        AUTH="$(printf '%s' "${B64}" | tr -d '\n')"
+        [ -n "${AUTH}" ]
+        printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${REG}" "${AUTH}" > /var/run/registry/.dockerconfigjson.tmp
+        mv /var/run/registry/.dockerconfigjson.tmp /var/run/registry/.dockerconfigjson
     resources:
       requests:
         cpu: 50m
@@ -92,8 +102,9 @@ tagRefresh:
   enabled: true
 
 # With networkPolicy.mode, the ecr-auth container needs more egress than the chart allows. Policies add
-# up, so apply one of your own next to the chart's. In `kubernetes` mode, only the Pod Identity agent
-# (port 80 of the node) is missing, and IRSA needs nothing:
+# up, so apply one of your own next to the chart's. In `kubernetes` mode with the default IPv4
+# egressHttpsCIDRs (0.0.0.0/0), only the Pod Identity agent (port 80 of the node) is missing, and IRSA
+# needs nothing (with narrower CIDRs, also allow the AWS API endpoints):
 #
 #   apiVersion: networking.k8s.io/v1
 #   kind: NetworkPolicy
