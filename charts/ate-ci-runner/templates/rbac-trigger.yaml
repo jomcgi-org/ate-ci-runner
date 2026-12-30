@@ -36,6 +36,6 @@ roleRef:
   name: {{ include "ate-ci-runner.fullname" . }}-refresh-trigger
 subjects:
   - kind: ServiceAccount
-    name: {{ include "ate-ci-runner.serviceAccountName" . }}
+    name: {{ if .Values.trigger.standalone }}{{ include "ate-ci-runner.triggerName" . }}{{ else }}{{ include "ate-ci-runner.serviceAccountName" . }}{{ end }}
     namespace: {{ .Release.Namespace }}
 {{- end }}

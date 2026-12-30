@@ -255,7 +255,7 @@ jobs:
             > /tmp/long-name.yaml
           awk '/^kind: CronJob/{f=1} f && /^  name:/{if (length($2) > 52) {print "CronJob name too long:", $2; exit 1}; f=0}' /tmp/long-name.yaml
 
-      - name: Verify opt-in image volumes, warmEnv, rebaseSchedule, coldQueue, and trigger rendering
+      - name: Verify opt-in image volumes, warm commands, rebaseSchedule, coldQueue, and trigger rendering
         run: |
           set -euo pipefail
           render() {
@@ -275,7 +275,7 @@ jobs:
 
           # Everything is off by default.
           render > /tmp/off.yaml
-          for s in --image-volume= AGENT_WARM_ENV AGENT_SANITIZE_ENV skip-when-busy --rebase- --trigger- refresh-trigger k8s-api-token; do
+          for s in --image-volume= AGENT_WARM_ENV AGENT_SANITIZE_ENV AGENT_WARM_CMD AGENT_WARM_GIT skip-when-busy --rebase- --trigger- refresh-trigger k8s-api-token 'kind: StatefulSet'; do
             lacks "$s" /tmp/off.yaml
           done
 
@@ -296,6 +296,17 @@ jobs:
           has '--env=AGENT_SANITIZE_ENV=true' /tmp/warm-env.yaml
           has '"--command=/usr/local/bin/ate-ci-runner,agent,--workspace=/ws,--warm-cmd=/usr/local/bin/warm.sh"' /tmp/warm-env.yaml
           expect_fail 'must be a string' --set seedRefresh.warmEnv.CGO_ENABLED=0
+
+          render --set-string 'seedRefresh.warmCmd=./scripts/warm.sh --all\, "quoted"' \
+            --set seedRefresh.warmGitSync=true > /tmp/warm-sync.yaml
+          has '"--env=AGENT_WARM_CMD=./scripts/warm.sh --all, \"quoted\""' /tmp/warm-sync.yaml
+          has '--env=AGENT_WARM_GIT_SYNC=true' /tmp/warm-sync.yaml
+          render --set seedRefresh.warmGitSync=true > /tmp/warm-sync-only.yaml
+          lacks AGENT_WARM_CMD /tmp/warm-sync-only.yaml
+          expect_fail 'set only one of seedRefresh.warmCmd' \
+            --set seedRefresh.warmCmd=a --set seedRefresh.containerEnv.AGENT_WARM_CMD=b
+          expect_fail 'set only one of seedRefresh.warmGitSync' \
+            --set seedRefresh.warmGitSync=true --set-string seedRefresh.containerEnv.AGENT_WARM_GIT_SYNC=false
 
           render --set-string 'tagRefresh.rebaseSchedule=0 3 * * 0' > /tmp/rebase.yaml
           has '"--rebase-schedule=0 3 * * 0"' /tmp/rebase.yaml
@@ -350,6 +361,68 @@ jobs:
           expect_fail 'already used by' --set trigger.enabled=true --set provider.type=webhook
           expect_fail 'already used by' --set trigger.enabled=true --set provider.type=remote
 
+          # A standalone trigger has its own pod and identity, and the controller loses that access.
+          standalone=(--set trigger.enabled=true --set trigger.standalone=true)
+          expect_fail 'requires tagRefresh.enabled or seedRefresh.enabled' \
+            "${standalone[@]}" --set tagRefresh.enabled=false --set seedRefresh.enabled=false
+          expect_fail 'must not match the standalone trigger ServiceAccount name' \
+            "${standalone[@]}" --set serviceAccount.name=ate-ci-runner-trigger
+          render --set trigger.standalone=true | diff /tmp/off.yaml -
+          part() { local file="$1"; shift; render "${standalone[@]}" --show-only "templates/${file}.yaml" "$@"; }
+          for provider in github webhook remote; do
+            for mode in none kubernetes cilium; do
+              args=(--set "provider.type=${provider}" --set "networkPolicy.mode=${mode}")
+              part statefulset-trigger "${args[@]}" > /tmp/alone.yaml
+              for s in 'kind: StatefulSet' 'name: ate-ci-runner-trigger' 'serviceName: ate-ci-runner-trigger' \
+                'serviceAccountName: ate-ci-runner-trigger' 'clusterIP: None' 'podManagementPolicy: Parallel' \
+                --addr=127.0.0.1:8080 --namespace=ate-system --tag-refresh-cronjob=ate-ci-runner-tag-refresh \
+                --seed-refresh-cronjob=ate-ci-runner-refresh '- /ko-app/ate-ci-runner' '- --check' \
+                'runAsNonRoot: true' 'readOnlyRootFilesystem: true' 'type: RuntimeDefault'; do
+                has "$s" /tmp/alone.yaml
+              done
+              # The Kubernetes API token is the only credential and the only volume.
+              test "$(grep -c 'mountPath:' /tmp/alone.yaml)" -eq 1
+              has 'mountPath: /var/run/k8s' /tmp/alone.yaml
+              for s in secretName audience: podCertificate clusterTrustBundle 'ports:'; do
+                lacks "$s" /tmp/alone.yaml
+              done
+              test "$(grep -c 'automountServiceAccountToken: false' /tmp/alone.yaml)" -eq 2
+
+              part deployment "${args[@]}" > /tmp/alone-controller.yaml
+              has 'kind: Deployment' /tmp/alone-controller.yaml
+              for s in --trigger- --k8s- k8s-api-token; do lacks "$s" /tmp/alone-controller.yaml; done
+              part rbac-trigger "${args[@]}" | sed -n '/^subjects:/,$p' > /tmp/alone-subjects.yaml
+              has 'name: ate-ci-runner-trigger' /tmp/alone-subjects.yaml
+              test "$(grep -c 'kind: ServiceAccount' /tmp/alone-subjects.yaml)" -eq 1
+
+              if [ "$mode" != none ]; then
+                part networkpolicy "${args[@]}" > /tmp/alone-policy.yaml
+                awk 'BEGIN{RS="---\n"} /\n  name: ate-ci-runner-trigger\n/' /tmp/alone-policy.yaml > /tmp/alone-trigger-policy.yaml
+                has 'app.kubernetes.io/component: trigger' /tmp/alone-trigger-policy.yaml
+                has 6443 /tmp/alone-trigger-policy.yaml
+                for s in 8080 9090 '"53"' 'port: 53' ate-api-server toFQDNs; do lacks "$s" /tmp/alone-trigger-policy.yaml; done
+              fi
+              # An empty Cilium rule list would not deny ingress; an empty Kubernetes rule would allow it all.
+              if [ "$mode" = kubernetes ]; then
+                has 'ingress: []' /tmp/alone-trigger-policy.yaml
+              elif [ "$mode" = cilium ]; then
+                grep -A1 '^  ingress:$' /tmp/alone-trigger-policy.yaml | grep -qxF '    - {}'
+                # Only the trigger reaches the Kubernetes API.
+                test "$(grep -c -- '- kube-apiserver' /tmp/alone-policy.yaml)" -eq 1
+                has '- kube-apiserver' /tmp/alone-trigger-policy.yaml
+                lacks kubernetes.default.svc /tmp/alone-policy.yaml
+              fi
+            done
+          done
+          # protectBusyPods still gives the controller its own access.
+          part deployment --set workerPool.protectBusyPods=true > /tmp/alone-protect.yaml
+          has k8s-api-token /tmp/alone-protect.yaml
+          lacks --trigger- /tmp/alone-protect.yaml
+          # StatefulSet names must stay at or below 52 characters.
+          helm template very-long-org-and-repo-release-name-for-ci-testing charts/ate-ci-runner \
+            -f examples/incremental-tags-values.yaml "${standalone[@]}" > /tmp/alone-long.yaml
+          awk '/^kind: StatefulSet/{f=1; n++} f && /^  name:/{if (length($2) > 52) {print "StatefulSet name too long:", $2; exit 1}; f=0} END{if (n != 1) exit 1}' /tmp/alone-long.yaml
+
       - name: Verify remote provider rendering
         run: |
           set -euo pipefail
@@ -396,6 +469,32 @@ jobs:
           if grep -qx 'kind: Service' /tmp/remote-loopback.yaml; then
             echo 'A loopback listener must not have a Service' >&2; exit 1
           fi
+
+          # A StatefulSet gives the pod a fixed name and always has a dedicated headless governing Service.
+          for host in "" 127.0.0.1; do
+            sts=(--set provider.remote.statefulSet=true --set "provider.remote.host=${host}")
+            render "${sts[@]}" --show-only templates/deployment.yaml > /tmp/remote-sts.yaml
+            for s in 'kind: StatefulSet' 'serviceName: ate-ci-remote-ate-ci-runner-headless' 'podManagementPolicy: Parallel' \
+              'type: RollingUpdate' "--remote-addr=${host}:8080"; do
+              has "$s" /tmp/remote-sts.yaml
+            done
+            for s in 'kind: Deployment' '  strategy:' 'type: Recreate'; do lacks "$s" /tmp/remote-sts.yaml; done
+            render "${sts[@]}" --show-only templates/service.yaml > "/tmp/remote-sts-service-${host:-any}.yaml"
+            has 'name: ate-ci-remote-ate-ci-runner-headless' "/tmp/remote-sts-service-${host:-any}.yaml"
+            has 'clusterIP: None' "/tmp/remote-sts-service-${host:-any}.yaml"
+          done
+          has 'targetPort: remote' /tmp/remote-sts-service-any.yaml
+          lacks 'ports:' /tmp/remote-sts-service-127.0.0.1.yaml
+          # Adding a metrics Service creates the ClusterIP Service without mutating the headless governing Service.
+          render --set provider.remote.host=127.0.0.1,provider.remote.statefulSet=true,metrics.service.enabled=true \
+            --show-only templates/service.yaml > /tmp/remote-sts-metrics.yaml
+          has 'name: ate-ci-remote-ate-ci-runner-headless' /tmp/remote-sts-metrics.yaml
+          has 'clusterIP: None' /tmp/remote-sts-metrics.yaml
+          has 'targetPort: metrics' /tmp/remote-sts-metrics.yaml
+          lacks 'targetPort: remote' /tmp/remote-sts-metrics.yaml
+          # Only the remote provider uses the setting.
+          render --set provider.type=webhook,provider.remote.statefulSet=true > /tmp/webhook-sts.yaml
+          lacks 'kind: StatefulSet' /tmp/webhook-sts.yaml
 
           # Authentication per user is off by default.
           for s in --remote-identity-header --remote-oidc --remote-allowed --remote-admin per-user oidc-ca; do
@@ -493,6 +592,8 @@ jobs:
             "${substrate[@]}" --set provider.remote.auth.oidc.caConfigMap=idp-ca
           expect_fail 'useSubstrateCA requires provider.remote.auth.oidc.issuer' \
             --set provider.remote.auth.oidc.useSubstrateCA=true
+          expect_fail 'at most 52 characters' --set provider.remote.statefulSet=true \
+            --set fullnameOverride=a-release-name-that-is-too-long-for-a-statefulset-pod
           expect_fail 'mutually exclusive' "${oidc[@]}" "${header[@]}"
           expect_fail 'requires provider.remote.auth.oidc.audience' "${oidc[@]}" --set provider.remote.auth.oidc.audience=
           expect_fail 'must be a string' "${oidc[@]}" --set provider.remote.auth.oidc.audience=123456

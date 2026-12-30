@@ -45,9 +45,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -1020,13 +1022,48 @@ func chainOriginTime(readyDesc []*ateapi.Tag, prefix string) time.Time {
 	return origin
 }
 
+// warmEnv returns the variables of POST /warm: ExtraEnv, and REPO_URL from GitURL unless ExtraEnv
+// sets it.
+func (r *Reconciler) warmEnv() map[string]string {
+	env := make(map[string]string, len(r.cfg.ExtraEnv)+1)
+	maps.Copy(env, r.cfg.ExtraEnv)
+	if _, ok := env["REPO_URL"]; !ok && r.cfg.GitURL != "" {
+		if clean := withoutUserinfo(r.cfg.GitURL); clean != "" {
+			env["REPO_URL"] = clean
+		}
+	}
+	return env
+}
+
+// withoutUserinfo removes credentials from a URL, because every fork of the snapshot can read
+// what the maintenance actor receives. It fails closed (returns empty) on malformed URLs or
+// schemeless user@host specs so credentials can never leak into snapshots.
+func withoutUserinfo(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	if u.Host == "" && strings.Contains(trimmed, "@") {
+		return ""
+	}
+	if u.User == nil {
+		return trimmed
+	}
+	u.User = nil
+	return u.String()
+}
+
 func (r *Reconciler) invokeWarm(ctx context.Context, actorName, rev string) error {
 	payload, err := json.Marshal(struct {
 		Revision string            `json:"revision"`
 		Env      map[string]string `json:"env,omitempty"`
 	}{
 		Revision: rev,
-		Env:      r.cfg.ExtraEnv,
+		Env:      r.warmEnv(),
 	})
 	if err != nil {
 		return err

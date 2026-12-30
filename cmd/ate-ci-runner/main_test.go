@@ -76,6 +76,34 @@ func TestParseAgentConfigDefaultsAndRejections(t *testing.T) {
 	}
 }
 
+func TestParseAgentConfigWarmGitSync(t *testing.T) {
+	t.Setenv("AGENT_WARM_GIT_SYNC", "")
+	t.Setenv("AGENT_WARM_GIT_DEPTH", "")
+	cfg, err := parseAgentConfig(nil)
+	if err != nil || cfg.WarmGitSync || cfg.WarmGitDepth != 50 {
+		t.Fatalf("defaults: sync=%v depth=%d err=%v", cfg.WarmGitSync, cfg.WarmGitDepth, err)
+	}
+	t.Setenv("AGENT_WARM_GIT_SYNC", "true")
+	t.Setenv("AGENT_WARM_GIT_DEPTH", "7")
+	if cfg, err = parseAgentConfig(nil); err != nil || !cfg.WarmGitSync || cfg.WarmGitDepth != 7 {
+		t.Fatalf("environment: sync=%v depth=%d err=%v", cfg.WarmGitSync, cfg.WarmGitDepth, err)
+	}
+	if cfg, err = parseAgentConfig([]string{"--warm-git-sync=false", "--warm-git-depth=1"}); err != nil || cfg.WarmGitSync || cfg.WarmGitDepth != 1 {
+		t.Fatalf("flags: sync=%v depth=%d err=%v", cfg.WarmGitSync, cfg.WarmGitDepth, err)
+	}
+	if _, err = parseAgentConfig([]string{"--warm-git-depth=0"}); err == nil {
+		t.Error("expected depth 0 to be rejected")
+	}
+	for name, raw := range map[string]string{"AGENT_WARM_GIT_SYNC": "maybe", "AGENT_WARM_GIT_DEPTH": "deep"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, raw)
+			if _, err := parseAgentConfig(nil); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("expected %s=%s to be rejected, got %v", name, raw, err)
+			}
+		})
+	}
+}
+
 func TestRunRefreshRejectsReservedWarmEnv(t *testing.T) {
 	err := runRefresh([]string{`--env=AGENT_WARM_ENV={"SSL_CERT_FILE":"/evil"}`}, slog.New(slog.DiscardHandler))
 	if err == nil || !strings.Contains(err.Error(), "SSL_CERT_FILE") {

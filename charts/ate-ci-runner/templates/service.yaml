@@ -1,5 +1,6 @@
 {{- $api := include "ate-ci-runner.httpAPI" . | fromYaml -}}
 {{- $metricsSvc := or .Values.metrics.service.enabled .Values.metrics.serviceMonitor.enabled -}}
+{{- $statefulSet := include "ate-ci-runner.controllerStatefulSet" . -}}
 {{- if or $api.service $metricsSvc }}
 apiVersion: v1
 kind: Service
@@ -31,4 +32,23 @@ spec:
       targetPort: metrics
       protocol: TCP
     {{- end }}
+{{- end }}
+{{- if $statefulSet }}
+{{- if or $api.service $metricsSvc }}
+---
+{{- end }}
+# Dedicated headless governing Service for the controller StatefulSet so changing API or metrics
+# Service settings never mutates an immutable clusterIP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ate-ci-runner.controllerHeadlessServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  clusterIP: None
+  selector:
+    {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 4 }}
 {{- end }}

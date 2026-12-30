@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -63,6 +62,8 @@ func main() {
 		if err = runDoctor(os.Args[2:], os.Stdout); errors.Is(err, errChecksFailed) {
 			os.Exit(1)
 		}
+	case "trigger":
+		err = runTrigger(context.Background(), os.Args[2:], logger)
 	case "cleanup-scaleset":
 		err = runCleanupScaleSet(os.Args[2:], logger)
 	case "copy-self":
@@ -97,6 +98,7 @@ Usage:
   ate-ci-runner refresh          [flags]   Reconcile a seed OCI tag to a blue/green golden ActorTemplate
   ate-ci-runner refresh-tag      [flags]   Incrementally refresh a Substrate Tag chain on an immutable ActorTemplate
   ate-ci-runner doctor           [flags]   Check credentials, egress config, and Substrate connections (read-only)
+  ate-ci-runner trigger          [flags]   Serve only the loopback endpoint that runs the refresh CronJobs on demand
   ate-ci-runner cleanup-scaleset [flags]   Delete the GitHub Actions runner scale set
   ate-ci-runner version                    Print version
 `, version)
@@ -319,38 +321,19 @@ func runServe(args []string, logger *slog.Logger) error {
 	}
 
 	if *triggerAddr != "" {
-		jobs, err := k8s.NewCronJobRunner(k8s.CronJobRunnerConfig{
+		stopTrigger, _, err := startTrigger(*triggerAddr, k8s.CronJobRunnerConfig{
 			APIBaseURL: *k8sAPIURL,
 			Namespace:  *triggerNamespace,
 			TokenFile:  *k8sTokenFile,
 			CAFile:     *k8sCAFile,
-		})
+		}, trigger.Config{
+			TagRefreshCronJob:  *triggerTagCron,
+			SeedRefreshCronJob: *triggerSeedCron,
+		}, logger)
 		if err != nil {
-			return fmt.Errorf("create refresh trigger: %w", err)
+			return err
 		}
-		lis, err := net.Listen("tcp", *triggerAddr)
-		if err != nil {
-			return fmt.Errorf("listen on --trigger-addr: %w", err)
-		}
-		triggerSrv := &http.Server{
-			Handler: trigger.NewHandler(trigger.Config{
-				TagRefreshCronJob:  *triggerTagCron,
-				SeedRefreshCronJob: *triggerSeedCron,
-			}, jobs, logger.With("component", "trigger")),
-			ReadHeaderTimeout: 5 * time.Second,
-			ReadTimeout:       10 * time.Second,
-		}
-		go func() {
-			logger.Info("serving loopback refresh trigger", slog.String("addr", *triggerAddr))
-			if err := triggerSrv.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("refresh trigger server failed", slog.String("error", err.Error()))
-			}
-		}()
-		defer func() {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = triggerSrv.Shutdown(shutCtx)
-		}()
+		defer stopTrigger()
 	}
 
 	if isRemote {
@@ -504,12 +487,24 @@ func parseAgentConfig(args []string) (agent.Config, error) {
 			return cfg, fmt.Errorf("parse %s: %w", agent.SanitizeEnvVar, err)
 		}
 	}
+	if raw := strings.TrimSpace(os.Getenv(agent.WarmGitSyncEnvVar)); raw != "" {
+		if cfg.WarmGitSync, err = strconv.ParseBool(raw); err != nil {
+			return cfg, fmt.Errorf("parse %s: %w", agent.WarmGitSyncEnvVar, err)
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(agent.WarmGitDepthEnvVar)); raw != "" {
+		if cfg.WarmGitDepth, err = strconv.Atoi(raw); err != nil {
+			return cfg, fmt.Errorf("parse %s: %w", agent.WarmGitDepthEnvVar, err)
+		}
+	}
 	var warmEnvPairs envSliceFlag
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Listen address for /healthz, /dispatch, /warm, and /exec")
 	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for the warm commands and /exec")
 	fs.StringVar(&cfg.WarmupCmd, "warmup-cmd", os.Getenv("WARMUP_CMD"), "Optional shell command executed once before serving /healthz")
 	fs.StringVar(&cfg.WarmCmd, "warm-cmd", os.Getenv("AGENT_WARM_CMD"), "Optional shell command executed on POST /warm for incremental tag refreshes")
+	fs.BoolVar(&cfg.WarmGitSync, "warm-git-sync", cfg.WarmGitSync, "Check --workspace out at the requested revision before each POST /warm command, from REPO_URL or the existing origin remote; it removes untracked files that git does not ignore (default from "+agent.WarmGitSyncEnvVar+")")
+	fs.IntVar(&cfg.WarmGitDepth, "warm-git-depth", cfg.WarmGitDepth, "History depth that --warm-git-sync fetches (also "+agent.WarmGitDepthEnvVar+")")
 	fs.StringVar(&cfg.RunnerBinary, "runner-binary", cfg.RunnerBinary, "Runner executable that uses --runner-dir on /dispatch")
 	fs.StringVar(&cfg.RunnerDir, "runner-dir", cfg.RunnerDir, "Working directory for /dispatch commands that start --runner-binary")
 	fs.StringVar(&cfg.EgressMITMCA, "egress-ca", cfg.EgressMITMCA, "Substrate egress-mitm CA path")

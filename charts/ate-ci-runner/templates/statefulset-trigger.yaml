@@ -1,0 +1,128 @@
+{{- if include "ate-ci-runner.triggerStandalone" . }}
+{{- $name := include "ate-ci-runner.triggerName" . -}}
+# Refresh trigger in its own pod. It holds a Kubernetes API token that can start the refresh Jobs,
+# and no CI or Substrate credentials.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: trigger
+automountServiceAccountToken: false
+---
+# Governs the StatefulSet. It has no port, because the endpoint listens on loopback only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: trigger
+spec:
+  clusterIP: None
+  selector:
+    {{- include "ate-ci-runner.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: trigger
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+    app.kubernetes.io/component: trigger
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  revisionHistoryLimit: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: trigger
+  template:
+    metadata:
+      labels:
+        {{- include "ate-ci-runner.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: trigger
+        {{- with .Values.trigger.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.trigger.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: trigger
+          image: {{ include "ate-ci-runner.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - trigger
+            - {{ printf "--addr=%s" .Values.trigger.addr | quote }}
+            - {{ printf "--namespace=%s" .Release.Namespace | quote }}
+            {{- if .Values.tagRefresh.enabled }}
+            - {{ printf "--tag-refresh-cronjob=%s" (include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "tag-refresh")) | quote }}
+            {{- end }}
+            {{- if .Values.seedRefresh.enabled }}
+            - {{ printf "--seed-refresh-cronjob=%s" (include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "refresh")) | quote }}
+            {{- end }}
+            - --k8s-token-file=/var/run/k8s/token
+            - --k8s-ca-file=/var/run/k8s/ca.crt
+          # The kubelet cannot reach a loopback listener, so the probes run in the container. ko
+          # installs the binary in /ko-app.
+          {{- range $probe, $period := dict "livenessProbe" 30 "readinessProbe" 10 }}
+          {{ $probe }}:
+            exec:
+              command:
+                - /ko-app/ate-ci-runner
+                - trigger
+                - --check
+                - {{ printf "--addr=%s" $.Values.trigger.addr | quote }}
+            periodSeconds: {{ $period }}
+            timeoutSeconds: 3
+          {{- end }}
+          resources:
+            {{- toYaml .Values.trigger.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: k8s-api-token
+              mountPath: /var/run/k8s
+              readOnly: true
+      volumes:
+        {{- include "ate-ci-runner.kubeAPIVolume" . | nindent 8 }}
+{{- end }}
