@@ -13,6 +13,10 @@
 {{- if and .Values.seedRefresh.warmGitSync (hasKey .Values.seedRefresh.containerEnv "AGENT_WARM_GIT_SYNC") }}
 {{- fail "set only one of seedRefresh.warmGitSync or seedRefresh.containerEnv.AGENT_WARM_GIT_SYNC" }}
 {{- end }}
+{{- if and .Values.seedRefresh.image .Values.seedRefresh.imageRepo }}
+{{- fail "set only one of seedRefresh.image or seedRefresh.imageRepo" }}
+{{- end }}
+{{- $durableDirs := include "ate-ci-runner.durableDirs" . | fromYaml }}
 {{- $hasRegistryAuth := or (not (empty .Values.seedRefresh.registryPullSecret)) (not (empty .Values.seedRefresh.registryAuthInitContainer)) -}}
 {{- if .Values.seedRefresh.createServiceAccount }}
 apiVersion: v1
@@ -114,13 +118,17 @@ spec:
                 {{- if .Values.seedRefresh.insecureRegistry }}
                 - --insecure-registry=true
                 {{- end }}
+                {{- if .Values.seedRefresh.image }}
+                - {{ printf "--image=%s" .Values.seedRefresh.image | quote }}
+                {{- else }}
                 - {{ printf "--registry=%s" .Values.seedRefresh.registryHost | quote }}
-                - {{ printf "--image-repo=%s" (required "seedRefresh.imageRepo is required when seedRefresh.enabled=true" .Values.seedRefresh.imageRepo) | quote }}
+                - {{ printf "--image-repo=%s" (required "seedRefresh.image or seedRefresh.imageRepo is required when seedRefresh.enabled=true" .Values.seedRefresh.imageRepo) | quote }}
                 - {{ printf "--image-tag=%s" .Values.seedRefresh.imageTag | quote }}
+                {{- end }}
                 - {{ printf "--atespace=%s" (include "ate-ci-runner.atespace" .) | quote }}
-                - {{ printf "--pool-namespace=%s" .Values.workerPool.namespace | quote }}
-                - {{ printf "--pool-name=%s" .Values.workerPool.name | quote }}
-                - {{ printf "--workload=%s" .Values.workerPool.workloadLabel | quote }}
+                - {{ printf "--pool-namespace=%s" (include "ate-ci-runner.workerPoolNamespace" .) | quote }}
+                - {{ printf "--pool-name=%s" (include "ate-ci-runner.workerPoolName" .) | quote }}
+                - {{ printf "--workload=%s" (include "ate-ci-runner.workerPoolWorkloadLabel" .) | quote }}
                 - {{ printf "--golden-template-prefix=%s" (include "ate-ci-runner.goldenTemplatePrefix" .) | quote }}
                 {{- if or .Values.substrate.tagPrefix .Values.tagRefresh.enabled }}
                 - {{ printf "--tag-prefix=%s" (include "ate-ci-runner.tagPrefix" .) | quote }}
@@ -146,8 +154,8 @@ spec:
                 {{- if .Values.seedRefresh.warmGitSync }}
                 - --env=AGENT_WARM_GIT_SYNC=true
                 {{- end }}
-                {{- range $k := keys .Values.seedRefresh.durableDirs | sortAlpha }}
-                - {{ printf "--durable-dir=%s=%s" $k (index $.Values.seedRefresh.durableDirs $k) | quote }}
+                {{- range $k := keys $durableDirs | sortAlpha }}
+                - {{ printf "--durable-dir=%s=%s" $k (index $durableDirs $k) | quote }}
                 {{- end }}
                 {{- range .Values.seedRefresh.imageVolumes }}
                 - {{ printf "--image-volume=%s=%s=%s" (required "imageVolumes.name is required" .name) (required "imageVolumes.mountPath is required" .mountPath) (required "imageVolumes.reference is required" .reference) | quote }}

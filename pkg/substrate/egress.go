@@ -115,6 +115,11 @@ const dnsLabelPattern = `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`
 
 var tlsHostRe = regexp.MustCompile(`^(\*\.)?(` + dnsLabelPattern + `\.)*` + dnsLabelPattern + `$`)
 
+// IsDNSHostname reports whether host is a lowercase DNS name without a wildcard.
+func IsDNSHostname(host string) bool {
+	return len(host) <= 253 && !strings.HasPrefix(host, "*.") && tlsHostRe.MatchString(host)
+}
+
 // normalizePresetHost lowercases a custom preset entry and rejects anything that is not a
 // DNS hostname with an optional leading "*." wildcard, such as a URL or a host:port pair.
 func normalizePresetHost(host string) (string, error) {

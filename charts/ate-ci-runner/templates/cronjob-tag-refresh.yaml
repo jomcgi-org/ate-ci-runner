@@ -95,7 +95,7 @@ spec:
                 - {{ printf "--template-prefix=%s" (include "ate-ci-runner.templatePrefix" .) | quote }}
                 - {{ printf "--tag-prefix=%s" (include "ate-ci-runner.tagPrefix" .) | quote }}
                 - {{ printf "--maint-actor-prefix=%s" .Values.tagRefresh.maintActorPrefix | quote }}
-                - {{ printf "--git-url=%s" (required "tagRefresh.git.url is required when tagRefresh.enabled=true" .Values.tagRefresh.git.url) | quote }}
+                - {{ printf "--git-url=%s" (include "ate-ci-runner.tagRefreshGitUrl" .) | quote }}
                 - {{ printf "--git-ref=%s" .Values.tagRefresh.git.ref | quote }}
                 {{- if .Values.tagRefresh.git.tokenSecret }}
                 - {{ printf "--git-username=%s" .Values.tagRefresh.git.username | quote }}
@@ -133,14 +133,18 @@ spec:
                 - --skip-verify=true
                 {{- end }}
                 {{- if and .Values.tagRefresh.coldQueue .Values.tagRefresh.coldQueue.enabled }}
+                {{- $countAll := eq (include "ate-ci-runner.coldQueueCountAllActors" .) "true" }}
                 - --skip-when-busy=true
                 - {{ printf "--max-idle-runners=%d" (int .Values.tagRefresh.coldQueue.maxIdleRunners) | quote }}
-                - {{ printf "--runner-actor-prefix=%s" (ternary "" (include "ate-ci-runner.actorPrefix" .) (default false .Values.tagRefresh.coldQueue.countAllActors)) | quote }}
+                - {{ printf "--runner-actor-prefix=%s" (ternary "" (include "ate-ci-runner.actorPrefix" .) $countAll) | quote }}
+                {{- if and (not $countAll) (include "ate-ci-runner.remoteEnabled" .) }}
+                - {{ printf "--exclude-actor-prefix=%s" (include "ate-ci-runner.remoteActorPrefix" .) | quote }}
+                {{- end }}
                 {{- if .Values.tagRefresh.coldQueue.maxTagAge }}
                 - {{ printf "--max-tag-age=%s" .Values.tagRefresh.coldQueue.maxTagAge | quote }}
                 {{- end }}
-                - {{ printf "--pool-namespace=%s" .Values.workerPool.namespace | quote }}
-                - {{ printf "--pool-name=%s" .Values.workerPool.name | quote }}
+                - {{ printf "--pool-namespace=%s" (include "ate-ci-runner.workerPoolNamespace" .) | quote }}
+                - {{ printf "--pool-name=%s" (include "ate-ci-runner.workerPoolName" .) | quote }}
                 {{- if .Values.tagRefresh.coldQueue.prometheusUrl }}
                 - {{ printf "--cold-queue-prom-url=%s" .Values.tagRefresh.coldQueue.prometheusUrl | quote }}
                 {{- end }}

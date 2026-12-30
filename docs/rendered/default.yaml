@@ -92,8 +92,8 @@ spec:
             - "--min-runners=0"
             - "--max-runners=4"
             - "--runners-per-worker=2"
-            - "--pool-namespace=substrate-ci-runners"
-            - "--pool-name=ci-runners"
+            - "--pool-namespace=substrate-ate-ci-runner"
+            - "--pool-name=ate-ci-runner"
             - "--ate-api-endpoint=api.ate-system.svc:443"
             - "--ate-api-server-name=api.ate-system.svc"
             - --ate-api-token-file=/var/run/ate/token
@@ -104,6 +104,7 @@ spec:
             - "--atespace=ate-ci-runner"
             - "--template-prefix=ate-ci-runner-gs-"
             - "--actor-prefix=ate-ci-runner-"
+            - "--cluster-domain=cluster.local"
             - --egress-config=/etc/ate-ci-runner/egress.yaml
             - "--runner-work-dir=/tmp/runner-work"
             - "--metrics-addr=:9090"

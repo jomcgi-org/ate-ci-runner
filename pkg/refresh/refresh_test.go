@@ -348,3 +348,66 @@ func TestImageVolumeDoesNotSendSeedCredentialsToOtherRegistry(t *testing.T) {
 		t.Fatalf("resolve anonymous image: got %v, %v", got, err)
 	}
 }
+
+func TestSetImage(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	for raw, want := range map[string][4]string{
+		"ghcr.io/org/repo/seed:main":           {"ghcr.io", "org/repo/seed", "main", ""},
+		"ghcr.io/org/seed":                     {"ghcr.io", "org/seed", "latest", ""},
+		"localhost:5000/org/seed:v1":           {"localhost:5000", "org/seed", "v1", ""},
+		"localhost:5000/seed":                  {"localhost:5000", "seed", "latest", ""},
+		"ghcr.io/org/seed@" + digest:           {"ghcr.io", "org/seed", "", digest},
+		"ghcr.io/org/seed:main@" + digest:      {"ghcr.io", "org/seed", "", digest},
+		"docker.io/org/seed:main":              {"index.docker.io", "org/seed", "main", ""},
+		"org/seed:main":                        {"index.docker.io", "org/seed", "main", ""},
+		"\tghcr.io/org/repo/seed:from-stdin\n": {"ghcr.io", "org/repo/seed", "from-stdin", ""},
+	} {
+		cfg := DefaultConfig()
+		if err := cfg.SetImage(raw); err != nil {
+			t.Errorf("%q: %v", raw, err)
+			continue
+		}
+		if got := [4]string{cfg.RegistryHost, cfg.ImageRepo, cfg.ImageTag, cfg.ImageDigest}; got != want {
+			t.Errorf("%q: got %q, want %q", raw, got, want)
+		}
+	}
+	for _, raw := range []string{"", "ghcr.io/", "https://ghcr.io/org/seed", "ghcr.io/org/seed@sha256:abc", "ghcr.io/org/../seed:main", "ghcr.io/Org/seed:main"} {
+		cfg := DefaultConfig()
+		if err := cfg.SetImage(raw); err == nil {
+			t.Errorf("expected %q to be rejected, got %+v", raw, cfg)
+		}
+	}
+}
+
+// A switch from the split settings to one reference must not roll the template.
+func TestSetImageKeepsTemplateFingerprint(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	split, single := DefaultConfig(), DefaultConfig()
+	split.ImageRepo = "org/repo/seed"
+	if err := single.SetImage("ghcr.io/org/repo/seed:main"); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := TemplateFingerprint(split, digest), TemplateFingerprint(single, digest); a != b {
+		t.Errorf("fingerprint changed from %s to %s", a, b)
+	}
+}
+
+func TestPinnedSeedImageSkipsRegistry(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	cfg := DefaultConfig()
+	// Nothing listens on this port.
+	if err := cfg.SetImage("127.0.0.1:1/org/seed@" + digest); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeRefreshControl{templates: make(map[string]*ateapi.ActorTemplate)}
+	rec, err := New(cfg, startFakeRefreshControl(t, fake), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if key := cfg.GoldenTemplatePrefix + TemplateFingerprint(cfg, digest); fake.templates[key] == nil {
+		t.Errorf("template %s is missing in %v", key, fake.templates)
+	}
+}

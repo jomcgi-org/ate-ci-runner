@@ -141,6 +141,11 @@ jobs:
           for values in examples/*/values.yaml; do
             helm template ate-ci-runner charts/ate-ci-runner \
               --namespace ate-system -f "$values" > /dev/null
+            # The webhook flags of docs/providers.md.
+            helm template ate-ci-runner charts/ate-ci-runner \
+              --namespace ate-system -f "$values" \
+              --set provider.type=webhook,provider.existingSecret=webhook-runner-secret \
+              --set tagRefresh.git.url=https://github.com/example-org/hello.git > /dev/null
           done
           for script in examples/*/warm.sh; do
             test -x "$script"
@@ -214,7 +219,7 @@ jobs:
             --namespace ate-system \
             -f examples/incremental-tags-values.yaml \
             > /tmp/incremental-tags.yaml
-          grep -q -- '--tag-prefix=ci-warm-t-' /tmp/incremental-tags.yaml
+          grep -q -- '--tag-prefix=ate-ci-runner-t-' /tmp/incremental-tags.yaml
           grep -q -- '- refresh-tag' /tmp/incremental-tags.yaml
           grep -q 'ate-ci-runner-tag-refresh-egress' /tmp/incremental-tags.yaml
 
@@ -255,13 +260,53 @@ jobs:
             > /tmp/long-name.yaml
           awk '/^kind: CronJob/{f=1} f && /^  name:/{if (length($2) > 52) {print "CronJob name too long:", $2; exit 1}; f=0}' /tmp/long-name.yaml
 
+      - name: Write values with explicit names and without opt-in features
+        run: |
+          cat > /tmp/explicit-values.yaml <<'EOF'
+          provider:
+            existingSecret: ci-runners-github-app
+            github:
+              registrationUrl: https://github.com/example-org/example-repo
+              scaleSetName: ci-incremental-tags
+          substrate:
+            atespace: ci-incremental
+            templatePrefix: ci-base-gs-
+            tagPrefix: ci-warm-t-
+            actorPrefix: gh-ci-
+          egress:
+            presets: [github-actions, go-proxy]
+          workerPool:
+            enabled: true
+            namespace: substrate-ci-incremental
+            name: ci-incremental
+            workloadLabel: ci-incremental
+            protectBusyPods: false
+          hpa:
+            enabled: true
+          seedRefresh:
+            enabled: true
+            imageRepo: example-org/example-repo/ci-base
+            containerCommand: [/usr/local/bin/ate-ci-runner, agent, --workspace=/ws, --warm-cmd=/usr/local/bin/warm.sh]
+            durableDirs:
+              build-cache: /var/cache/build
+              workspace: /ws
+          tagRefresh:
+            enabled: true
+            git:
+              url: https://github.com/example-org/example-repo.git
+            egress:
+              presets: [go-proxy]
+          networkPolicy:
+            mode: cilium
+          EOF
+
       - name: Verify opt-in image volumes, warm commands, rebaseSchedule, coldQueue, and trigger rendering
         run: |
           set -euo pipefail
           render() {
             helm template ate-ci-runner charts/ate-ci-runner \
               --namespace ate-system \
-              -f examples/incremental-tags-values.yaml "$@"
+              -f /tmp/explicit-values.yaml "$@"
           }
           expect_fail() {
             local want="$1"; shift
@@ -335,7 +380,7 @@ jobs:
           # The trigger grants access to exactly the enabled CronJobs and is never exposed.
           role() {
             helm template ate-ci-runner charts/ate-ci-runner --namespace ate-system \
-              -f examples/incremental-tags-values.yaml --set trigger.enabled=true \
+              -f /tmp/explicit-values.yaml --set trigger.enabled=true \
               --show-only templates/rbac-trigger.yaml "$@"
           }
           role > /tmp/role.yaml
@@ -420,7 +465,7 @@ jobs:
           lacks --trigger- /tmp/alone-protect.yaml
           # StatefulSet names must stay at or below 52 characters.
           helm template very-long-org-and-repo-release-name-for-ci-testing charts/ate-ci-runner \
-            -f examples/incremental-tags-values.yaml "${standalone[@]}" > /tmp/alone-long.yaml
+            -f /tmp/explicit-values.yaml "${standalone[@]}" > /tmp/alone-long.yaml
           awk '/^kind: StatefulSet/{f=1; n++} f && /^  name:/{if (length($2) > 52) {print "StatefulSet name too long:", $2; exit 1}; f=0} END{if (n != 1) exit 1}' /tmp/alone-long.yaml
 
       - name: Verify remote provider rendering
@@ -601,6 +646,389 @@ jobs:
           expect_fail 'must not contain a comma' "${header[@]}" --set 'provider.remote.auth.adminUsers[0]=a\,b'
           expect_fail 'provider.existingSecret is required' "${header[@]}" --set provider.existingSecret=
 
+      - name: Verify the minimal values and inferred defaults
+        run: |
+          set -euo pipefail
+          minimal=(--set provider.existingSecret=github-app
+            --set provider.github.registrationUrl=https://github.com/example/repo
+            --set workerPool.enabled=true --set seedRefresh.enabled=true
+            --set seedRefresh.image=ghcr.io/example/repo/seed:main --set tagRefresh.enabled=true)
+          chart() { helm template "$1" charts/ate-ci-runner --namespace ate-system "${minimal[@]}" "${@:2}"; }
+          render() { chart ate-ci-runner "$@"; }
+          has() { grep -qF -- "$1" "$2" || { echo "Missing in $2: $1" >&2; exit 1; }; }
+          lacks() { if grep -qF -- "$1" "$2"; then echo "Unexpected in $2: $1" >&2; exit 1; fi; }
+          expect_fail() {
+            local want="$1"; shift
+            if render "$@" > /tmp/fail.txt 2>&1; then
+              echo "Expected render to fail: $*" >&2; exit 1
+            fi
+            has "$want" /tmp/fail.txt
+          }
+
+          # The remote API fails closed: the minimal values with remote.enabled need credentials for it.
+          expect_fail 'remote.existingSecret is required' --set remote.enabled=true
+          render --set remote.enabled=true,remote.existingSecret=ci-remote-token > /tmp/minimal.yaml
+          for s in --github-name=ate-ci-runner --cluster-domain=cluster.local --pool-name=ate-ci-runner \
+            --pool-namespace=substrate-ate-ci-runner --workload=ate-ci-runner --image=ghcr.io/example/repo/seed:main \
+            --git-url=https://github.com/example/repo.git --durable-dir=workspace=/ws 'name: ate-ci-runner-remote'; do
+            has "$s" /tmp/minimal.yaml
+          done
+          for s in --registry= --image-repo= --image-tag= k8s-api-token ci-runners; do lacks "$s" /tmp/minimal.yaml; done
+
+          # Two releases never share a scale set, pool, or namespace by accident.
+          chart team-a > /tmp/minimal-team-a.yaml
+          for s in --github-name=team-a-ate-ci-runner --pool-name=team-a-ate-ci-runner \
+            --pool-namespace=substrate-team-a-ate-ci-runner --workload=team-a-ate-ci-runner; do
+            has "$s" /tmp/minimal-team-a.yaml
+          done
+          chart very-long-org-and-repo-release-name-for-ci-testing --set fullnameOverride="$(printf 'a%.0s' {1..63})" \
+            --show-only templates/workerpool.yaml > /tmp/minimal-long.yaml
+          awk '/^  namespace:/{n++; if (length($2) > 63) exit 1} END{if (!n) exit 1}' /tmp/minimal-long.yaml
+          render --set provider.github.scaleSetName=mine,workerPool.name=pool,workerPool.namespace=pool-ns,workerPool.workloadLabel=label \
+            --set substrate.clusterDomain= > /tmp/explicit-names.yaml
+          for s in --github-name=mine --pool-name=pool --pool-namespace=pool-ns --workload=label; do has "$s" /tmp/explicit-names.yaml; done
+          lacks --cluster-domain /tmp/explicit-names.yaml
+
+          # One image reference, or the separate fields, but not both.
+          expect_fail 'set only one of seedRefresh.image' --set seedRefresh.imageRepo=example/repo/seed
+          render --set seedRefresh.image=,seedRefresh.imageRepo=example/repo/seed > /tmp/image-repo.yaml
+          for s in --registry=ghcr.io --image-repo=example/repo/seed --image-tag=main; do has "$s" /tmp/image-repo.yaml; done
+          lacks --image= /tmp/image-repo.yaml
+          # The Cilium policy opens the registry of the image.
+          render --set seedRefresh.image=registry.example.com:5000/seed:main,networkPolicy.mode=cilium \
+            --show-only templates/networkpolicy.yaml > /tmp/image-registry.yaml
+          grep -A4 'toFQDNs' /tmp/image-registry.yaml | grep -qF 'registry.example.com'
+          has 'port: "5000"' /tmp/image-registry.yaml
+          # The Kubernetes policy opens the ports of the registries, for the seed refresh only.
+          policy() { render --show-only templates/networkpolicy.yaml "$@"; }
+          doc() { awk -v name="$1" 'BEGIN{RS="---\n"} index($0, "\n  name: " name "\n")' "$2"; }
+          policy --set networkPolicy.mode=kubernetes > /tmp/image-ports.yaml
+          test "$(doc ate-ci-runner-refresh /tmp/image-ports.yaml | grep -c 'port: 443')" -eq 2
+          digest="sha256:$(printf '%064d' 1)"
+          policy --set networkPolicy.mode=kubernetes,seedRefresh.image=registry.example.com:5000/org/seed:main \
+            --set 'seedRefresh.imageVolumes[0].name=tools,seedRefresh.imageVolumes[0].mountPath=/tools,seedRefresh.imageVolumes[0].reference=tools.example.com:5001/tools:main' \
+            --set "seedRefresh.imageVolumes[1].name=data,seedRefresh.imageVolumes[1].mountPath=/data,seedRefresh.imageVolumes[1].reference=data.example.com:5002/data@${digest}" \
+            > /tmp/image-ports.yaml
+          doc ate-ci-runner-refresh /tmp/image-ports.yaml | grep -A12 'ipBlock:' > /tmp/image-ports-refresh.yaml
+          for port in 443 5000 5001; do has "- port: ${port}" /tmp/image-ports-refresh.yaml; done
+          test "$(grep -cE 'port: 500[0-9]' /tmp/image-ports.yaml)" -eq 2
+
+          # /ws gets a volume with tagRefresh, unless the values opt out or already use the name or the path.
+          dirs() { render "$@" --show-only templates/cronjob-refresh.yaml | grep -F -- --durable-dir= || true; }
+          test "$(dirs | wc -l)" -eq 1
+          test -z "$(dirs --set seedRefresh.durableDirs.workspace=)"
+          test -z "$(dirs --set tagRefresh.enabled=false)"
+          test "$(dirs --set seedRefresh.durableDirs.src=/ws)" = "$(printf '%16s- "--durable-dir=src=/ws"' '')"
+          test "$(dirs --set seedRefresh.durableDirs.workspace=/src)" = "$(printf '%16s- "--durable-dir=workspace=/src"' '')"
+          test "$(dirs --set seedRefresh.durableDirs.cache=/cache | wc -l)" -eq 2
+
+          # The git URL comes from a repository URL only.
+          for url in https://github.com/example/repo/ https://github.com/example/repo.git https://ghe.example.com/example/repo; do
+            render --set "provider.github.registrationUrl=${url}" > /tmp/git-url.yaml
+            has "\"--git-url=https://$(cut -d/ -f3 <<< "$url")/example/repo.git\"" /tmp/git-url.yaml
+          done
+          expect_fail 'tagRefresh.git.url is required' --set provider.github.registrationUrl=https://github.com/example
+          expect_fail 'tagRefresh.git.url is required' --set provider.type=webhook
+          render --set provider.github.registrationUrl=https://github.com/example \
+            --set tagRefresh.git.url=https://git.example.com/repo.git > /tmp/git-url.yaml
+          has '"--git-url=https://git.example.com/repo.git"' /tmp/git-url.yaml
+
+          # The tag-refresh pod polls that host itself, so its Cilium policy allows it for DNS and HTTPS.
+          git_policy() {
+            policy --set networkPolicy.mode=cilium "$@" > /tmp/git-policies.yaml
+            doc ate-ci-runner-tag-refresh /tmp/git-policies.yaml > /tmp/git-policy.yaml
+          }
+          git_policy --set provider.github.registrationUrl=https://ghe.example.com/example/repo
+          test "$(grep -cF 'matchName: "ghe.example.com"' /tmp/git-policy.yaml)" -eq 2
+          sed -n '/toFQDNs:/,$p' /tmp/git-policy.yaml > /tmp/git-policy-fqdn.yaml
+          has 'matchName: "ghe.example.com"' /tmp/git-policy-fqdn.yaml
+          has 'port: "443"' /tmp/git-policy-fqdn.yaml
+          git_policy --set tagRefresh.git.url=https://git.example.com:8443/repo.git
+          test "$(grep -cF 'matchName: "git.example.com"' /tmp/git-policy.yaml)" -eq 2
+          grep -A4 'toFQDNs:' /tmp/git-policy.yaml | grep -A3 'matchName: "git.example.com"' | grep -qF 'port: "8443"'
+          git_policy
+          test "$(grep -cF 'matchName: "github.com"' /tmp/git-policy.yaml)" -eq 2
+          # toFQDNs cannot match a host in the cluster.
+          git_policy --set tagRefresh.git.url=https://git.forge.svc/repo.git
+          lacks git.forge /tmp/git-policy.yaml
+
+          # Maintenance actors get the runner egress too, unless inherit is off. Runners never get theirs.
+          cat > /tmp/egress-values.yaml <<'EOF'
+          egress:
+            presets: [go-proxy, corp]
+            extraPresets: {corp: [runner.example.com], shared: [shared.example.com]}
+            allowedHosts: [runner-host.example.com, both.example.com]
+            httpRules:
+              - {hostnames: [cache.example.svc], ports: [50051]}
+            httpsRules:
+              - {hostnames: [api.example.com]}
+          tagRefresh:
+            egress:
+              presets: [npm, go-proxy]
+              extraPresets: {corp: [maintenance.example.com]}
+              allowedHosts: [maintenance-host.example.com, both.example.com]
+              httpRules:
+                - {hostnames: [cache-rw.example.svc], ports: [50052]}
+          EOF
+          tag_egress() { render -f /tmp/egress-values.yaml --show-only templates/configmap-tag-refresh-egress.yaml "$@"; }
+          tag_egress > /tmp/egress-inherit.yaml
+          for s in go-proxy npm shared.example.com maintenance.example.com runner-host.example.com maintenance-host.example.com \
+            cache.example.svc cache-rw.example.svc api.example.com both.example.com; do
+            test "$(grep -cE -- "- ${s}\$" /tmp/egress-inherit.yaml)" -eq 1 || { echo "Want 1: $s" >&2; exit 1; }
+          done
+          lacks '- runner.example.com' /tmp/egress-inherit.yaml
+          tag_egress --set tagRefresh.egress.inherit=false > /tmp/egress-own.yaml
+          for s in npm go-proxy maintenance.example.com maintenance-host.example.com cache-rw.example.svc; do has "- $s" /tmp/egress-own.yaml; done
+          for s in runner-host.example.com shared.example.com '- cache.example.svc' api.example.com; do lacks "$s" /tmp/egress-own.yaml; done
+          for f in inherit own; do lacks 'inherit:' "/tmp/egress-${f}.yaml"; done
+          render -f /tmp/egress-values.yaml --show-only templates/configmap-egress.yaml > /tmp/egress-runner.yaml
+          for s in maintenance cache-rw npm; do lacks "$s" /tmp/egress-runner.yaml; done
+
+          # An override replaces only its own hostname and port of an inherited rule.
+          cat > /tmp/egress-ports-values.yaml <<'EOF'
+          egress:
+            httpRules:
+              - {hostnames: [foo.example.svc, bar.example.svc], ports: [80, 8080]}
+            httpsRules:
+              - hostnames: [api.example.com]
+                ports: [443, 8443]
+                effects: {replaceHeaders: [{header: x-runner, credentialUri: runner}]}
+          tagRefresh:
+            egress:
+              httpRules:
+                - {hostnames: [foo.example.svc.cluster.local], ports: [80]}
+              httpsRules:
+                - {hostnames: [api.example.com]}
+          EOF
+          render -f /tmp/egress-ports-values.yaml --show-only templates/configmap-tag-refresh-egress.yaml \
+            | sed -n '/httpRules:/,$p' | sed 's/^    //' > /tmp/egress-ports.yaml
+          diff -u -B - /tmp/egress-ports.yaml <<'EOF'
+          httpRules:
+          - hostnames:
+            - foo.example.svc.cluster.local
+            ports:
+            - 80
+          - hostnames:
+            - bar.example.svc
+            ports:
+            - 80
+            - 8080
+          - hostnames:
+            - foo.example.svc
+            ports:
+            - 8080
+          httpsRules:
+          - hostnames:
+            - api.example.com
+          - effects:
+              replaceHeaders:
+              - credentialUri: runner
+                header: x-runner
+            hostnames:
+            - api.example.com
+            ports:
+            - 8443
+          presets: []
+          EOF
+
+          # An autoscaler turns pod protection on, if this release has the pool. Explicit values win.
+          keda=(--set keda.enabled=true --set keda.prometheus.serverAddress=http://prometheus.example:9090)
+          render > /tmp/protect-off.yaml
+          lacks --protect-busy-pods /tmp/protect-off.yaml
+          render --set hpa.enabled=true > /tmp/protect-hpa.yaml
+          render "${keda[@]}" > /tmp/protect-keda.yaml
+          for f in hpa keda; do
+            has --protect-busy-pods=true "/tmp/protect-${f}.yaml"
+            has 'name: ate-ci-runner-pod-protect' "/tmp/protect-${f}.yaml"
+          done
+          for args in 'hpa.enabled=true,workerPool.protectBusyPods=false' 'hpa.enabled=false,workerPool.enabled=false'; do
+            render --set "$args" > /tmp/protect-off.yaml
+            lacks --protect-busy-pods /tmp/protect-off.yaml
+            lacks pod-protect /tmp/protect-off.yaml
+          done
+          render --set workerPool.enabled=false,workerPool.protectBusyPods=true > /tmp/protect-on.yaml
+          has --protect-busy-pods=true /tmp/protect-on.yaml
+
+      - name: Verify the bundled remote pod
+        run: |
+          set -euo pipefail
+          render() {
+            helm template ate-ci-runner charts/ate-ci-runner --namespace ate-system \
+              --set provider.existingSecret=github-app \
+              --set provider.github.registrationUrl=https://github.com/example/repo \
+              --set workerPool.enabled=true --set seedRefresh.enabled=true \
+              --set seedRefresh.image=ghcr.io/example/repo/seed:main --set tagRefresh.enabled=true \
+              --set remote.enabled=true --set remote.existingSecret=ci-remote-token "$@"
+          }
+          remote() { render --show-only templates/remote.yaml "$@"; }
+          has() { grep -qF -- "$1" "$2" || { echo "Missing in $2: $1" >&2; exit 1; }; }
+          lacks() { if grep -qF -- "$1" "$2"; then echo "Unexpected in $2: $1" >&2; exit 1; fi; }
+          expect_fail() {
+            local want="$1"; shift
+            if render "$@" > /tmp/fail.txt 2>&1; then
+              echo "Expected render to fail: $*" >&2; exit 1
+            fi
+            has "$want" /tmp/fail.txt
+          }
+
+          oidc=(--set remote.existingSecret= --set remote.auth.oidc.issuer=https://idp.ate-system.svc
+            --set remote.auth.oidc.audience=ate --set remote.auth.oidc.useSubstrateCA=true
+            --set 'remote.auth.allowedGroups={dev}')
+          for mode in none kubernetes cilium; do
+            for auth in secret oidc; do
+              for kind in Deployment StatefulSet; do
+                args=(--set "networkPolicy.mode=${mode}")
+                if [ "$auth" = oidc ]; then args+=("${oidc[@]}"); fi
+                if [ "$kind" = StatefulSet ]; then args+=(--set remote.statefulSet=true); fi
+                remote "${args[@]}" > /tmp/bundled.yaml
+                for s in "kind: ${kind}" 'name: ate-ci-runner-remote' 'app.kubernetes.io/component: remote' --provider=remote \
+                  --remote-addr=:8080 --max-runners=2 --actor-prefix=ate-ci-runner-remote- 'targetPort: remote' \
+                  'serviceAccountName: ate-ci-runner' 'sizeLimit: 576Mi'; do
+                  has "$s" /tmp/bundled.yaml
+                done
+                # The GitHub App key stays in the CI controller.
+                for s in github-app --github-url --github-name --trigger- --exclude-actor-prefix; do lacks "$s" /tmp/bundled.yaml; done
+                if [ "$auth" = oidc ]; then
+                  lacks secretName /tmp/bundled.yaml
+                  for s in --remote-oidc-issuer=https://idp.ate-system.svc --remote-oidc-audience=ate --remote-allowed-groups=dev \
+                    --remote-oidc-ca-file=/var/run/router-ca/trust-bundle.pem; do has "$s" /tmp/bundled.yaml; done
+                else
+                  test "$(grep -cF 'secretName:' /tmp/bundled.yaml)" -eq 1
+                  has 'secretName: "ci-remote-token"' /tmp/bundled.yaml
+                fi
+                if [ "$kind" = StatefulSet ]; then
+                  has 'serviceName: ate-ci-runner-remote-headless' /tmp/bundled.yaml
+                  has 'clusterIP: None' /tmp/bundled.yaml
+                fi
+
+                render "${args[@]}" --show-only templates/deployment.yaml > /tmp/bundled-controller.yaml
+                for s in 'kind: Deployment' --provider=github --actor-prefix=ate-ci-runner- \
+                  --exclude-actor-prefix=ate-ci-runner-remote- 'secretName: "github-app"'; do
+                  has "$s" /tmp/bundled-controller.yaml
+                done
+                for s in ci-remote-token --remote-; do lacks "$s" /tmp/bundled-controller.yaml; done
+              done
+            done
+          done
+
+          # Without the section, nothing of it renders.
+          render --set remote.enabled=false > /tmp/bundled-off.yaml
+          for s in component:\ remote --exclude-actor-prefix ci-remote-token ate-ci-runner-remote; do lacks "$s" /tmp/bundled-off.yaml; done
+
+          # The remote pod has its own policy, and only that policy opens the API port.
+          doc() { awk -v name="$1" 'BEGIN{RS="---\n"} index($0, "\n  name: " name "\n")' "$2"; }
+          for mode in kubernetes cilium; do
+            for auth in secret oidc; do
+              args=(--set "networkPolicy.mode=${mode}" --set workerPool.protectBusyPods=true
+                --set networkPolicy.remoteIngress.namespaceSelector.matchLabels.team=dev)
+              if [ "$auth" = oidc ]; then args+=("${oidc[@]}"); fi
+              render "${args[@]}" --show-only templates/networkpolicy.yaml > /tmp/bundled-policy.yaml
+              doc ate-ci-runner-remote /tmp/bundled-policy.yaml > /tmp/bundled-policy-remote.yaml
+              doc ate-ci-runner /tmp/bundled-policy.yaml > /tmp/bundled-policy-controller.yaml
+              for s in 8080 9090 6443 'team: ' ate-api-server atenet-router; do has "$s" /tmp/bundled-policy-remote.yaml; done
+              for s in 8080 'team: ' ate-idp-server; do lacks "$s" /tmp/bundled-policy-controller.yaml; done
+              if [ "$auth" = oidc ]; then
+                has 'app: ate-idp-server' /tmp/bundled-policy-remote.yaml
+              else
+                lacks ate-idp-server /tmp/bundled-policy-remote.yaml
+              fi
+              # ate-api-server admits the remote pod.
+              doc ate-api-server-ate-ci-runner /tmp/bundled-policy.yaml | grep -q remote
+            done
+          done
+          lacks 'kind: NetworkPolicy' /tmp/bundled-off.yaml
+
+          # Cilium gets the matchExpressions of both selectors. A selector never becomes empty.
+          for peer in remoteIngress metricsIngress; do
+            ns="networkPolicy.${peer}.namespaceSelector"
+            pod="networkPolicy.${peer}.podSelector"
+            expression() { echo "$1.matchExpressions[0].key=$2,$1.matchExpressions[0].operator=In,$1.matchExpressions[0].values[0]=$3"; }
+            render --set networkPolicy.mode=cilium --set "$(expression "$ns" team dev)" \
+              --show-only templates/networkpolicy.yaml > /tmp/peer-policy.yaml
+            doc ate-ci-runner-remote /tmp/peer-policy.yaml > /tmp/peer-remote.yaml
+            grep -A9 'fromEndpoints:' /tmp/peer-remote.yaml > /tmp/peer.yaml
+            sed 's/^        //' /tmp/peer.yaml | sed -n '2,8p' | diff - <(printf '%s\n' \
+              '-' '  matchExpressions:' '  - key: k8s:io.kubernetes.pod.namespace' '    operator: Exists' \
+              '  - key: k8s:io.cilium.k8s.namespace.labels.team' '    operator: In' '    values:')
+            has '  - dev' /tmp/peer.yaml
+            lacks matchLabels /tmp/peer.yaml
+            render --set networkPolicy.mode=cilium --set "$(expression "$pod" app client)" \
+              --set "${ns}.matchLabels.team=dev" --show-only templates/networkpolicy.yaml > /tmp/peer-policy.yaml
+            for s in 'key: app' 'k8s:io.cilium.k8s.namespace.labels.team: dev'; do has "$s" /tmp/peer-policy.yaml; done
+            for mode in kubernetes cilium; do
+              expect_fail "${ns}: unknown key matchLabel " --set "networkPolicy.mode=${mode}" --set "${ns}.matchLabel.team=dev"
+              expect_fail "${pod} needs matchLabels or matchExpressions" --set "networkPolicy.mode=${mode}" \
+                --set-json "${pod}={\"matchLabels\":{}}"
+              expect_fail 'each entry needs key and operator' --set "networkPolicy.mode=${mode}" \
+                --set "${ns}.matchExpressions[0].key=team"
+            done
+          done
+          render --set networkPolicy.mode=cilium,remote.existingSecret= --show-only templates/networkpolicy.yaml \
+            --set remote.auth.oidc.issuer=https://idp.example.com,remote.auth.oidc.audience=ate > /tmp/bundled-policy.yaml
+          test "$(grep -c 'matchName: "idp.example.com"' /tmp/bundled-policy.yaml)" -eq 2
+
+          # The same settings give the same flags as provider.type=remote.
+          settings='maxActivePerUser=1,maxSuspendedPerUser=2,idleSuspend=1m,sessionTTL=9m,staleSuspendedTTL=2m'
+          settings+=',maxSuspended=3,invalidateOnNewTag=never,maxBodyMB=7,port=8443,host=0.0.0.0'
+          settings+=',auth.oidc.issuer=https://idp.example.com,auth.oidc.audience=ate,auth.oidc.userClaim=email'
+          settings+=',auth.oidc.groupsClaim=groups,auth.oidc.jwksUrl=https://idp.example.com/keys,auth.oidc.caConfigMap=idp-ca'
+          settings+=',auth.allowedUsers={a},auth.allowedGroups={b},auth.adminUsers={c},auth.adminGroups={d}'
+          flags() { grep -F -- --remote- "$1" | sort; }
+          for kind in false true; do
+            remote --set remote.existingSecret= --set "remote.${settings//,/,remote.},remote.statefulSet=${kind}" > /tmp/bundled-flags.yaml
+            render --set provider.type=remote,provider.existingSecret=,remote.enabled=false,tagRefresh.enabled=false \
+              --set "provider.remote.${settings//,/,provider.remote.},provider.remote.statefulSet=${kind}" \
+              --show-only templates/deployment.yaml > /tmp/separate-flags.yaml
+            test "$(flags /tmp/bundled-flags.yaml | wc -l)" -ge 18
+            diff <(flags /tmp/bundled-flags.yaml) <(flags /tmp/separate-flags.yaml)
+          done
+
+          # A loopback listener has no Service, except the headless one of a StatefulSet.
+          remote --set remote.host=127.0.0.1 > /tmp/bundled-loopback.yaml
+          if grep -qx 'kind: Service' /tmp/bundled-loopback.yaml; then
+            echo 'A loopback listener must not have a Service' >&2; exit 1
+          fi
+          remote --set remote.host=127.0.0.1,remote.statefulSet=true > /tmp/bundled-loopback.yaml
+          test "$(grep -cx 'kind: Service' /tmp/bundled-loopback.yaml)" -eq 1
+          remote --set metrics.serviceMonitor.enabled=true > /tmp/bundled-monitor.yaml
+          has 'kind: ServiceMonitor' /tmp/bundled-monitor.yaml
+
+          # coldQueue counts sessions, unless the values say otherwise.
+          cold() { render --set tagRefresh.coldQueue.enabled=true --show-only templates/cronjob-tag-refresh.yaml "$@"; }
+          cold > /tmp/bundled-cold.yaml
+          has '"--runner-actor-prefix="' /tmp/bundled-cold.yaml
+          cold --set tagRefresh.coldQueue.countAllActors=false > /tmp/bundled-cold.yaml
+          has '"--runner-actor-prefix=ate-ci-runner-"' /tmp/bundled-cold.yaml
+          has '"--exclude-actor-prefix=ate-ci-runner-remote-"' /tmp/bundled-cold.yaml
+          cold --set remote.enabled=false > /tmp/bundled-cold.yaml
+          has '"--runner-actor-prefix=ate-ci-runner-"' /tmp/bundled-cold.yaml
+
+          # The autoscaler has room for CI jobs and sessions: ceil((4 + 2) / 2).
+          render --set hpa.enabled=true --show-only templates/hpa.yaml > /tmp/bundled-hpa.yaml
+          has 'maxReplicas: 3' /tmp/bundled-hpa.yaml
+
+          remote --set provider.type=webhook --set tagRefresh.git.url=https://github.com/example/repo.git > /tmp/bundled-webhook.yaml
+          has --provider=remote /tmp/bundled-webhook.yaml
+
+          expect_fail 'use either provider.type=remote or remote.enabled=true, not both' --set provider.type=remote
+          expect_fail 'remote.existingSecret must not be' --set remote.existingSecret=github-app
+          expect_fail 'remote.actorPrefix' --set remote.actorPrefix=ate-ci-runner-
+          # Generated CI runners are ci-<8 hex digits>, so a remote prefix must not match some of them.
+          for prefix in ci-a ci-0 ci-dead-; do
+            expect_fail 'generated CI runners have a hex suffix' --set "substrate.actorPrefix=ci-,remote.actorPrefix=${prefix}"
+          done
+          expect_fail 'must not be the start of it' --set substrate.actorPrefix=ci-,remote.actorPrefix=c
+          for prefix in ci-remote- sessions-; do
+            remote --set "substrate.actorPrefix=ci-,remote.actorPrefix=${prefix}" > /tmp/bundled-prefix.yaml
+            has "--actor-prefix=${prefix}" /tmp/bundled-prefix.yaml
+          done
+          expect_fail 'remote.port and metrics.port must differ' --set remote.port=9090
+          expect_fail 'provider.remote.port and metrics.port must differ' --set remote.enabled=false \
+            --set provider.type=remote,provider.remote.port=9090 --set tagRefresh.git.url=https://github.com/example/repo.git
+          expect_fail 'mutually exclusive' "${oidc[@]}" --set remote.auth.identityHeader=X-User
+          expect_fail 'at most 52 characters' --set remote.statefulSet=true \
+            --set fullnameOverride=a-name-that-is-too-long-with-the-remote-suffix-1
+
       - name: Verify shared-pool, egress preset, cleanup, and doctor rendering
         run: |
           set -euo pipefail
@@ -630,7 +1058,7 @@ jobs:
 
           # tagRefresh identifies the pool, so coldQueue can count the runners of all releases.
           tag_refresh() {
-            render -f examples/incremental-tags-values.yaml \
+            render -f /tmp/explicit-values.yaml \
               --show-only templates/cronjob-tag-refresh.yaml "$@"
           }
           tag_refresh --set tagRefresh.coldQueue.enabled=true > /tmp/shared-cold-queue.yaml
@@ -642,13 +1070,13 @@ jobs:
           has '--cold-queue-prom-url=http://prometheus.example:9090' /tmp/shared-cold-queue-prom.yaml
 
           # Custom egress presets reach the runner policy and the separate maintenance policy.
-          render -f examples/incremental-tags-values.yaml \
+          render -f /tmp/explicit-values.yaml \
             --set 'egress.presets={corp-artifacts}' \
             --set 'egress.extraPresets.corp-artifacts={artifacts.example.com}' \
             --show-only templates/configmap-egress.yaml > /tmp/shared-egress.yaml
           has 'extraPresets:' /tmp/shared-egress.yaml
           has '- artifacts.example.com' /tmp/shared-egress.yaml
-          render -f examples/incremental-tags-values.yaml \
+          render -f /tmp/explicit-values.yaml \
             --set 'tagRefresh.egress.extraPresets.corp-artifacts={maintenance.example.com}' \
             --show-only templates/configmap-tag-refresh-egress.yaml > /tmp/shared-tag-egress.yaml
           has '- maintenance.example.com' /tmp/shared-tag-egress.yaml

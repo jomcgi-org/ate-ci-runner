@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 )
 
@@ -53,5 +54,32 @@ func TestInvokeWarmSendsRepoURL(t *testing.T) {
 				t.Fatalf("ExtraEnv changed to %v", tc.extra)
 			}
 		})
+	}
+}
+
+func TestGitEgressHosts(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://github.com/example/repo.git":              "github.com",
+		"HTTPS://GitHub.com/example/repo.git":              "github.com",
+		"https://user:secret@github.com/example/repo.git":  "github.com",
+		"https://git.example.com:443/example/repo.git":     "git.example.com",
+		"https://git.example.com:8443/example/repo.git":    "",
+		"http://git.example.com/example/repo.git":          "",
+		"ssh://git@github.com/example/repo.git":            "",
+		"git@github.com:example/repo.git":                  "",
+		"https://10.0.0.1/example/repo.git":                "",
+		"https://[::1]/example/repo.git":                   "",
+		"https://*.example.com/example/repo.git":           "",
+		"https:///example/repo.git":                        "",
+		"https://github.com/example/repo.git\x00malformed": "",
+		"": "",
+	} {
+		var wantHosts []string
+		if want != "" {
+			wantHosts = []string{want}
+		}
+		if got := GitEgressHosts(raw); !slices.Equal(got, wantHosts) {
+			t.Errorf("GitEgressHosts(%q) = %q, want %q", raw, got, wantHosts)
+		}
 	}
 }

@@ -61,11 +61,38 @@ app.kubernetes.io/component: controller
 {{- if .Values.workerPool.serviceAccountName -}}
 {{- .Values.workerPool.serviceAccountName -}}
 {{- else -}}
-{{- printf "%s-worker" .Values.workerPool.name | trunc 63 | trimSuffix "-" -}}
+{{- printf "%s-worker" (include "ate-ci-runner.workerPoolName" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 {{- end -}}
 
 {{/* Release-scoped defaults prevent cross-release collisions in a shared cluster. */}}
+{{- define "ate-ci-runner.scaleSetName" -}}
+{{- default (include "ate-ci-runner.fullname" .) .Values.provider.github.scaleSetName -}}
+{{- end -}}
+
+{{- define "ate-ci-runner.workerPoolName" -}}
+{{- default (include "ate-ci-runner.fullname" .) .Values.workerPool.name -}}
+{{- end -}}
+
+{{- define "ate-ci-runner.workerPoolWorkloadLabel" -}}
+{{- default (include "ate-ci-runner.workerPoolName" .) .Values.workerPool.workloadLabel -}}
+{{- end -}}
+
+{{- define "ate-ci-runner.workerPoolNamespace" -}}
+{{- default (printf "substrate-%s" (include "ate-ci-runner.fullname" .) | trunc 63 | trimSuffix "-") .Values.workerPool.namespace -}}
+{{- end -}}
+
+{{/* Non-empty when busy worker pods are protected. An explicit value wins over the default. */}}
+{{- define "ate-ci-runner.protectBusyPods" -}}
+{{- $set := .Values.workerPool.protectBusyPods -}}
+{{- if kindIs "invalid" $set -}}
+{{- $set = and .Values.workerPool.enabled (or .Values.hpa.enabled .Values.keda.enabled) -}}
+{{- end -}}
+{{- if $set -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "ate-ci-runner.atespace" -}}
 {{- default (include "ate-ci-runner.fullname" .) .Values.substrate.atespace -}}
 {{- end -}}
@@ -106,6 +133,152 @@ app.kubernetes.io/component: controller
 {{- end -}}
 {{- end -}}
 
+{{/* Repository that tagRefresh tracks. Organization and enterprise URLs name no repository. */}}
+{{- define "ate-ci-runner.tagRefreshGitUrl" -}}
+{{- $url := toString (default "" .Values.provider.github.registrationUrl) | trim -}}
+{{- if .Values.tagRefresh.git.url -}}
+{{- .Values.tagRefresh.git.url -}}
+{{- else if and (eq .Values.provider.type "github") (regexMatch "^https://[^/@?#\\s]+/[^/?#\\s]+/[^/?#\\s]+/?$" $url) (not (regexMatch "(?i)^https://[^/]+/enterprises/" $url)) -}}
+{{- printf "%s.git" ($url | trimSuffix "/" | trimSuffix ".git") -}}
+{{- else -}}
+{{- fail "tagRefresh.git.url is required when tagRefresh.enabled=true, unless provider.github.registrationUrl is the URL of a repository (https://<host>/<owner>/<repo>)" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Egress config of the maintenance actors as YAML. The rules of tagRefresh.egress come first and
+replace an inherited rule for the same hostname and port, which can carry other credentials. The other
+hostnames and ports of the inherited rule stay.
+*/}}
+{{- define "ate-ci-runner.tagRefreshEgressYaml" -}}
+{{- $own := .Values.tagRefresh.egress -}}
+{{- if $own.inherit -}}
+{{- $base := .Values.egress -}}
+{{- $out := dict -}}
+{{- range $key := list "presets" "allowedHosts" -}}
+{{- $_ := set $out $key (concat (default list (index $base $key)) (default list (index $own $key)) | uniq) -}}
+{{- end -}}
+{{- $presets := dict -}}
+{{- range $source := list $base.extraPresets $own.extraPresets -}}
+{{- range $name, $hosts := $source -}}
+{{- $_ := set $presets $name $hosts -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $out "extraPresets" $presets -}}
+{{- $domain := printf ".svc.%s" (default "cluster.local" $.Values.substrate.clusterDomain) -}}
+{{- range $key, $defaultPorts := dict "httpRules" list "httpsRules" (list 443) -}}
+{{- $rules := default list (index $own $key) -}}
+{{- $replaced := dict -}}
+{{- range $rule := $rules -}}
+{{- range $host := $rule.hostnames -}}
+{{- range $port := default $defaultPorts $rule.ports -}}
+{{- $_ := set $replaced (printf "%s:%d" (lower $host | replace $domain ".svc") (int $port)) true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $rule := default list (index $base $key) -}}
+{{- $ports := default $defaultPorts $rule.ports -}}
+{{- $hosts := list -}}
+{{- $split := list -}}
+{{- range $host := $rule.hostnames -}}
+{{- $left := list -}}
+{{- range $port := $ports -}}
+{{- if not (hasKey $replaced (printf "%s:%d" (lower $host | replace $domain ".svc") (int $port))) -}}
+{{- $left = append $left $port -}}
+{{- end -}}
+{{- end -}}
+{{- if eq (len $left) (len $ports) -}}
+{{- $hosts = append $hosts $host -}}
+{{- else if $left -}}
+{{- $split = append $split (merge (dict "hostnames" (list $host) "ports" $left) (deepCopy $rule)) -}}
+{{- end -}}
+{{- end -}}
+{{- if $hosts -}}
+{{- $rules = append $rules (set (deepCopy $rule) "hostnames" $hosts) -}}
+{{- end -}}
+{{- $rules = concat $rules $split -}}
+{{- end -}}
+{{- $_ := set $out $key (uniq $rules) -}}
+{{- end -}}
+{{- include "ate-ci-runner.egressYaml" $out -}}
+{{- else -}}
+{{- include "ate-ci-runner.egressYaml" (omit $own "inherit") -}}
+{{- end -}}
+{{- end -}}
+
+{{/* "true" or "false": whether the cold-queue gate counts all actors in the atespace. */}}
+{{- define "ate-ci-runner.coldQueueCountAllActors" -}}
+{{- $set := .Values.tagRefresh.coldQueue.countAllActors -}}
+{{- if kindIs "invalid" $set -}}
+{{- $set = include "ate-ci-runner.remoteEnabled" . -}}
+{{- end -}}
+{{- if $set -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/* DurableDir volumes of the seed template as YAML (name: mount path). */}}
+{{- define "ate-ci-runner.durableDirs" -}}
+{{- $dirs := deepCopy (default dict .Values.seedRefresh.durableDirs) -}}
+{{- if hasKey $dirs "workspace" -}}
+{{- if not $dirs.workspace -}}
+{{- $dirs = omit $dirs "workspace" -}}
+{{- end -}}
+{{- else if .Values.tagRefresh.enabled -}}
+{{- $taken := has "/ws" (values $dirs) -}}
+{{- range .Values.seedRefresh.imageVolumes -}}
+{{- if or (eq (toString .name) "workspace") (eq (toString .mountPath) "/ws") -}}
+{{- $taken = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $taken -}}
+{{- $_ := set $dirs "workspace" "/ws" -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $dirs -}}
+{{- end -}}
+
+{{/*
+Registry of an image reference. Like the refresher, it takes the first path component as the registry
+only if that has a "." or ":".
+*/}}
+{{- define "ate-ci-runner.imageRegistry" -}}
+{{- $parts := splitList "/" (toString . | trim) -}}
+{{- if and (gt (len $parts) 1) (regexMatch "[.:]" (first $parts)) -}}
+{{- first $parts -}}
+{{- else -}}
+docker.io
+{{- end -}}
+{{- end -}}
+
+{{/* Registry of the seed image as YAML (hosts, port), for network policies. */}}
+{{- define "ate-ci-runner.seedRegistry" -}}
+{{- $registry := .Values.seedRefresh.registryHost -}}
+{{- with .Values.seedRefresh.image -}}
+{{- $registry = include "ate-ci-runner.imageRegistry" . -}}
+{{- end -}}
+{{- $port := regexFind ":[0-9]+$" $registry -}}
+{{- $host := trimSuffix $port $registry -}}
+{{- $hosts := has $host (list "docker.io" "index.docker.io") | ternary (list "index.docker.io" "auth.docker.io") (list $host) -}}
+{{- toYaml (dict "hosts" $hosts "port" (default "443" (trimPrefix ":" $port))) -}}
+{{- end -}}
+
+{{/*
+Ports of the registries that seedRefresh reads, as a YAML list that starts with 443. It does not look
+up image volumes with a digest.
+*/}}
+{{- define "ate-ci-runner.seedRegistryPorts" -}}
+{{- $ports := list 443 (include "ate-ci-runner.seedRegistry" . | fromYaml).port -}}
+{{- range .Values.seedRefresh.imageVolumes -}}
+{{- if not (contains "@" (toString .reference)) -}}
+{{- $ports = append $ports (include "ate-ci-runner.imageRegistry" .reference | regexFind ":[0-9]+$" | trimPrefix ":" | default "443") -}}
+{{- end -}}
+{{- end -}}
+{{- $unique := list -}}
+{{- range $ports -}}
+{{- $unique = append $unique (int .) -}}
+{{- end -}}
+{{- toYaml (uniq $unique) -}}
+{{- end -}}
+
 {{- define "ate-ci-runner.tagRefreshServiceAccountName" -}}
 {{- if .Values.tagRefresh.serviceAccountName -}}
 {{- .Values.tagRefresh.serviceAccountName -}}
@@ -114,19 +287,111 @@ app.kubernetes.io/component: controller
 {{- end -}}
 {{- end -}}
 
+{{/* Non-empty when the release also runs the remote pod. */}}
+{{- define "ate-ci-runner.remoteEnabled" -}}
+{{- if (.Values.remote).enabled -}}
+{{- if eq .Values.provider.type "remote" -}}
+{{- fail "use either provider.type=remote or remote.enabled=true, not both" -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{/*
-HTTP API of the webhook or remote provider as YAML, or empty for a provider without one:
+Prefix of the session actors of the remote pod. Each controller deletes the unknown actors with its
+prefix. The default starts with the prefix of the CI runners, so the controller gets
+--exclude-actor-prefix. The remote pod has no exclusion, so its prefix must not cover other actors. CI
+runners are named <substrate.actorPrefix><8 hex digits>.
+*/}}
+{{- define "ate-ci-runner.remoteActorPrefix" -}}
+{{- $ci := include "ate-ci-runner.actorPrefix" . -}}
+{{- $prefix := default (printf "%sremote-" $ci) .Values.remote.actorPrefix -}}
+{{- if hasPrefix $prefix $ci -}}
+{{- fail (printf "remote.actorPrefix (%s) must differ from substrate.actorPrefix (%s) and must not be the start of it" $prefix $ci) -}}
+{{- end -}}
+{{- if and (hasPrefix $ci $prefix) (regexMatch "^[0-9a-f]" (trimPrefix $ci $prefix)) -}}
+{{- fail (printf "remote.actorPrefix (%s) must not continue substrate.actorPrefix (%s) with a hex digit (0-9, a-f), because the names of generated CI runners have a hex suffix; use for example %sremote-" $prefix $ci $ci) -}}
+{{- end -}}
+{{- if and .Values.tagRefresh.enabled (hasPrefix $prefix .Values.tagRefresh.maintActorPrefix) -}}
+{{- fail (printf "remote.actorPrefix (%s) must not be the start of tagRefresh.maintActorPrefix (%s)" $prefix .Values.tagRefresh.maintActorPrefix) -}}
+{{- end -}}
+{{- $prefix -}}
+{{- end -}}
+
+{{/*
+The two pods that run `serve`, as YAML with the same keys, so that one set of templates renders both:
+the controller of provider.type, and the optional remote pod of remote.enabled.
+  type:       provider type
+  component:  app.kubernetes.io/component, and the container name
+  name:       object name
+  longName:   name before it is shortened
+  path:       values path of config, for error messages
+  config:     provider settings
+  secret:     Secret with the provider credentials; secretPath is its values path
+  actorPrefix, minRunners, maxRunners, resources
+*/}}
+{{- define "ate-ci-runner.controllerPod" -}}
+{{- $type := .Values.provider.type -}}
+{{- $name := include "ate-ci-runner.fullname" . -}}
+{{- toYaml (dict
+  "type" $type
+  "component" "controller"
+  "name" $name
+  "longName" $name
+  "path" (printf "provider.%s" $type)
+  "config" (default dict (index .Values.provider $type))
+  "secret" .Values.provider.existingSecret
+  "secretPath" "provider.existingSecret"
+  "actorPrefix" (include "ate-ci-runner.actorPrefix" .)
+  "minRunners" .Values.runners.min
+  "maxRunners" .Values.runners.max
+  "resources" .Values.resources
+) -}}
+{{- end -}}
+
+{{- define "ate-ci-runner.remotePod" -}}
+{{- if include "ate-ci-runner.remoteEnabled" . -}}
+{{- $secret := .Values.remote.existingSecret -}}
+{{- if and $secret (eq $secret (default "" .Values.provider.existingSecret)) -}}
+{{- fail "remote.existingSecret must not be provider.existingSecret, because the remote pod must not get the CI credentials" -}}
+{{- end -}}
+{{- toYaml (dict
+  "type" "remote"
+  "component" "remote"
+  "name" (include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "remote"))
+  "longName" (printf "%s-remote" (include "ate-ci-runner.fullname" .))
+  "path" "remote"
+  "config" .Values.remote
+  "secret" $secret
+  "secretPath" "remote.existingSecret"
+  "actorPrefix" (include "ate-ci-runner.remoteActorPrefix" .)
+  "minRunners" 0
+  "maxRunners" .Values.remote.max
+  "resources" (default .Values.resources .Values.remote.resources)
+) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Selector labels of a pod. Pass (dict "ctx" . "pod" <pod>). */}}
+{{- define "ate-ci-runner.podSelectorLabels" -}}
+{{ include "ate-ci-runner.selectorLabels" .ctx }}
+app.kubernetes.io/component: {{ .pod.component }}
+{{- end -}}
+
+{{/*
+HTTP API of the webhook or remote provider as YAML, or empty for a provider without one. Pass
+(dict "ctx" . "pod" <pod>).
   name:    provider type and port name
   port:    listen port
   service: values of the Service, only if the Service exposes the API
   ingress: network policy peers, only if the network policy opens the port
 */}}
 {{- define "ate-ci-runner.httpAPI" -}}
-{{- $type := .Values.provider.type -}}
+{{- $type := .pod.type -}}
 {{- if has $type (list "webhook" "remote") -}}
-{{- $cfg := index .Values.provider $type -}}
+{{- $cfg := .pod.config -}}
 {{- $api := dict "name" $type "port" (int $cfg.port) -}}
-{{- $peers := index .Values.networkPolicy (printf "%sIngress" $type) -}}
+{{- $peers := index .ctx.Values.networkPolicy (printf "%sIngress" $type) -}}
 {{- $loopback := and (eq $type "remote") (or (hasPrefix "127." $cfg.host) (eq "::1" $cfg.host)) -}}
 {{- if and $cfg.service.enabled (not $loopback) -}}
 {{- $_ := set $api "service" $cfg.service -}}
@@ -140,32 +405,32 @@ HTTP API of the webhook or remote provider as YAML, or empty for a provider with
 {{- end -}}
 {{- end -}}
 
-{{/* Non-empty when the provider needs provider.existingSecret. */}}
+{{/* Non-empty when the pod needs its Secret. Pass the pod. */}}
 {{- define "ate-ci-runner.needsProviderSecret" -}}
-{{- $remote := .Values.provider.remote -}}
-{{- if not (and (eq .Values.provider.type "remote") (or $remote.allowUnauthenticated (($remote.auth).oidc).issuer)) -}}
+{{- if not (and (eq .type "remote") (or .config.allowUnauthenticated ((.config.auth).oidc).issuer)) -}}
 true
 {{- end -}}
 {{- end -}}
 
-{{/* Per-user authentication flags of the remote provider, for the controller and doctor. */}}
+{{/* Per-user authentication flags of the remote provider, for the pod and doctor. Pass the pod. */}}
 {{- define "ate-ci-runner.remoteAuthArgs" -}}
-{{- $auth := default dict .Values.provider.remote.auth -}}
+{{- $path := printf "%s.auth" .path -}}
+{{- $auth := default dict .config.auth -}}
 {{- $oidc := default dict $auth.oidc -}}
 {{- if and $auth.identityHeader $oidc.issuer -}}
-{{- fail "provider.remote.auth.identityHeader and provider.remote.auth.oidc.issuer are mutually exclusive" -}}
+{{- fail (printf "%[1]s.identityHeader and %[1]s.oidc.issuer are mutually exclusive" $path) -}}
 {{- end -}}
 {{- if and $oidc.issuer (not $oidc.audience) -}}
-{{- fail "provider.remote.auth.oidc.issuer requires provider.remote.auth.oidc.audience" -}}
+{{- fail (printf "%[1]s.oidc.issuer requires %[1]s.oidc.audience" $path) -}}
 {{- end -}}
-{{- if and $oidc.issuer .Values.provider.remote.allowUnauthenticated -}}
-{{- fail "provider.remote.auth.oidc.issuer cannot be combined with provider.remote.allowUnauthenticated" -}}
+{{- if and $oidc.issuer .config.allowUnauthenticated -}}
+{{- fail (printf "%[1]s.oidc.issuer cannot be combined with %[2]s.allowUnauthenticated" $path .path) -}}
 {{- end -}}
 {{- if and $oidc.useSubstrateCA $oidc.caConfigMap -}}
-{{- fail "provider.remote.auth.oidc.useSubstrateCA and provider.remote.auth.oidc.caConfigMap are mutually exclusive" -}}
+{{- fail (printf "%[1]s.oidc.useSubstrateCA and %[1]s.oidc.caConfigMap are mutually exclusive" $path) -}}
 {{- end -}}
 {{- if and $oidc.useSubstrateCA (not $oidc.issuer) -}}
-{{- fail "provider.remote.auth.oidc.useSubstrateCA requires provider.remote.auth.oidc.issuer" -}}
+{{- fail (printf "%[1]s.oidc.useSubstrateCA requires %[1]s.oidc.issuer" $path) -}}
 {{- end -}}
 {{- $args := list -}}
 {{- range $flag, $value := dict
@@ -179,7 +444,7 @@ true
 -}}
 {{- if not (kindIs "invalid" $value) -}}
 {{- if not (kindIs "string" $value) -}}
-{{- fail (printf "provider.remote.auth: %s must be a string (use --set-string)" $flag) -}}
+{{- fail (printf "%s: %s must be a string (use --set-string)" $path $flag) -}}
 {{- end -}}
 {{- if $value -}}
 {{- $args = append $args (printf "--remote-%s=%s" $flag $value) -}}
@@ -188,12 +453,12 @@ true
 {{- end -}}
 {{- if not (kindIs "invalid" $oidc.caConfigMap) -}}
 {{- if not (kindIs "string" $oidc.caConfigMap) -}}
-{{- fail "provider.remote.auth.oidc.caConfigMap must be a string" -}}
+{{- fail (printf "%s.oidc.caConfigMap must be a string" $path) -}}
 {{- end -}}
 {{- if $oidc.caConfigMap -}}
 {{- $caKey := default "ca.crt" $oidc.caKey -}}
 {{- if not (kindIs "string" $caKey) -}}
-{{- fail "provider.remote.auth.oidc.caKey must be a string" -}}
+{{- fail (printf "%s.oidc.caKey must be a string" $path) -}}
 {{- end -}}
 {{- $args = append $args (printf "--remote-oidc-ca-file=/var/run/oidc-ca/%s" $caKey) -}}
 {{- end -}}
@@ -210,7 +475,7 @@ true
 {{- if $names -}}
 {{- range $names -}}
 {{- if contains "," (toString .) -}}
-{{- fail (printf "provider.remote.auth: the name %q must not contain a comma" (toString .)) -}}
+{{- fail (printf "%s: the name %q must not contain a comma" $path (toString .)) -}}
 {{- end -}}
 {{- end -}}
 {{- $args = append $args (printf "--remote-%s=%s" $flag (join "," $names)) -}}
@@ -222,30 +487,52 @@ true
 {{- end -}}
 
 {{/*
-Where the controller fetches the OIDC signing keys from, as YAML. Empty without OIDC.
+Host and port of an http or https URL as YAML, for network policies. Empty for other URLs. Pass
+(dict "ctx" . "url" <url>).
+  internal: true for a Service in the cluster
+  fqdn:     true if toFQDNs can match the host: not in the cluster, localhost, or an IP address
+*/}}
+{{- define "ate-ci-runner.urlAddress" -}}
+{{- $url := toString .url | trim -}}
+{{- if regexMatch "(?i)^https?://" $url -}}
+{{- $parsed := urlParse $url -}}
+{{- $address := lower $parsed.host -}}
+{{- $port := regexFind ":[0-9]+$" $address -}}
+{{- $host := trimSuffix $port $address -}}
+{{- $clusterDomain := default "cluster.local" .ctx.Values.substrate.clusterDomain -}}
+{{- $internal := or (hasSuffix ".svc" $host) (hasSuffix ".svc.cluster.local" $host) (hasSuffix (printf ".svc.%s" $clusterDomain) $host) -}}
+{{- toYaml (dict
+  "host" $host
+  "port" (default (eq (lower $parsed.scheme) "http" | ternary "80" "443") (trimPrefix ":" $port))
+  "internal" $internal
+  "fqdn" (not (or $internal (eq $host "localhost") (regexMatch "^([0-9.]+|\\[.*\\])$" $host)))
+) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Where the pod fetches the OIDC signing keys from, as YAML. Empty without OIDC. Pass
+(dict "ctx" . "pod" <pod>).
   host, port:   only for a host outside the cluster; toFQDNs cannot match one inside the cluster
   substrateIDP: true with useSubstrateCA
   clusterHost:  only with useSubstrateCA, for a host inside the cluster
   clusterFQDN:  only if clusterHost is a short .svc name
 */}}
 {{- define "ate-ci-runner.oidcEgress" -}}
-{{- $oidc := default dict (.Values.provider.remote.auth).oidc -}}
-{{- if and (eq .Values.provider.type "remote") $oidc.issuer -}}
-{{- $address := (urlParse (default $oidc.issuer $oidc.jwksUrl)).host | lower -}}
-{{- $port := regexFind ":[0-9]+$" $address -}}
-{{- $host := trimSuffix $port $address -}}
-{{- $clusterDomain := default "cluster.local" .Values.substrate.clusterDomain -}}
-{{- $internal := or (hasSuffix ".svc" $host) (hasSuffix ".svc.cluster.local" $host) (hasSuffix (printf ".svc.%s" $clusterDomain) $host) -}}
-{{- if not (or $internal (eq $host "localhost") (regexMatch "^([0-9.]+|\\[.*\\])$" $host)) -}}
-host: {{ $host | quote }}
-port: {{ default "443" (trimPrefix ":" $port) | quote }}
+{{- $oidc := default dict (.pod.config.auth).oidc -}}
+{{- if and (eq .pod.type "remote") $oidc.issuer -}}
+{{- $address := include "ate-ci-runner.urlAddress" (dict "ctx" .ctx "url" (default $oidc.issuer $oidc.jwksUrl)) | fromYaml -}}
+{{- $clusterDomain := default "cluster.local" .ctx.Values.substrate.clusterDomain -}}
+{{- if $address.fqdn -}}
+host: {{ $address.host | quote }}
+port: {{ $address.port | quote }}
 {{- end }}
 {{- if $oidc.useSubstrateCA }}
 substrateIDP: true
-{{- if $internal }}
-clusterHost: {{ $host | quote }}
-{{- if hasSuffix ".svc" $host }}
-clusterFQDN: {{ printf "%s.%s" $host $clusterDomain | quote }}
+{{- if $address.internal }}
+clusterHost: {{ $address.host | quote }}
+{{- if hasSuffix ".svc" $address.host }}
+clusterFQDN: {{ printf "%s.%s" $address.host $clusterDomain | quote }}
 {{- end }}
 {{- end }}
 {{- end -}}
@@ -259,7 +546,7 @@ clusterFQDN: {{ printf "%s.%s" $host $clusterDomain | quote }}
 {{- fail "trigger.enabled requires tagRefresh.enabled or seedRefresh.enabled" -}}
 {{- end -}}
 {{- $port := splitList ":" (required "trigger.addr is required when trigger.enabled=true" .Values.trigger.addr) | last | int -}}
-{{- $api := include "ate-ci-runner.httpAPI" . | fromYaml -}}
+{{- $api := include "ate-ci-runner.httpAPI" (dict "ctx" . "pod" (include "ate-ci-runner.controllerPod" . | fromYaml)) | fromYaml -}}
 {{- if and (not .Values.trigger.standalone) (or (eq $port (int .Values.metrics.port)) (and $api (eq $port (int $api.port)))) -}}
 {{- fail (printf "trigger.addr port %d is already used by the metrics or %s listener" $port (default "provider" $api.name)) -}}
 {{- end -}}
@@ -285,25 +572,25 @@ Name of the standalone trigger objects: <fullname>-trigger. A StatefulSet name h
 {{- include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "trigger") -}}
 {{- end -}}
 
-{{/* Non-empty when the controller is a StatefulSet, whose pod is always <fullname>-0. */}}
-{{- define "ate-ci-runner.controllerStatefulSet" -}}
-{{- if and (eq .Values.provider.type "remote") .Values.provider.remote.statefulSet -}}
-{{- if gt (len (include "ate-ci-runner.fullname" .)) 52 -}}
-{{- fail "provider.remote.statefulSet requires a full name of at most 52 characters; set fullnameOverride" -}}
+{{/* Non-empty when the pod belongs to a StatefulSet, so that it is always <name>-0. Pass the pod. */}}
+{{- define "ate-ci-runner.statefulSet" -}}
+{{- if and (eq .type "remote") .config.statefulSet -}}
+{{- if gt (len .longName) 52 -}}
+{{- fail (printf "%s.statefulSet requires the name %s to have at most 52 characters; set fullnameOverride" .path .longName) -}}
 {{- end -}}
 true
 {{- end -}}
 {{- end -}}
 
-{{/* Dedicated headless governing Service for StatefulSet mode (<= 61 chars since fullname <= 52). */}}
-{{- define "ate-ci-runner.controllerHeadlessServiceName" -}}
-{{- printf "%s-headless" (include "ate-ci-runner.fullname" .) -}}
+{{/* Dedicated headless governing Service for StatefulSet mode (<= 61 chars since the name <= 52). */}}
+{{- define "ate-ci-runner.headlessServiceName" -}}
+{{- printf "%s-headless" .name -}}
 {{- end -}}
 
-{{/* Non-empty when the controller needs a Kubernetes API token. */}}
+{{/* Non-empty when the pod needs a Kubernetes API token. Pass (dict "ctx" . "pod" <pod>). */}}
 {{- define "ate-ci-runner.needsKubeAPI" -}}
-{{- $trigger := include "ate-ci-runner.triggerEnabled" . -}}
-{{- if or .Values.workerPool.protectBusyPods (and $trigger (not .Values.trigger.standalone)) -}}
+{{- $trigger := and (eq .pod.component "controller") (include "ate-ci-runner.triggerEnabled" .ctx) (not .ctx.Values.trigger.standalone) -}}
+{{- if or (include "ate-ci-runner.protectBusyPods" .ctx) $trigger -}}
 true
 {{- end -}}
 {{- end -}}
@@ -387,12 +674,21 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* Auto-derive HPA maxReplicas = ceil(runners.max / runners.perWorker) unless overridden. */}}
+{{/* Actors of this release that can hold a worker: runners.max, plus remote.max with the remote pod. */}}
+{{- define "ate-ci-runner.maxActors" -}}
+{{- $max := max 1 (int .Values.runners.max) -}}
+{{- if include "ate-ci-runner.remoteEnabled" . -}}
+{{- $max = add $max (int .Values.remote.max) -}}
+{{- end -}}
+{{- $max -}}
+{{- end -}}
+
+{{/* Auto-derive HPA maxReplicas = ceil(maxActors / runners.perWorker) unless overridden. */}}
 {{- define "ate-ci-runner.hpaMaxReplicas" -}}
 {{- if not (kindIs "invalid" .Values.hpa.maxReplicas) -}}
 {{- int .Values.hpa.maxReplicas -}}
 {{- else -}}
-{{- $max := max 1 (int .Values.runners.max) -}}
+{{- $max := include "ate-ci-runner.maxActors" . | int -}}
 {{- $per := max 1 (int .Values.runners.perWorker) -}}
 {{- $min := include "ate-ci-runner.hpaMinReplicas" . | int -}}
 {{- max $min (div (add $max (sub $per 1)) $per) -}}
@@ -408,12 +704,12 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* Auto-derive KEDA maxReplicaCount = ceil(runners.max / runners.perWorker) unless overridden. */}}
+{{/* Auto-derive KEDA maxReplicaCount = ceil(maxActors / runners.perWorker) unless overridden. */}}
 {{- define "ate-ci-runner.kedaMaxReplicas" -}}
 {{- if not (kindIs "invalid" .Values.keda.maxReplicaCount) -}}
 {{- int .Values.keda.maxReplicaCount -}}
 {{- else -}}
-{{- $max := max 1 (int .Values.runners.max) -}}
+{{- $max := include "ate-ci-runner.maxActors" . | int -}}
 {{- $per := max 1 (int .Values.runners.perWorker) -}}
 {{- $min := include "ate-ci-runner.kedaMinReplicas" . | int -}}
 {{- max 1 (max $min (div (add $max (sub $per 1)) $per)) -}}
@@ -447,19 +743,19 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* ConfigMap with the CA bundle of the OIDC issuer, or empty. */}}
+{{/* ConfigMap with the CA bundle of the OIDC issuer, or empty. Pass the pod. */}}
 {{- define "ate-ci-runner.oidcCAConfigMap" -}}
-{{- if eq .Values.provider.type "remote" -}}
-{{- ((.Values.provider.remote.auth).oidc).caConfigMap -}}
+{{- if eq .type "remote" -}}
+{{- ((.config.auth).oidc).caConfigMap -}}
 {{- end -}}
 {{- end -}}
 
 {{/*
-Volumes that hold the controller's identity and credentials, shared by the Deployment and the
-doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes API token>).
+Volumes that hold the identity and credentials of a pod, shared by the workloads and the doctor test
+pod. Pass (dict "ctx" . "pod" <pod> "kubeAPI" <non-empty to mount a Kubernetes API token>).
 */}}
 {{- define "ate-ci-runner.controllerVolumeMounts" -}}
-{{- if include "ate-ci-runner.needsProviderSecret" .ctx -}}
+{{- if include "ate-ci-runner.needsProviderSecret" .pod -}}
 - name: ci-secret
   mountPath: /var/run/ci-secret
   readOnly: true
@@ -476,7 +772,7 @@ doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes A
 - name: router-ca
   mountPath: /var/run/router-ca
   readOnly: true
-{{- if include "ate-ci-runner.oidcCAConfigMap" .ctx }}
+{{- if include "ate-ci-runner.oidcCAConfigMap" .pod }}
 - name: oidc-ca
   mountPath: /var/run/oidc-ca
   readOnly: true
@@ -489,10 +785,10 @@ doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes A
 {{- end -}}
 
 {{- define "ate-ci-runner.controllerVolumes" -}}
-{{- if include "ate-ci-runner.needsProviderSecret" .ctx -}}
+{{- if include "ate-ci-runner.needsProviderSecret" .pod -}}
 - name: ci-secret
   secret:
-    secretName: {{ required "provider.existingSecret is required" .ctx.Values.provider.existingSecret | quote }}
+    secretName: {{ required (printf "%s is required%s" .pod.secretPath (eq .pod.type "remote" | ternary (printf ", unless %s.auth.oidc.issuer or %s.allowUnauthenticated is set" .pod.path .pod.path) "")) .pod.secret | quote }}
     defaultMode: 0440
 {{ end -}}
 - name: egress-config
@@ -521,7 +817,7 @@ doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes A
             matchLabels:
               podcert.ate.dev/canarying: live
           path: trust-bundle.pem
-{{- with include "ate-ci-runner.oidcCAConfigMap" .ctx }}
+{{- with include "ate-ci-runner.oidcCAConfigMap" .pod }}
 - name: oidc-ca
   configMap:
     name: {{ . | quote }}

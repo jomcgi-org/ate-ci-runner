@@ -31,7 +31,7 @@ Warm scripts run on `main`; CI jobs and `exec` sessions fork from the resulting 
 
 Warm scripts and `exec` sync run `git clean -fd`, so anything you want to keep in `/ws` must be in `.gitignore`. Put writable caches in `durableDirs` and shared read-only toolchains in [`imageVolumes`](docs/cli.md#volumes).
 
-Other examples: [incremental tags](examples/incremental-tags-values.yaml), [generated Bazel manifests with KEDA](examples/generated-bazel-values.yaml), [microVM workers](examples/microvm-values.yaml).
+Other examples: [incremental tags for Bazel with remote sessions](examples/incremental-tags-values.yaml), [generated Bazel manifests with KEDA](examples/generated-bazel-values.yaml), [microVM workers](examples/microvm-values.yaml).
 
 ## Install and verify
 
@@ -52,6 +52,29 @@ Other examples: [incremental tags](examples/incremental-tags-values.yaml), [gene
 
 ### Install the chart
 
+A GitHub repository needs only these values. The chart derives the scale set, atespace, prefixes and pool names from the release name, and the git URL from `registrationUrl`:
+
+```yaml
+provider:
+  existingSecret: github-app-runner-secret
+  github:
+    registrationUrl: https://github.com/my-org/my-repo
+workerPool:
+  enabled: true
+seedRefresh:
+  enabled: true
+  image: ghcr.io/my-org/my-repo/seed:main
+  warmGitSync: true
+  warmCmd: ./scripts/warm.sh        # runs in a checkout of the target revision
+tagRefresh:
+  enabled: true
+remote:                             # optional: `ate-ci-runner exec` sessions
+  enabled: true
+  existingSecret: ci-remote-token   # not the GitHub App Secret
+```
+
+Jobs select the runners with `runs-on: ate-ci-runner`, the full name of the release.
+
 Bazel example (from a checkout of this repo):
 
 1. [Build and push a Bazel seed image](examples/bazel-seed/).
@@ -60,12 +83,12 @@ Bazel example (from a checkout of this repo):
 4. Install the signed chart (each [release](https://github.com/jomcgi-org/ate-ci-runner/releases) pins its controller image by digest):
 
 ```bash
-export CHART_VERSION=0.9.0
+export CHART_VERSION=0.12.0
 helm upgrade --install ate-ci-runner \
   oci://ghcr.io/jomcgi-org/charts/ate-ci-runner --version "${CHART_VERSION}" \
   --namespace ate-system \
   -f examples/bazel-values.yaml \
-  --set seedRefresh.imageRepo=my-org/my-repo/bazel-seed \
+  --set seedRefresh.image=ghcr.io/my-org/my-repo/bazel-seed:main \
   --set provider.github.registrationUrl=https://github.com/my-org/my-repo \
   --set doctor.testHook.enabled=true
 ```
@@ -76,6 +99,18 @@ Once `seedRefresh` creates the template, run [`doctor`](docs/cli.md#doctor):
 helm test ate-ci-runner --namespace ate-system
 ```
 
+**Upgrade from v0.11 or earlier:** some defaults changed, so set the old values if you relied on them:
+
+| Value | Old default | Effect of the new default |
+|---|---|---|
+| `provider.github.scaleSetName` | `ate-ci-runner` | Full name of the release: a new scale set for other release names |
+| `workerPool.name`, `workerPool.workloadLabel` | `ci-runners` | Full name of the release: a new pool |
+| `workerPool.namespace` | `substrate-ci-runners` | `substrate-<full name>` |
+| `substrate.clusterDomain` | `""` | `cluster.local`, added to short `.svc` names |
+| `seedRefresh.durableDirs.workspace` | None | `/ws` with `tagRefresh`. It hides files that the image has in `/ws`; `""` turns it off |
+| `tagRefresh.egress.inherit` | None (`false`) | Maintenance actors also get `egress` |
+| `workerPool.protectBusyPods` | `false` | On with `hpa` or `keda`, and adds a pod `Role` |
+
 Without a GitHub App, use the [webhook provider](docs/providers.md#webhook-jobs) (still requires a seed image).
 
 ### Run a stack example
@@ -83,7 +118,7 @@ Without a GitHub App, use the [webhook provider](docs/providers.md#webhook-jobs)
 For the Rust, Node.js, Go, and PostgreSQL examples (public repo and seed image): create the `ci-runners-github-app` Secret, replace `example-org/hello` in `values.yaml`, set `CHART_VERSION`, and run from the example directory:
 
 ```bash
-image="ghcr.io/example-org/hello/$(basename "$PWD"):main"   # must match seedRefresh.imageRepo
+image="ghcr.io/example-org/hello/$(basename "$PWD"):main"   # must match seedRefresh.image
 docker build -t "$image" .
 docker push "$image"
 helm upgrade --install ate-ci-runner \
@@ -93,7 +128,7 @@ helm upgrade --install ate-ci-runner \
 
 Wait for `tagRefresh` to publish its first verified tag before sending jobs: **the base template alone has an empty `/ws`.**
 
-To run local worktree commands against the same snapshots, [install a second release](docs/providers.md#install-a-second-release).
+To run local worktree commands against the same snapshots, [add sessions to the release](docs/providers.md#add-sessions-to-a-release).
 
 ## Measured latency
 
@@ -107,7 +142,7 @@ Measured over 14 days on k3s with gVisor (`systrap`) workers and in-cluster Gara
 
 - **Warm from a protected branch only.** Every fork inherits what the warm script leaves in files and memory.
 - **Jobs cannot change the snapshot.** The first `/dispatch` or `/exec` permanently locks `/warm` in that actor.
-- **Split cache egress for untrusted PRs.** Runner egress (`egress`) and warmup egress (`tagRefresh.egress`) are configured separately: share a writable cache on trusted repos, or give untrusted PRs read-only cache access and keep writes in `tagRefresh.egress`.
+- **Split cache egress for untrusted PRs.** Warmup actors get `egress` plus `tagRefresh.egress`; runners get only `egress`. Share a writable cache on trusted repos, or give untrusted PRs read-only cache access and keep writes in `tagRefresh.egress`.
 - **Keep credentials and production data out of snapshots, images, warm scripts and fixtures.** Every fork can read them.
 
 ## Reference

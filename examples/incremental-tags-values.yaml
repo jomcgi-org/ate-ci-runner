@@ -1,137 +1,94 @@
-# Example Helm values for incremental same-template Substrate Tag snapshots
-# (ate-ci-runner v0.5.0+).
+# Example Helm values for incremental warm tags: Bazel with remote execution, CI runners, and remote
+# sessions from one release.
 #
-# Instead of rebuilding OCI workspace images on every commit, keep the base
-# runtime image immutable (only rebuilt on toolchain/runner upgrades) and let
-# `tagRefresh` maintain a rolling chain of warm memory+rootfs Substrate Tags
-# tracking `main`. Ephemeral PR runners fork from the newest verified tag with
-# a hot build-tool JVM and a strictly read-only RBE Action Cache (set
-# `runners.min > 0` for ~0s job-facing wait on multi-GiB snapshots; see docs/performance.md).
+# The seed image holds only the toolchain. Large external repositories come from a read-only OCI image
+# that no snapshot contains. tagRefresh keeps a chain of warm snapshots of `main`, and CI jobs and
+# `ate-ci-runner exec` sessions fork from the newest one.
+#
+# examples/bazel-seed/README.md shows the images and the warm script. All names, prefixes, and the
+# WorkerPool come from the release name.
 
 provider:
-  type: github
   existingSecret: ci-runners-github-app
   github:
     registrationUrl: https://github.com/example-org/example-repo
-    scaleSetName: ci-incremental-tags
-    labels:
-      - ci-incremental-tags
 
+# CI runners and sessions only read the remote cache (:50051).
 runners:
   cpu: "4"
   memory: 8Gi
   max: 4
-  min: 0
   perWorker: 1
-  warmWorkers: 1
   extraEnv:
-    RBE_ENDPOINT: grpc://nativelink.nativelink.svc.cluster.local:50051
     NATIVELINK_ENDPOINT: grpc://nativelink.nativelink.svc.cluster.local:50051
 
-substrate:
-  atespace: ci-incremental
-  templatePrefix: ci-base-gs-
-  tagPrefix: ci-warm-t-
-  actorPrefix: gh-ci-
-  clusterDomain: cluster.local
-
-# PR runners get read-only RBE Action Cache access.
 egress:
-  presets:
-    - github-actions
-    - bazel-bcr
-    - oci-registries
-    - go-proxy
-    - pypi
-    - npm
-    - rust
+  presets: [github-actions, bazel-bcr, oci-registries, go-proxy, pypi, npm, rust]
   httpRules:
-    - hostnames:
-        - nativelink.nativelink.svc
-      ports:
-        - 50051
+    - hostnames: [nativelink.nativelink.svc]
+      ports: [50051]
 
 workerPool:
   enabled: true
-  namespace: substrate-ci-incremental
-  name: ci-incremental
-  workloadLabel: ci-incremental
 
+# Needs a Prometheus Adapter rule. With remote.enabled, use Option B of
+# examples/prometheus-adapter-rules.yaml, or KEDA.
 hpa:
   enabled: true
 
-# Reconciles the immutable base runtime image (rare toolchain bumps only).
 seedRefresh:
   enabled: true
-  schedule: "0 * * * *"
-  serviceAccountName: ate-client
-  registryHost: ghcr.io
-  imageRepo: example-org/example-repo/ci-base
-  imageTag: main
-  goldenTemplatePrefix: ci-base-gs-
-  containerCommand:
-    - /usr/local/bin/ate-ci-runner
-    - agent
-    - --workspace=/ws
-    - --warm-cmd=/usr/local/bin/warm.sh
-  # Same environment for warm.sh and the CI runner, so Bazel repository rules stay cached:
-  # sanitizeEnv: true
-  # warmEnv:
-  #   HOME: /var/cache/build/.home
-  #   TMPDIR: /var/cache/build/.tmp
-  # Mount large build caches and workspaces on host-backed DurableDir volumes so they
-  # participate in incremental tags without exhausting gVisor's RAM-backed root overlay.
+  image: ghcr.io/example-org/example-repo/ci-base:main
+  # The agent checks out the target revision in /ws, then runs the script of that revision.
+  warmGitSync: true
+  warmCmd: ./tools/ci/bazel-warm.sh
+  # The same environment for the warm script and the CI runner, so Bazel repository rules stay valid.
+  sanitizeEnv: true
+  warmEnv:
+    HOME: /bazel-out/.home
+    TMPDIR: /bazel-out/.tmp
+  imageVolumes:
+    - name: bazel-deps
+      mountPath: /bazel-deps
+      reference: ghcr.io/example-org/example-repo/bazel-deps:main
+  # /ws gets a volume automatically.
   durableDirs:
-    build-cache: /var/cache/build
-    workspace: /ws
+    bazel-out: /bazel-out
 
-# Maintains the rolling incremental Substrate Tag chain on `main` using a
-# dedicated trusted maintenance EgressPolicy + writable RBE Action Cache (:50052).
+# Maintenance actors get the egress above, plus the writable cache (:50052) that runners never reach.
 tagRefresh:
   enabled: true
-  schedule: "*/5 * * * *"
-  serviceAccountName: ate-client
-  tagPrefix: ci-warm-t-
-  git:
-    url: https://github.com/example-org/example-repo.git
-    ref: main
   egress:
-    presets:
-      - github-actions
-      - bazel-bcr
-      - oci-registries
-      - go-proxy
-      - pypi
-      - npm
-      - rust
     httpRules:
-      - hostnames:
-          - nativelink-trusted.nativelink.svc
-        ports:
-          - 50052
+      - hostnames: [nativelink-trusted.nativelink.svc]
+        ports: [50052]
   extraEnv:
-    RBE_ENDPOINT: grpc://nativelink-trusted.nativelink.svc.cluster.local:50052
     NATIVELINK_ENDPOINT: grpc://nativelink-trusted.nativelink.svc.cluster.local:50052
-  keepTags: 2
-  maxChainDepth: 24
-  maxBaseAge: "24h"
-  warmTimeout: "20m"
-  suspendTimeout: "10m"
-  # Optional: do not compete with active CI jobs, but never let tags get older than 45m:
-  # coldQueue:
-  #   enabled: true
-  #   maxIdleRunners: 0
-  #   maxTagAge: "45m"
-  # Optional fail-closed Prometheus pre-flight guard before starting an actor:
+  # Start a new chain every night. The other two limits must be higher than one night of refreshes.
+  rebaseSchedule: "0 3 * * *"
+  maxBaseAge: 30h
+  maxChainDepth: 300
+  # Do not compete with CI jobs and sessions, but never let the newest tag get older than 45 minutes.
+  coldQueue:
+    enabled: true
+    maxTagAge: 45m
+  # Optional fail-closed Prometheus check before an actor starts:
   # preflight:
   #   prometheusUrl: http://prometheus.monitoring.svc:9090
-  #   timeout: "10s"
   #   checks:
   #     - name: ate-free-bytes
   #       minValue: 21474836480
   #       query: min(ate_filesystem_available_bytes)
 
+# `ate-ci-runner exec` sessions in a second pod, which does not mount the GitHub App key.
+remote:
+  enabled: true
+  existingSecret: ci-remote-token   # key: token
+
 networkPolicy:
   mode: cilium
-  substrateNamespace: ate-system
-  allowSubstrateApiIngress: true
+  # Only pods in this namespace reach the session API. `kubectl port-forward` works without a rule.
+  remoteIngress:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: dev-workspaces

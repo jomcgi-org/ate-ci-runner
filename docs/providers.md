@@ -6,7 +6,13 @@ The [README](../README.md) compares the `github`, `webhook` and `remote` modes.
 
 Create a Secret named `webhook-runner-secret` with a `token` key (Bearer), an `hmac-secret` key (v1 HMAC), or both. Then choose where the seed image comes from:
 
-- **Stack example:** add `--set provider.type=webhook,provider.existingSecret=webhook-runner-secret` to the [install command](../README.md#run-a-stack-example).
+- **Stack example:** add these flags to the [install command](../README.md#run-a-stack-example). Only the `github` provider can infer `tagRefresh.git.url`, so set it to your repository:
+
+  ```bash
+  --set provider.type=webhook,provider.existingSecret=webhook-runner-secret \
+  --set tagRefresh.git.url=https://github.com/example-org/hello.git
+  ```
+
 - **Seed built in the cluster:** [examples/webhook-values.yaml](../examples/webhook-values.yaml) builds a Bazel seed with `seedBuilder`. First replace its `my-org` base image, Git URL and image repositories, and create `registry-push-secret` with registry push credentials.
 
 [Authenticate](../SECURITY.md#webhook-provider-authentication--tls) a `POST /v1/jobs` request. This body tests the Rust snapshot at its warmed revision:
@@ -35,43 +41,64 @@ flowchart LR
   agent -->|"fetches a missing base commit"| origin["Git origin"]
 ```
 
-### Install a second release
+### Add sessions to a release
 
-Install `remote` next to the release that makes the snapshots. It needs:
+Set `remote.enabled: true` in the `github` or `webhook` release that makes the snapshots. The chart adds a second pod, `<fullname>-remote`. Sessions need:
 
 - a seed image with `git` and an `ate-ci-runner` agent that serves `POST /exec`;
 - a git repository in the workspace with an `origin` remote, and egress to that host for missing base commits;
-- its own `substrate.actorPrefix`, because each controller deletes unknown actors with its prefix;
-- a WorkerPool with room for `runners.max` of all releases that share it.
+- a WorkerPool with room for `runners.max` and `remote.max`.
 
-For the [stack examples](../README.md#run-a-stack-example), create a `ci-remote-token` Secret with a `token` key. [Set `CHART_VERSION`](../README.md#install-the-chart), then run this from the example directory with the first release's `values.yaml`:
+For the [stack examples](../README.md#run-a-stack-example), create a `ci-remote-token` Secret with a `token` key. [Set `CHART_VERSION`](../README.md#install-the-chart), then run this from the example directory:
+
+```bash
+helm upgrade --install ate-ci-runner \
+  oci://ghcr.io/jomcgi-org/charts/ate-ci-runner --version "${CHART_VERSION}" \
+  --namespace ate-system -f values.yaml \
+  --set remote.enabled=true,remote.existingSecret=ci-remote-token,remote.host=127.0.0.1 \
+  --set runners.max=3,workerPool.replicas=2
+kubectl -n ate-system port-forward deploy/ate-ci-runner-remote 8080:8080
+```
+
+- **Settings:** `remote` has the settings of `provider.remote`. The pod uses the `egress`, `substrate`, `workerPool`, `runners` and ServiceAccount settings of the release.
+- **Credentials:** the pod mounts only `remote.existingSecret`, never `provider.existingSecret`. The chart fails if both name the same Secret, or if there is no Secret, `auth.oidc.issuer` or `allowUnauthenticated`.
+- **Capacity:** `remote.max` limits the sessions that hold a worker. For each of them, the CI controller starts one runner fewer than `runners.max`.
+- **Actor prefix:** sessions use `<substrate.actorPrefix>remote-`, and the CI controller leaves these actors alone. A custom `remote.actorPrefix` must not continue `substrate.actorPrefix` with a hex digit (`0-9`, `a-f`), because CI runners have a hex suffix.
+- **Loopback:** `remote.host=127.0.0.1` disables the Service, so clients connect over port-forward at `http://127.0.0.1:8080`.
+
+To let RBAC for `pods/portforward` name the pod in `resourceNames`, set `remote.statefulSet: true`. The pod is then always `<fullname>-remote-0`:
+
+```bash
+kubectl -n ate-system port-forward pod/ate-ci-runner-remote-0 8080:8080
+```
+
+With a loopback `host`, the chart adds a headless Service without ports, which a StatefulSet requires. A switch between the two kinds replaces the pod and deletes its sessions. `<fullname>-remote` can have at most 52 characters.
+
+### Install a second release
+
+Use a separate release with `provider.type: remote` only if sessions need other `egress` or `runners` settings than CI jobs. It cannot set `remote.enabled`. Give it its own `substrate.actorPrefix`, because each controller deletes unknown actors with its prefix. From the example directory, with the first release's `values.yaml`:
 
 ```bash
 helm upgrade --install ate-ci-remote \
   oci://ghcr.io/jomcgi-org/charts/ate-ci-runner --version "${CHART_VERSION}" \
   --namespace ate-system -f values.yaml \
   --set provider.type=remote,provider.existingSecret=ci-remote-token,provider.remote.host=127.0.0.1 \
-  --set serviceAccount.create=false,serviceAccount.name=ate-ci-runner,substrate.actorPrefix=remote- \
+  --set serviceAccount.create=false,serviceAccount.name=ate-ci-runner \
+  --set substrate.atespace=ate-ci-runner,substrate.templatePrefix=ate-ci-runner-gs- \
+  --set substrate.tagPrefix=ate-ci-runner-t-,substrate.actorPrefix=remote- \
+  --set workerPool.namespace=substrate-ate-ci-runner,workerPool.name=ate-ci-runner \
   --set workerPool.enabled=false,seedRefresh.enabled=false,tagRefresh.enabled=false
 kubectl -n ate-system port-forward deploy/ate-ci-remote-ate-ci-runner 8080:8080
 ```
 
-This release shares the first controller's ServiceAccount, pool, and tags. `provider.remote.host=127.0.0.1` disables the Service so clients connect over port-forward at `http://127.0.0.1:8080`.
-
-To let RBAC for `pods/portforward` name the pod in `resourceNames`, set `provider.remote.statefulSet: true`. The controller then runs as a StatefulSet, and its pod is always `<fullname>-0`:
-
-```bash
-kubectl -n ate-system port-forward pod/ate-ci-remote-ate-ci-runner-0 8080:8080
-```
-
-With a loopback `host`, the chart adds a headless Service without ports, which a StatefulSet requires. A switch between the two kinds replaces the controller and deletes its sessions. `<fullname>` can have at most 52 characters.
+This release shares the first controller's ServiceAccount, pool, and tags. With `provider.remote.statefulSet: true`, its pod is always `<fullname>-0`.
 
 For a values file with a Service, see [examples/remote-values.yaml](../examples/remote-values.yaml).
 
 ### Run a command
 
 ```bash
-export ATE_REMOTE_SERVER=http://127.0.0.1:8080   # or http://ate-ci-remote-ate-ci-runner.ate-system.svc:8080
+export ATE_REMOTE_SERVER=http://127.0.0.1:8080   # or http://ate-ci-runner-remote.ate-system.svc:8080
 export ATE_REMOTE_TOKEN=...            # or --token-file
 ate-ci-runner exec -- make test
 ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
@@ -109,22 +136,21 @@ A command never starts twice. If the start response is lost (for example, on a r
 
 ### Separate the users
 
-By default, all clients share one token and all sessions. `provider.remote.auth` identifies each user and gives them separate sessions, even for the same session ID. Read [the security notes](../SECURITY.md#authentication-per-user) first.
+By default, all clients share one token and all sessions. `remote.auth` (`provider.remote.auth` in a separate release) identifies each user and gives them separate sessions, even for the same session ID. Read [the security notes](../SECURITY.md#authentication-per-user) first.
 
 **OIDC:** the controller verifies the JWT of each request. No Secret is necessary.
 
 ```yaml
-provider:
-  type: remote
-  remote:
-    maxActivePerUser: 1
-    auth:
-      oidc:
-        issuer: https://idp.example.com
-        audience: ate-ci-runner
-        groupsClaim: groups
-      allowedGroups: [developers]
-      adminGroups: [platform]
+remote:
+  enabled: true
+  maxActivePerUser: 1
+  auth:
+    oidc:
+      issuer: https://idp.example.com
+      audience: ate-ci-runner
+      groupsClaim: groups
+    allowedGroups: [developers]
+    adminGroups: [platform]
 ```
 
 ```bash
@@ -139,16 +165,15 @@ ate-ci-runner exec -- make test
 **Substrate actors as users:** the controller can verify the actor JWTs of Agent Substrate. `useSubstrateCA: true` trusts the CA of `ate-idp-server`, which the pods already mount. It cannot be combined with `caConfigMap`.
 
 ```yaml
-provider:
-  type: remote
-  remote:
-    auth:
-      oidc:
-        issuer: https://idp.ate-system.svc
-        audience: ate-ci-runner
-        groupsClaim: /actor.ate.dev/atespace
-        useSubstrateCA: true
-      allowedGroups: [my-atespace]
+remote:
+  enabled: true
+  auth:
+    oidc:
+      issuer: https://idp.ate-system.svc
+      audience: ate-ci-runner
+      groupsClaim: /actor.ate.dev/atespace
+      useSubstrateCA: true
+    allowedGroups: [my-atespace]
 ```
 
 Set `allowedGroups`: without an allowlist, the actors of every atespace, and the workers that act for them, may use the API. The user is `actor/<atespace>/<name>`.
@@ -156,13 +181,12 @@ Set `allowedGroups`: without an allowlist, the actors of every atespace, and the
 **Authenticating proxy:** the proxy sends the user in a header, and its own credentials from `existingSecret`.
 
 ```yaml
-provider:
-  type: remote
+remote:
+  enabled: true
   existingSecret: ci-remote-proxy-token
-  remote:
-    auth:
-      identityHeader: X-Forwarded-User
-      groupsHeader: X-Forwarded-Groups   # comma-separated
+  auth:
+    identityHeader: X-Forwarded-User
+    groupsHeader: X-Forwarded-Groups   # comma-separated
 ```
 
 Clients then authenticate to the proxy, for example with `--auth-header=X-Mesh-Authorization` or `--header=CF-Access-Client-Id=...`.
@@ -181,11 +205,13 @@ Clients then authenticate to the proxy, for example with `--auth-header=X-Mesh-A
 | Suspended, but no worker is free for 10 seconds | The next command forks a new sandbox, because standby CI runners in the atespace yield only to new sandboxes. If the fork gets no worker either, the suspended sandbox is kept |
 | Controller stops | All commands are cancelled and all sessions are deleted |
 
-If all `runners.max` sessions are running a command, the server returns `429`, and `exec` waits for a free one until its timeout. A sandbox counts towards `runners.max` until its deletion is confirmed.
+If all `remote.max` sessions (`runners.max` in a separate release) are running a command, the server returns `429`, and `exec` waits for a free one until its timeout. A sandbox counts towards this limit until its deletion is confirmed.
 
 ### Metrics and scaling
 
-Active sessions count in `ate_ci_runner_actors_active` with `scale_set="remote"`, so HPA and KEDA scale the pool for them. If the release that makes the snapshots uses the same atespace, set its `tagRefresh.coldQueue.countAllActors: true` to count sessions in the cold-queue gate.
+Active sessions count in `ate_ci_runner_actors_active` with `scale_set="remote"`, so HPA and KEDA scale the pool for them. With the Prometheus Adapter, use Option B of [the example rules](../examples/prometheus-adapter-rules.yaml), because Option A counts the sessions twice.
+
+With `remote.enabled`, the cold-queue gate counts sessions too (`tagRefresh.coldQueue.countAllActors`). For sessions of a separate release in the same atespace, set it to `true`.
 
 `ate_ci_runner_remote_sessions` reports sessions by state. `ate_ci_runner_remote_exec_total` reports commands by result.
 

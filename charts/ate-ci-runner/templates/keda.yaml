@@ -3,7 +3,7 @@
 counts a release once when several scrape targets, or an old and a new pod, report it. The external
 actors of a release include the actors of other releases in its atespace, such as remote sessions.
 Those releases report them too, so only the external actors that no release owns are added. */ -}}
-{{- $sel := printf `pool_namespace=%q,pool=%q` .Values.workerPool.namespace .Values.workerPool.name -}}
+{{- $sel := printf `pool_namespace=%q,pool=%q` (include "ate-ci-runner.workerPoolNamespace" .) (include "ate-ci-runner.workerPoolName" .) -}}
 {{- $demand := printf `max by (atespace, scale_set) ({__name__=~"ate_ci_runner_actors_(active|desired)",%s})` $sel -}}
 {{- $active := printf `max by (atespace, scale_set) (ate_ci_runner_actors_active{%s})` $sel -}}
 {{- $external := printf `max by (atespace, scale_set) (ate_ci_runner_external_actors_active{%s})` $sel -}}
@@ -12,15 +12,15 @@ Those releases report them too, so only the external actors that no release owns
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
-  name: {{ .Values.workerPool.name }}
-  namespace: {{ .Values.workerPool.namespace }}
+  name: {{ include "ate-ci-runner.workerPoolName" . }}
+  namespace: {{ include "ate-ci-runner.workerPoolNamespace" . }}
   labels:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
   scaleTargetRef:
     apiVersion: ate.dev/v1
     kind: WorkerPool
-    name: {{ .Values.workerPool.name }}
+    name: {{ include "ate-ci-runner.workerPoolName" . }}
   pollingInterval: {{ int .Values.keda.pollingInterval }}
   cooldownPeriod: {{ int .Values.keda.cooldownPeriod }}
   minReplicaCount: {{ include "ate-ci-runner.kedaMinReplicas" . }}

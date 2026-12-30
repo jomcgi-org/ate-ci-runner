@@ -32,7 +32,10 @@ type Config struct {
 	MaxRunners       int
 	RunnersPerWorker int
 	ActorPrefix      string
-	SpawnTimeout     time.Duration
+	// ExcludeActorPrefix names actors of another controller in the atespace whose prefix starts with
+	// ActorPrefix. The controller never deletes them.
+	ExcludeActorPrefix string
+	SpawnTimeout       time.Duration
 	// MaxConcurrentSpawns bounds how many runners the controller starts at the same time,
 	// across all overlapping scale-ups.
 	// Defaults to DefaultMaxConcurrentSpawns.
@@ -84,6 +87,7 @@ type Controller struct {
 	maxRunners           int
 	runnersPerWorker     int
 	actorPrefix          string
+	excludeActorPrefix   string
 	spawnTimeout         time.Duration
 	maxConcurrentSpawns  int
 	spawnSem             chan struct{} // one element per spawn in flight, controller-wide
@@ -128,6 +132,7 @@ func New(
 		maxRunners:           cfg.MaxRunners,
 		runnersPerWorker:     cfg.RunnersPerWorker,
 		actorPrefix:          cfg.ActorPrefix,
+		excludeActorPrefix:   cfg.ExcludeActorPrefix,
 		spawnTimeout:         cfg.SpawnTimeout,
 		maxConcurrentSpawns:  cfg.MaxConcurrentSpawns,
 		spawnSem:             make(chan struct{}, cfg.MaxConcurrentSpawns),
@@ -201,6 +206,13 @@ func (c *Controller) applyStartedAndDemand(ev provider.Event) {
 	}
 }
 
+// ownsActor reports whether an actor name belongs to this controller. Job events can name any actor
+// in the atespace, such as a session of the remote pod.
+func (c *Controller) ownsActor(name string) bool {
+	return strings.HasPrefix(name, c.actorPrefix) &&
+		(c.excludeActorPrefix == "" || !strings.HasPrefix(name, c.excludeActorPrefix))
+}
+
 func (c *Controller) handleJobCompleted(ctx context.Context, job provider.JobCompleted) error {
 	if job.RunnerName == "" {
 		return nil
@@ -223,7 +235,7 @@ func (c *Controller) handleJobCompleted(ctx context.Context, job provider.JobCom
 			shouldRecordMetric = true
 		}
 		shouldDelete = true
-	} else if strings.HasPrefix(job.RunnerName, c.actorPrefix) {
+	} else if c.ownsActor(job.RunnerName) {
 		// Unadopted actor from before restart; track in stateDeleting so Reap
 		// retries deletion if DeleteRunner fails transiently.
 		c.runners[job.RunnerName] = &runnerRecord{

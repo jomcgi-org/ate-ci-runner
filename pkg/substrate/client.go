@@ -104,10 +104,13 @@ type Runtime interface {
 
 // ClientConfig configures Client.
 type ClientConfig struct {
-	Atespace            string
-	TemplatePref        string
-	TagPrefix           string
-	ActorPrefix         string
+	Atespace     string
+	TemplatePref string
+	TagPrefix    string
+	ActorPrefix  string
+	// ExcludeActorPrefix names actors of another controller in the atespace whose prefix starts with
+	// ActorPrefix. They count as external actors, and this client never reports them as its own.
+	ExcludeActorPrefix  string
 	PoolNamespace       string
 	PoolName            string
 	HTTPEgress          []HTTPEgressRule
@@ -165,6 +168,9 @@ func NewClient(
 	}
 	if strings.TrimSpace(cfg.ActorPrefix) == "" {
 		return nil, errors.New("substrate actor prefix is required")
+	}
+	if cfg.ExcludeActorPrefix != "" && strings.HasPrefix(cfg.ActorPrefix, cfg.ExcludeActorPrefix) {
+		return nil, fmt.Errorf("excluded actor prefix %q covers the whole actor prefix %q", cfg.ExcludeActorPrefix, cfg.ActorPrefix)
 	}
 	if err := ValidateTagPrefix(cfg.TagPrefix); err != nil {
 		return nil, err
@@ -580,6 +586,12 @@ func deleteSince(meta *ateapi.ResourceMetadata) time.Time {
 	return time.Time{}
 }
 
+// ownsActor reports whether the name belongs to the controller of this client.
+func (c *Client) ownsActor(name string) bool {
+	return strings.HasPrefix(name, c.cfg.ActorPrefix) &&
+		(c.cfg.ExcludeActorPrefix == "" || !strings.HasPrefix(name, c.cfg.ExcludeActorPrefix))
+}
+
 // ListActiveRunners returns runner actors matching ActorPrefix split into active
 // (RESUMING/RUNNING/SUSPENDING) and exited (CRASHED/SUSPENDED/DELETING), a count
 // of active non-runner actors in the same atespace (such as tagRefresh
@@ -634,7 +646,7 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 			})
 			continue
 		}
-		if !strings.HasPrefix(name, c.cfg.ActorPrefix) {
+		if !c.ownsActor(name) {
 			// Count active external actors (e.g. tagRefresh maintenance or golden-snapshot
 			// actors) as well as freshly created ones waiting on ResumeActor capacity.
 			switch state {

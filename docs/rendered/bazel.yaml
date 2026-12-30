@@ -15,7 +15,7 @@ metadata:
 ---
 # Source: ate-ci-runner/templates/networkpolicy.yaml
 # Standard networking.k8s.io/v1 NetworkPolicies with strict per-component isolation
-# (controller, seed-refresh, seed-builder, and workerPool) for any Kubernetes CNI.
+# (controller, remote, seed-refresh, seed-builder, and workerPool) for any Kubernetes CNI.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -77,6 +77,9 @@ spec:
             cidr: 0.0.0.0/0
       ports:
         - port: 443
+          protocol: TCP
+        # The port of most API servers behind the Service, which some CNIs match instead of 443.
+        - port: 6443
           protocol: TCP
 ---
 # Source: ate-ci-runner/templates/networkpolicy.yaml
@@ -274,6 +277,48 @@ data:
     - go-proxy
     - pypi
 ---
+# Source: ate-ci-runner/templates/rbac-pod-protect.yaml
+# Scoped RBAC allowing the controller to annotate WorkerPool pods in workerPool.namespace
+# with its busy lease (ate-ci-runner.io/busy-<atespace>) and
+# controller.kubernetes.io/pod-deletion-cost ("1" while any release holds a lease, else "0")
+# so HPA/KEDA scale-downs evict idle workers first.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ate-ci-runner-pod-protect
+  namespace: substrate-bazel-rbe
+  labels:
+    helm.sh/chart: ate-ci-runner-0.1.0
+    app.kubernetes.io/name: ate-ci-runner
+    app.kubernetes.io/instance: ate-ci-runner
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "patch"]
+---
+# Source: ate-ci-runner/templates/rbac-pod-protect.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ate-ci-runner-pod-protect
+  namespace: substrate-bazel-rbe
+  labels:
+    helm.sh/chart: ate-ci-runner-0.1.0
+    app.kubernetes.io/name: ate-ci-runner
+    app.kubernetes.io/instance: ate-ci-runner
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ate-ci-runner-pod-protect
+subjects:
+  - kind: ServiceAccount
+    name: ate-ci-runner
+    namespace: ate-system
+---
 # Source: ate-ci-runner/templates/deployment.yaml
 apiVersion: apps/v1
 kind: Deployment
@@ -347,6 +392,7 @@ spec:
             - "--atespace=bazel-rbe"
             - "--template-prefix=bazel-rbe-gs-"
             - "--actor-prefix=gh-bazel-"
+            - "--cluster-domain=cluster.local"
             - --egress-config=/etc/ate-ci-runner/egress.yaml
             - "--extra-env=NATIVELINK_ENDPOINT=grpc://nativelink.nativelink.svc.cluster.local:50051"
             - "--extra-env=RBE_ENDPOINT=grpc://nativelink.nativelink.svc.cluster.local:50051"
@@ -354,6 +400,9 @@ spec:
             - "--metrics-addr=:9090"
             - "--reap-interval=30s"
             - "--spawn-timeout=60s"
+            - --protect-busy-pods=true
+            - --k8s-token-file=/var/run/k8s/token
+            - --k8s-ca-file=/var/run/k8s/ca.crt
           ports:
             - name: metrics
               containerPort: 9090
@@ -398,6 +447,9 @@ spec:
             - name: router-ca
               mountPath: /var/run/router-ca
               readOnly: true
+            - name: k8s-api-token
+              mountPath: /var/run/k8s
+              readOnly: true
       volumes:
         - name: ci-secret
           secret:
@@ -429,6 +481,17 @@ spec:
                     matchLabels:
                       podcert.ate.dev/canarying: live
                   path: trust-bundle.pem
+        - name: k8s-api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
 ---
 # Source: ate-ci-runner/templates/hpa.yaml
 apiVersion: autoscaling/v2
@@ -531,9 +594,7 @@ spec:
                 - "--ate-api-server-name=api.ate-system.svc"
                 - --ate-api-token-file=/var/run/ate/token
                 - --ca-file=/var/run/router-ca/trust-bundle.pem
-                - "--registry=ghcr.io"
-                - "--image-repo=my-org/my-repo/bazel-seed"
-                - "--image-tag=main"
+                - "--image=ghcr.io/my-org/my-repo/bazel-seed:main"
                 - "--atespace=bazel-rbe"
                 - "--pool-namespace=substrate-bazel-rbe"
                 - "--pool-name=bazel-rbe"

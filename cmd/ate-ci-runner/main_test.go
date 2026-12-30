@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/remote"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/tagrefresh"
 )
 
 func TestParseEnvPairs(t *testing.T) {
@@ -317,5 +319,38 @@ func TestRefreshRetainsRepeatedImageVolumes(t *testing.T) {
 	}, slog.New(slog.DiscardHandler))
 	if err == nil || !strings.Contains(err.Error(), "duplicate volume name") {
 		t.Fatalf("expected both mounts to reach validation, got %v", err)
+	}
+}
+
+func TestRunRefreshRejectsImageWithSplitFlags(t *testing.T) {
+	for _, extra := range []string{"--registry=ghcr.io", "--image-repo=org/seed", "--image-tag=main"} {
+		err := runRefresh([]string{"--image=ghcr.io/org/seed:main", extra}, slog.New(slog.DiscardHandler))
+		if name, _, _ := strings.Cut(extra, "="); err == nil || !strings.Contains(err.Error(), "only one of --image or "+name) {
+			t.Errorf("%s: got %v", extra, err)
+		}
+	}
+	if err := runRefresh([]string{"--image=ghcr.io/org/seed:"}, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "seed image") {
+		t.Errorf("expected an invalid --image to fail, got %v", err)
+	}
+}
+
+func TestTagRefreshEgressIncludesGitHost(t *testing.T) {
+	for _, tc := range []struct {
+		name, gitURL string
+		egress       substrate.EgressConfig
+		want         []string
+	}{
+		{"no other hosts", "https://github.com/org/repo.git", substrate.EgressConfig{}, []string{"github.com"}},
+		{"already allowed", "https://github.com/org/repo.git", substrate.EgressConfig{AllowedHosts: []string{"github.com", "a.example"}}, []string{"a.example", "github.com"}},
+		{"in-cluster host", "https://git.forge.svc/org/repo.git", substrate.EgressConfig{}, []string{"git.forge.svc.cluster.local"}},
+		{"not https", "http://git.example/org/repo.git", substrate.EgressConfig{}, []string{}},
+	} {
+		cfg := tagrefresh.Config{GitURL: tc.gitURL}
+		if err := applyTagRefreshEgress(&cfg, tc.egress, "cluster.local"); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !slices.Equal(cfg.TLSHosts, tc.want) {
+			t.Errorf("%s: got %q, want %q", tc.name, cfg.TLSHosts, tc.want)
+		}
 	}
 }

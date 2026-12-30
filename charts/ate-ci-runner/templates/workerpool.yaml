@@ -7,7 +7,7 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: {{ .Values.workerPool.namespace }}
+  name: {{ include "ate-ci-runner.workerPoolNamespace" . }}
   labels:
     # gVisor and microVM workers require privileged capabilities (SYS_ADMIN / KVM).
     pod-security.kubernetes.io/enforce: privileged
@@ -19,7 +19,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "ate-ci-runner.workerServiceAccountName" . }}
-  namespace: {{ .Values.workerPool.namespace }}
+  namespace: {{ include "ate-ci-runner.workerPoolNamespace" . }}
   labels:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 automountServiceAccountToken: false
@@ -28,10 +28,10 @@ automountServiceAccountToken: false
 apiVersion: ate.dev/v1
 kind: WorkerPool
 metadata:
-  name: {{ .Values.workerPool.name }}
-  namespace: {{ .Values.workerPool.namespace }}
+  name: {{ include "ate-ci-runner.workerPoolName" . }}
+  namespace: {{ include "ate-ci-runner.workerPoolNamespace" . }}
   labels:
-    workload: {{ .Values.workerPool.workloadLabel }}
+    workload: {{ include "ate-ci-runner.workerPoolWorkloadLabel" . }}
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
   {{- if and (not .Values.hpa.enabled) (not .Values.keda.enabled) }}

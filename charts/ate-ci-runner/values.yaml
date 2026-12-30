@@ -38,12 +38,13 @@ provider:
     # Repository or organization URL, e.g. https://github.com/my-org/my-repo or https://github.com/my-org
     # The hostname of a GitHub Enterprise Server is added to the runner egress allowlist.
     registrationUrl: ""
-    scaleSetName: ate-ci-runner
+    # Name of the scale set, and the default `runs-on` label (default: the full name of the release).
+    scaleSetName: ""
     # For an organization URL, use a dedicated runner group limited to trusted repositories if
     # egress.httpRules or egress.httpsRules reach internal services: every repository that the
     # group permits can use them (see docs/multi-repo.md).
     runnerGroup: default
-    # Runner labels (defaults to scaleSetName). The controller updates the labels of an existing
+    # Runner labels (default: scaleSetName). The controller updates the labels of an existing
     # scale set to match when it starts.
     labels: []
     # Delete the scale set from GitHub on `helm uninstall` (pre-delete hook Job). Jobs that are
@@ -56,7 +57,8 @@ provider:
       enabled: true
       type: ClusterIP
       annotations: {}
-  # Sticky sandboxes that run commands with the state of a local git worktree (docs/providers.md).
+  # Settings for type: remote, a release that serves only sessions. To add sessions to a github or
+  # webhook release, use the top-level `remote` section instead.
   # runners.max limits the sessions that hold a worker (start with 2). runners.min,
   # runners.deleteOnShutdown, and provider egress defaults do not apply.
   # Use a dedicated release, and give it a substrate.actorPrefix that no other release in the
@@ -129,6 +131,59 @@ provider:
       type: ClusterIP
       annotations: {}
 
+# Optional: sticky sandboxes for `ate-ci-runner exec` (docs/providers.md) in a second pod,
+# <fullname>-remote, next to a github or webhook controller. Sessions share the ServiceAccount, egress,
+# substrate, workerPool, and runners settings of this release. The pod never mounts
+# provider.existingSecret. Not for provider.type=remote, which has the same settings in
+# provider.remote; the comments there apply here too.
+remote:
+  enabled: false
+  # Secret with the key `token` and/or `hmac-secret` for clients of the API. It must not be
+  # provider.existingSecret. Not needed with auth.oidc or allowUnauthenticated.
+  existingSecret: ""
+  # Maximum sessions that hold a worker. While sessions hold workers, the CI controller starts that many
+  # fewer runners than runners.max. The derived hpa and keda maximums add both, because sessions can
+  # start while runners.max jobs run.
+  max: 2
+  # Prefix of the session actors (default: "<substrate.actorPrefix>remote-"). It must not continue
+  # substrate.actorPrefix with a hex digit (0-9, a-f), because CI runners have a hex suffix.
+  actorPrefix: ""
+  port: 8080
+  host: ""
+  # Run as a StatefulSet, whose pod is always <fullname>-remote-0.
+  statefulSet: false
+  allowUnauthenticated: false
+  idleSuspend: 3m
+  sessionTTL: 30m
+  staleSuspendedTTL: 10m
+  maxSuspended: 4
+  maxActivePerUser: 0
+  maxSuspendedPerUser: 0
+  auth:
+    identityHeader: ""
+    groupsHeader: ""
+    oidc:
+      issuer: ""
+      audience: ""
+      jwksUrl: ""
+      userClaim: ""
+      groupsClaim: ""
+      caConfigMap: ""
+      caKey: ca.crt
+      useSubstrateCA: false
+    allowedUsers: []
+    allowedGroups: []
+    adminUsers: []
+    adminGroups: []
+  invalidateOnNewTag: always
+  maxBodyMB: 128
+  service:
+    enabled: true
+    type: ClusterIP
+    annotations: {}
+  # Default: the top-level resources.
+  resources: {}
+
 # Runner sizing & scaling — WorkerPool pod limits and HPA/KEDA bounds are auto-derived from
 # these values (you only need to override workerPool.resources or hpa.*/keda.* for shared pools).
 runners:
@@ -167,10 +222,10 @@ substrate:
   # Optional Substrate Tag prefix for same-template incremental snapshots (set alongside tagRefresh.enabled=true).
   tagPrefix: ""
   actorPrefix: ""
-  # Optional Kubernetes cluster DNS domain (e.g. "cluster.local") appended to short ".svc"
-  # hostnames in egress rules (httpRules, httpsRules and TLS hosts) and URL values in extraEnv
-  # so sandboxes without Kubernetes DNS search domains can resolve in-cluster Services.
-  clusterDomain: ""
+  # Kubernetes cluster DNS domain appended to short ".svc" hostnames in egress rules (httpRules,
+  # httpsRules and TLS hosts) and URL values in extraEnv, so sandboxes without Kubernetes DNS search
+  # domains can resolve in-cluster Services. "" keeps the short names.
+  clusterDomain: cluster.local
 
 # Per-actor default-deny EgressPolicy attached to every spawned sandbox runner.
 # Provider defaults (e.g. github-actions minimal hosts) are added automatically.
@@ -199,17 +254,21 @@ egress:
 # are merged automatically alongside the auto-derived cpu and memory limits.
 workerPool:
   enabled: false
-  # When true, the controller annotates WorkerPool pods with
+  # When true, the controller and remote pods annotate WorkerPool pods with
   # controller.kubernetes.io/pod-deletion-cost ("1" busy, "0" idle) on every reap
   # sweep so HPA/KEDA scale-downs evict idle workers before active runners or
   # tagRefresh maintenance actors. Each release holds its own expiring busy lease on a pod, so
   # enable this in every release that shares the pool. Creates a Role/RoleBinding scoped to
   # workerPool.namespace (pods: get, list, patch) and allows kube-apiserver egress.
-  protectBusyPods: false
-  namespace: substrate-ci-runners
+  # null turns it on if this release has the pool and hpa or keda is enabled.
+  protectBusyPods: null
+  # Default: "substrate-<fullname>".
+  namespace: ""
   createNamespace: true
-  name: ci-runners
-  workloadLabel: ci-runners
+  # Default: the full name of the release.
+  name: ""
+  # Default: workerPool.name.
+  workloadLabel: ""
   # Fixed replicas when hpa.enabled=false and keda.enabled=false (defaults to max(1, warmWorkers)).
   replicas: null
   # Sandbox runtime family: "gvisor" (Systrap/KVM) or "microvm".
@@ -236,7 +295,8 @@ workerPool:
 
 # Optional: HorizontalPodAutoscaler for the WorkerPool using Prometheus Adapter external metrics.
 # Leave minReplicas / maxReplicas null to auto-derive from runners.warmWorkers and
-# ceil(runners.max / runners.perWorker). Set explicitly when multiple releases share one pool.
+# ceil(runners.max / runners.perWorker), with remote.max added to runners.max if remote is enabled.
+# Set explicitly when multiple releases share one pool.
 # Mutually exclusive with keda.enabled=true.
 hpa:
   enabled: false
@@ -276,6 +336,9 @@ seedRefresh:
   serviceAccountName: ate-client
   serviceAccountAnnotations: {}
   automountServiceAccountToken: false
+  # Seed image to track as one reference, e.g. ghcr.io/org/repo/seed:main. The tag defaults to
+  # "latest", and a digest pins the image. It replaces registryHost, imageRepo, and imageTag.
+  image: ""
   registryHost: ghcr.io
   imageRepo: ""
   imageTag: main
@@ -303,7 +366,7 @@ seedRefresh:
   # that the command can be a script of the repository. The agent fetches REPO_URL (tagRefresh sends
   # its git.url) with 50 commits of history (containerEnv.AGENT_WARM_GIT_DEPTH), and removes
   # untracked files except those that .gitignore names. The seed image needs git and an agent with
-  # --warm-git-sync, and tagRefresh.egress must allow the git host.
+  # --warm-git-sync.
   warmGitSync: false
   # Environment variables applied identically to the agent's warm commands (startup warmup and
   # POST /warm) and to the CI runner (POST /dispatch), so client-environment drift
@@ -318,6 +381,8 @@ seedRefresh:
   sanitizeEnv: false
   # Optional host-backed Substrate DurableDir volumes (volumeName: /mount/path) that persist
   # across resumes and participate in snapshots without consuming gVisor's RAM-backed root overlay.
+  # With tagRefresh.enabled, `workspace: /ws` is added unless another volume uses that name or path. An
+  # empty volume hides what the image has in /ws: set `workspace: ""` if the image holds the checkout.
   durableDirs: {}
   # Read-only OCI images shared per node. Image data stays out of actor and tag snapshots.
   # Each entry needs a unique DNS label, absolute mount path and full registry reference.
@@ -347,6 +412,7 @@ tagRefresh:
   tagPrefix: ""
   maintActorPrefix: "tag-refresh-"
   git:
+    # Default: provider.github.registrationUrl, if it is the URL of a repository.
     url: ""
     ref: main
     username: x-access-token
@@ -356,9 +422,13 @@ tagRefresh:
     # Separate read-only GitHub App Secret (Contents: read) for short-lived polling tokens.
     appSecret: ""
     appApiUrl: ""
-  # Dedicated maintenance actor egress policy (kept separate from untrusted PR runner egress
-  # so trusted maintenance can reach writable caches without exposing them to PRs).
+  # Egress of the maintenance actors, which runners never get, so that trusted maintenance can reach
+  # writable caches without exposing them to PRs. An https git.url adds its host.
   egress:
+    # Also allow what the top-level egress allows. A rule below replaces the inherited one for the same
+    # hostname and port only, and an extraPresets entry the one with the same name. false uses only
+    # this section.
+    inherit: true
     presets: []
     extraPresets: {}
     allowedHosts: []
@@ -396,9 +466,9 @@ tagRefresh:
     # URL, include the standbys of every release that shares the pool.
     maxIdleRunners: 0
     # Count every active actor in the atespace except the maintenance actors of tagRefresh,
-    # instead of only those with substrate.actorPrefix. Set this if another release, such as a
-    # remote provider, uses the same atespace: Prometheus covers other atespaces only.
-    countAllActors: false
+    # instead of only those with substrate.actorPrefix. null follows remote.enabled. Set it to true
+    # if another release uses the same atespace: Prometheus covers other atespaces only.
+    countAllActors: null
     # Refresh anyway once the newest ready tag is this old (e.g. "45m"), so sustained CI load
     # cannot starve freshness. Empty disables it; a missing ready tag always refreshes.
     maxTagAge: ""
@@ -504,21 +574,26 @@ networkPolicy:
   mode: none
   substrateNamespace: ate-system
   allowSubstrateApiIngress: true
+  # The selectors below take matchLabels and matchExpressions. {} for both selectors allows all clients.
   metricsIngress:
     namespaceSelector: {}
     podSelector: {}
   webhookIngress:
     namespaceSelector: {}
     podSelector: {}
+  # Clients of the remote API, for provider.type=remote and for remote.enabled.
   remoteIngress:
     namespaceSelector: {}
     podSelector: {}
   kubernetes:
     dnsNamespaceLabels:
       kubernetes.io/metadata.name: kube-system
+    # Port 443 of these ranges, and port 6443 for pods that use the Kubernetes API.
     egressHttpsCIDRs:
       - cidr: 0.0.0.0/0
+    # Controller only.
     extraIngress: []
+    # Controller, and the remote pod with remote.enabled.
     extraEgress: []
     tagRefreshExtraEgress: []
   cilium:
@@ -531,10 +606,13 @@ networkPolicy:
       - ghcr.io
       - pkg-containers.githubusercontent.com
     seedBuilderDnsPatterns: []
+    # The host of the tagRefresh git URL is added automatically.
     tagRefreshDnsHostnames:
       - github.com
     tagRefreshDnsPatterns: []
+    # Controller only.
     extraIngress: []
+    # Controller, and the remote pod with remote.enabled. dnsHostnames and dnsPatterns apply to both too.
     extraEgress: []
     tagRefreshExtraEgress: []
 

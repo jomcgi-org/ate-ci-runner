@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -419,6 +420,29 @@ func TestControllerYieldsCapacityToExternalActiveActor(t *testing.T) {
 
 	if len(rt.spawned) != 2 {
 		t.Fatalf("expected 2 spawned runners after external actor cleared, got %d", len(rt.spawned))
+	}
+}
+
+func TestControllerCompletionIgnoresExcludedActors(t *testing.T) {
+	for _, result := range []string{"succeeded", "cancelled"} {
+		t.Run(result, func(t *testing.T) {
+			rt := &fakeRuntime{}
+			ctrl := New(Config{MaxRunners: 2, ActorPrefix: "ci-", ExcludeActorPrefix: "ci-remote-"}, &fakeProvider{}, rt, nil, nil)
+
+			if err := ctrl.HandleEvent(context.Background(), provider.Event{Completed: []provider.JobCompleted{
+				{JobID: "1", RunnerName: "ci-remote-0123456789", Result: result},
+				{JobID: "2", RunnerName: "other-01234567", Result: result},
+				{JobID: "3", RunnerName: "ci-01234567", Result: result},
+			}}); err != nil {
+				t.Fatalf("HandleEvent: %v", err)
+			}
+			if !slices.Equal(rt.deleted, []string{"ci-01234567"}) {
+				t.Fatalf("deleted %v, want only the untracked CI runner", rt.deleted)
+			}
+			if len(ctrl.runners) != 0 {
+				t.Fatalf("controller tracks actors it does not own: %v", ctrl.runners)
+			}
+		})
 	}
 }
 

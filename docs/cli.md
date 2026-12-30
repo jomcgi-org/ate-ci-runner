@@ -37,12 +37,11 @@ seedRefresh:
   warmGitSync: true
   warmCmd: ./scripts/warm.sh   # runs in the workspace
 tagRefresh:
-  git:
-    url: https://github.com/my-org/my-repo.git
-  egress:
-    allowedHosts: [github.com]
+  enabled: true
 ```
 
+- **Defaults:** `tagRefresh.git.url` is the repository of `provider.github.registrationUrl`. For an organization URL or another provider, set it. An `https` URL adds its host to the egress of the maintenance actor.
+- **Workspace volume:** `/ws` becomes a `durableDirs` volume named `workspace`, unless another volume uses that name or path. The volume hides what the image has in `/ws`. If the image holds the checkout, set `seedRefresh.durableDirs.workspace: ""`.
 - **Repository:** `refresh-tag` sends `tagRefresh.git.url` as `REPO_URL`, unless `tagRefresh.extraEnv` sets it. The agent uses the first value of the request, `warmEnv`, the container environment, and the existing `origin` remote. For a git host inside the cluster with a short `.svc` name, set `tagRefresh.extraEnv.REPO_URL` to the full name.
 - **Credentials:** `refresh-tag` removes credentials from the URL and does not send its git token. For a private repository, inject the header with a `tagRefresh.egress.httpsRules` rule. Every fork can read a token in `REPO_URL`.
 - **Fetch:** up to three attempts, with 50 commits of history (`--warm-git-depth`, `AGENT_WARM_GIT_DEPTH`).
@@ -68,6 +67,8 @@ Some build tools key caches on client environment. `--warm-env KEY=VALUE` (Helm:
 
 `refresh` replaces the `ActorTemplate` blue/green over the `ate-api-server` gRPC API when the seed tag's digest changes.
 
+Name the seed with one reference, `--image` (Helm: `seedRefresh.image`). A reference with a digest pins the seed and skips the registry lookup. The separate flags `--registry`, `--image-repo` and `--image-tag` (Helm: `registryHost`, `imageRepo` and `imageTag`) still work, but not together with `--image`.
+
 ### Seed base image
 
 Each release publishes `ghcr.io/jomcgi-org/ate-ci-runner-base` for `linux/amd64` and `linux/arm64` with Ubuntu 24.04, the GitHub Actions runner, `git`, `curl`, `jq`, `zstd`, and the agent as entrypoint. The `ubuntu-24.04` tag moves to each new stable release.
@@ -77,8 +78,7 @@ For jobs that need no warm toolchain, use it directly as the seed:
 ```yaml
 seedRefresh:
   enabled: true
-  imageRepo: jomcgi-org/ate-ci-runner-base
-  imageTag: ubuntu-24.04
+  image: ghcr.io/jomcgi-org/ate-ci-runner-base:ubuntu-24.04
 ```
 
 For a warm toolchain, start your seed with `FROM ghcr.io/jomcgi-org/ate-ci-runner-base:vX.Y.Z@sha256:<digest>`, or set the image as `seedBuilder.baseImage`.
@@ -143,7 +143,8 @@ egress:
     corp-artifacts: [artifacts.example.com, "*.cdn.example.com"]
 ```
 
-Defining a preset with a built-in name overrides it. The controller refuses to start if a hostname is invalid. `tagRefresh.egress` has its own `presets` and `extraPresets`.
+Defining a preset with a built-in name overrides it. The controller refuses to start if a hostname is invalid.
+Maintenance actors get `egress` plus `tagRefresh.egress`, which takes precedence for the same preset name, or the same hostname and port. Runners never get `tagRefresh.egress`. For an independent policy, set `tagRefresh.egress.inherit: false`.
 
 ## On-demand refresh
 
@@ -156,7 +157,7 @@ curl -X POST http://127.0.0.1:8080/trigger/tag-refresh   # or /trigger/seed-refr
 
 The endpoint returns `201` with the Job name, or `409` with the active Job name if an earlier run is unfinished. The started Job still applies the `coldQueue` and `preflight` gates.
 
-The default `trigger.addr` port (`8080`) conflicts with the default `webhook` and `remote` listeners, causing chart rendering to fail. With those providers, pick another port such as `trigger.addr: 127.0.0.1:8081`, or use a standalone trigger.
+The default `trigger.addr` port (`8080`) conflicts with the default `webhook` and `provider.type: remote` listeners, causing chart rendering to fail. With those providers, pick another port such as `trigger.addr: 127.0.0.1:8081`, or use a standalone trigger.
 
 ### Standalone trigger
 

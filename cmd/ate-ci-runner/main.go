@@ -133,6 +133,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		templatePrefix   = fs.String("template-prefix", "ci-runner-", "ActorTemplate name prefix for active warm seeds")
 		tagPrefix        = fs.String("tag-prefix", "", "Optional Substrate Tag name prefix for same-template incremental snapshots")
 		actorPrefix      = fs.String("actor-prefix", "ci-runner-", "Prefix for single-use ephemeral runner actors, or session actors of the remote provider (its default is "+remoteActorPrefix+"). It must be unique in the atespace")
+		excludePrefix    = fs.String("exclude-actor-prefix", "", "Actor prefix of another controller in the atespace that starts with --actor-prefix; its actors are left alone")
 		clusterDomain    = fs.String("cluster-domain", "", "Optional Kubernetes cluster DNS domain (e.g. cluster.local) appended to short .svc hostnames in egress rules and extraEnv URLs")
 		egressConfigFile = fs.String("egress-config", "", "Optional YAML file defining presets, extraPresets, allowedHosts, httpRules, and httpsRules")
 		egressPresetsCSV = fs.String("egress-presets", "", "Comma-separated egress preset names (e.g. github-actions,go-proxy,oci-registries)")
@@ -277,16 +278,17 @@ func runServe(args []string, logger *slog.Logger) error {
 	defer conn.Close()
 
 	rt, err := substrate.NewClient(conn, *routerURL, tlsSrc.Config(*routerServerName, true), substrate.ClientConfig{
-		Atespace:      *atespace,
-		TemplatePref:  *templatePrefix,
-		TagPrefix:     *tagPrefix,
-		ActorPrefix:   *actorPrefix,
-		PoolNamespace: *poolNamespace,
-		PoolName:      *poolName,
-		HTTPEgress:    egressCfg.HTTPRules,
-		HTTPSEgress:   egressCfg.HTTPSRules,
-		TLSHosts:      tlsHosts,
-		ExtraEnv:      extraEnv,
+		Atespace:           *atespace,
+		TemplatePref:       *templatePrefix,
+		TagPrefix:          *tagPrefix,
+		ActorPrefix:        *actorPrefix,
+		ExcludeActorPrefix: *excludePrefix,
+		PoolNamespace:      *poolNamespace,
+		PoolName:           *poolName,
+		HTTPEgress:         egressCfg.HTTPRules,
+		HTTPSEgress:        egressCfg.HTTPSRules,
+		TLSHosts:           tlsHosts,
+		ExtraEnv:           extraEnv,
 	}, logger.With("component", "substrate"))
 	if err != nil {
 		return fmt.Errorf("create substrate client: %w", err)
@@ -351,6 +353,7 @@ func runServe(args []string, logger *slog.Logger) error {
 		MaxRunners:          *maxRunners,
 		RunnersPerWorker:    *runnersPerWorker,
 		ActorPrefix:         *actorPrefix,
+		ExcludeActorPrefix:  *excludePrefix,
 		SpawnTimeout:        *spawnTimeout,
 		MaxConcurrentSpawns: *maxSpawns,
 		DeleteOnShutdown:    *deleteOnShutdown,
@@ -667,6 +670,7 @@ func parseImageVolume(raw string) (refresh.ImageVolume, error) {
 func runRefresh(args []string, logger *slog.Logger) error {
 	cfg := refresh.DefaultConfig()
 	var (
+		image         string
 		ateEndpoint   string
 		ateServerName string
 		ateTokenFile  string
@@ -687,6 +691,7 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	fs.StringVar(&caFile, "ca-file", "/var/run/router-ca/trust-bundle.pem", "Rotating servicedns CA trust bundle PEM path")
 	fs.StringVar(&cfg.DockerConfigFile, "docker-config-file", "", "Optional dockerconfigjson path for private registries")
 	fs.BoolVar(&cfg.InsecureRegistry, "insecure-registry", false, "Allow HTTP registries (local/in-cluster only)")
+	fs.StringVar(&image, "image", "", "Seed image as one OCI reference, e.g. ghcr.io/org/repo/seed:main (replaces --registry, --image-repo, and --image-tag; a digest pins the seed)")
 	fs.StringVar(&cfg.RegistryHost, "registry", cfg.RegistryHost, "OCI registry host")
 	fs.StringVar(&cfg.ImageRepo, "image-repo", cfg.ImageRepo, "OCI repository path (e.g. org/repo/seed)")
 	fs.StringVar(&cfg.ImageTag, "image-tag", cfg.ImageTag, "Mutable OCI tag to track")
@@ -718,6 +723,20 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	fs.BoolVar(&cfg.RequireImage, "require-image", cfg.RequireImage, "Fail if the seed tag returns 404")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if image != "" {
+		var split []string
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "registry" || f.Name == "image-repo" || f.Name == "image-tag" {
+				split = append(split, "--"+f.Name)
+			}
+		})
+		if len(split) > 0 {
+			return fmt.Errorf("set only one of --image or %s", strings.Join(split, ", "))
+		}
+		if err := cfg.SetImage(image); err != nil {
+			return err
+		}
 	}
 	if cpuMillis > 0 {
 		cfg.CPUMillicores = cpuMillis
@@ -832,6 +851,7 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	fs.BoolVar(&cfg.SkipWhenBusy, "skip-when-busy", false, "Skip the refresh, without starting a maintenance actor, while more than --max-idle-runners runner actors are active (also applies with --force)")
 	fs.IntVar(&cfg.MaxIdleRunners, "max-idle-runners", cfg.MaxIdleRunners, "Active runner count at or below which --skip-when-busy treats the pool as idle (usually the warm standby count)")
 	fs.StringVar(&cfg.RunnerActorPrefix, "runner-actor-prefix", "", "Actor name prefix counted by --skip-when-busy (empty counts every active actor except maintenance actors)")
+	fs.StringVar(&cfg.ExcludeActorPrefix, "exclude-actor-prefix", "", "Actor name prefix that --skip-when-busy does not count although it matches --runner-actor-prefix")
 	fs.DurationVar(&cfg.MaxTagAge, "max-tag-age", 0, "Refresh despite --skip-when-busy once the newest ready tag is this old (0 disables; a missing ready tag always refreshes)")
 	fs.StringVar(&cfg.PoolNamespace, "pool-namespace", "", "Substrate WorkerPool namespace; with --pool-name and a Prometheus URL, --skip-when-busy counts the runners of all releases that share the pool")
 	fs.StringVar(&cfg.PoolName, "pool-name", "", "Substrate WorkerPool name (see --pool-namespace)")
@@ -861,14 +881,9 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	egressCfg = substrate.QualifyEgressConfig(egressCfg, clusterDomain)
-	tlsHosts, err := substrate.ResolveTLSHosts(egressCfg, nil)
-	if err != nil {
+	if err := applyTagRefreshEgress(&cfg, egressCfg, clusterDomain); err != nil {
 		return err
 	}
-	cfg.HTTPEgress = egressCfg.HTTPRules
-	cfg.HTTPSEgress = egressCfg.HTTPSRules
-	cfg.TLSHosts = tlsHosts
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -897,6 +912,24 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 		slog.String("revision", res.Revision),
 		slog.Duration("elapsed", res.TotalElapsed),
 	)
+	return nil
+}
+
+// applyTagRefreshEgress sets the egress rules of the maintenance actors. They always include the
+// host of --git-url, like a github runner always reaches the server that it registers with.
+func applyTagRefreshEgress(cfg *tagrefresh.Config, egress substrate.EgressConfig, clusterDomain string) error {
+	egress = substrate.QualifyEgressConfig(egress, clusterDomain)
+	gitHosts := tagrefresh.GitEgressHosts(cfg.GitURL)
+	for i, host := range gitHosts {
+		gitHosts[i] = substrate.QualifyClusterServiceHost(host, clusterDomain)
+	}
+	tlsHosts, err := substrate.ResolveTLSHosts(egress, gitHosts)
+	if err != nil {
+		return err
+	}
+	cfg.HTTPEgress = egress.HTTPRules
+	cfg.HTTPSEgress = egress.HTTPSRules
+	cfg.TLSHosts = tlsHosts
 	return nil
 }
 

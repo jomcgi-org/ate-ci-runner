@@ -17,7 +17,7 @@ Test the event commit in the warm checkout:
 ```yaml
 jobs:
   test:
-    runs-on: postgres-integration
+    runs-on: ate-ci-runner   # the full name of the release
     permissions: {}
     steps:
       - working-directory: /ws
@@ -29,7 +29,7 @@ jobs:
 
 ## Remote session
 
-[Install the second release](../../docs/providers.md#install-a-second-release) and set its server and token. Then run this from the application worktree:
+[Add sessions to the release](../../docs/providers.md#add-sessions-to-a-release) and set the server and token. Then run this from the application worktree:
 
 ```bash
 ate-ci-runner exec -- uv run pytest
