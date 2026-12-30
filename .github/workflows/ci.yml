@@ -378,6 +378,8 @@ jobs:
           for root in / // bazel-out ./bazel-out /bazel-out/ /bazel-out/../etc 1; do
             expect_fail 'must be an absolute and clean path' --set "seedRefresh.allowFileRoots={$root}"
           done
+          expect_fail 'must be a list of absolute paths' --set seedRefresh.allowFileRoots.a=/bazel-out
+          expect_fail 'must be a list of absolute paths' --set seedRefresh.allowFileRoots=/bazel-out
           expect_fail 'set only one of seedRefresh.allowFileRoots' --set 'seedRefresh.allowFileRoots={/bazel-out}' \
             --set-string 'seedRefresh.containerEnv.AGENT_ALLOW_FILE_ROOTS=[]'
 

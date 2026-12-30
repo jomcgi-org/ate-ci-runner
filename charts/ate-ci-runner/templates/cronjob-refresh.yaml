@@ -13,6 +13,9 @@
 {{- if and .Values.seedRefresh.warmGitSync (hasKey .Values.seedRefresh.containerEnv "AGENT_WARM_GIT_SYNC") }}
 {{- fail "set only one of seedRefresh.warmGitSync or seedRefresh.containerEnv.AGENT_WARM_GIT_SYNC" }}
 {{- end }}
+{{- if not (kindIs "slice" .Values.seedRefresh.allowFileRoots) }}
+{{- fail "seedRefresh.allowFileRoots must be a list of absolute paths" }}
+{{- end }}
 {{- range $root := .Values.seedRefresh.allowFileRoots }}
 {{- if not (and (kindIs "string" $root) (hasPrefix "/" (toString $root)) (eq (clean (toString $root)) (toString $root)) (ne (toString $root) "/")) }}
 {{- fail (printf "seedRefresh.allowFileRoots: %v must be an absolute and clean path other than \"/\"" $root) }}
