@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jomcgi-org/ate-ci-runner/pkg/agent"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/doctor"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/remote"
@@ -352,5 +353,22 @@ func TestTagRefreshEgressIncludesGitHost(t *testing.T) {
 		if !slices.Equal(cfg.TLSHosts, tc.want) {
 			t.Errorf("%s: got %q, want %q", tc.name, cfg.TLSHosts, tc.want)
 		}
+	}
+}
+
+func TestParseAgentConfigFileRoots(t *testing.T) {
+	t.Setenv(agent.AllowFileRootsEnvVar, `["/bazel-out"]`)
+	cfg, err := parseAgentConfig([]string{"--allow-file-root=/data", "--allow-file-root=/cache"})
+	if want := []string{"/bazel-out", "/data", "/cache"}; err != nil || !slices.Equal(cfg.AllowedFileRoots, want) {
+		t.Errorf("roots = %q, %v", cfg.AllowedFileRoots, err)
+	}
+	for _, root := range []string{"/", "out", "/out/", "/a/../b"} {
+		if _, err := parseAgentConfig([]string{"--allow-file-root=" + root}); err == nil {
+			t.Errorf("--allow-file-root=%s was accepted", root)
+		}
+	}
+	t.Setenv(agent.AllowFileRootsEnvVar, `["/"]`)
+	if _, err := parseAgentConfig(nil); err == nil {
+		t.Error("the root directory was accepted")
 	}
 }

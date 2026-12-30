@@ -54,6 +54,8 @@ seedRefresh:
   # /ws gets a volume automatically.
   durableDirs:
     bazel-out: /bazel-out
+  # `ate-ci-runner pull bazel-bin/...` follows the bazel-bin symlink of the workspace into this volume.
+  allowFileRoots: [/bazel-out]
 
 # Maintenance actors get the egress above, plus the writable cache (:50052) that runners never reach.
 tagRefresh:

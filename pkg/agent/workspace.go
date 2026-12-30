@@ -181,32 +181,6 @@ func (w workspaceSync) git(ctx context.Context, args ...string) (string, error) 
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-// ensureParents creates the parent directories of name. It never passes through a symlink, so
-// a write cannot reach git metadata or leave the workspace.
-func ensureParents(root *os.Root, name string, create bool) error {
-	parts := strings.Split(path.Dir(name), "/")
-	for i := range parts {
-		dir := path.Join(parts[:i+1]...)
-		if dir == "." {
-			continue
-		}
-		info, err := root.Lstat(dir)
-		switch {
-		case errors.Is(err, fs.ErrNotExist) && create:
-			if err := root.Mkdir(dir, 0o755); err != nil {
-				return err
-			}
-		case err != nil:
-			return err
-		case info.Mode()&fs.ModeSymlink != 0:
-			return fmt.Errorf("parent %q is a symlink", dir)
-		case !info.IsDir():
-			return fmt.Errorf("parent %q: %w", dir, syscall.ENOTDIR)
-		}
-	}
-	return nil
-}
-
 // removeFile deletes a file and then the directories that it leaves empty, like git does.
 func removeFile(root *os.Root, name string) error {
 	if err := execapi.ValidateRelPath(name); err != nil {
@@ -216,7 +190,7 @@ func removeFile(root *os.Root, name string) error {
 	missing := func(err error) bool {
 		return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 	}
-	if err := ensureParents(root, name, false); err != nil {
+	if err := execapi.EnsureParents(root, name, false); err != nil {
 		if missing(err) {
 			return nil
 		}
@@ -304,7 +278,7 @@ func extractEntry(root *os.Root, hdr *tar.Header, content io.Reader) error {
 	default:
 		return fmt.Errorf("%q has the unsupported tar type %q", hdr.Name, hdr.Typeflag)
 	}
-	if err := ensureParents(root, name, true); err != nil {
+	if err := execapi.EnsureParents(root, name, true); err != nil {
 		return fmt.Errorf("%q: %w", hdr.Name, err)
 	}
 	mode := fs.FileMode(hdr.Mode) & fs.ModePerm

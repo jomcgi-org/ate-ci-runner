@@ -379,6 +379,10 @@ seedRefresh:
   # RUNNER_WORKDIR) instead of the full container environment. containerEnv and image variables
   # then reach them only when repeated in warmEnv.
   sanitizeEnv: false
+  # Directories outside the workspace that `ate-ci-runner pull` and `exec --output` can also read, if a
+  # symlink in the workspace leads there, e.g. [/bazel-out] for bazel-bin. Each entry is an absolute and
+  # clean path, but not "/". The agent in the seed image must support it.
+  allowFileRoots: []
   # Optional host-backed Substrate DurableDir volumes (volumeName: /mount/path) that persist
   # across resumes and participate in snapshots without consuming gVisor's RAM-backed root overlay.
   # With tagRefresh.enabled, `workspace: /ws` is added unless another volume uses that name or path. An

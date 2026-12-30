@@ -36,19 +36,24 @@ type execRun struct {
 	finished chan struct{}
 }
 
+// busyReasonLocked says why the actor cannot serve a session now, or returns "".
+func (s *Server) busyReasonLocked() string {
+	switch {
+	case s.runnerStarted:
+		return "runner already started in this single-use actor"
+	case s.warming:
+		return "warm in progress in this actor"
+	case s.execRunning:
+		return "another exec is running in this actor"
+	}
+	return ""
+}
+
 // reserveExec claims the actor for one exec and marks it as used, or writes a 409.
 func (s *Server) reserveExec(w http.ResponseWriter) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	reason := ""
-	switch {
-	case s.runnerStarted:
-		reason = "runner already started in this single-use actor"
-	case s.warming:
-		reason = "warm in progress in this actor"
-	case s.execRunning:
-		reason = "another exec is running in this actor"
-	}
+	reason := s.busyReasonLocked()
 	if reason != "" {
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": reason})
 		return false
@@ -61,6 +66,7 @@ func (s *Server) reserveExec(w http.ResponseWriter) bool {
 func (s *Server) releaseExec() {
 	s.mu.Lock()
 	s.execRunning = false
+	s.digest = fileDigest{} // the command can have changed the file
 	s.mu.Unlock()
 }
 
