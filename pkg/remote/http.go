@@ -35,6 +35,8 @@ const (
 	minPollRetryWait = 250 * time.Millisecond
 	maxPollRetryWait = 2 * time.Second
 	maxControlBody   = 64 << 10
+	// agentBusyTimeout covers a file read that the agent has not ended yet, although its client is gone.
+	agentBusyTimeout = 5 * time.Second
 )
 
 // errOutcomeUnknown says that a command may have run, so only the user can decide to repeat it.
@@ -440,10 +442,15 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 		c.release(ctx, s, code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge)
 		return failed(err)
 	}
+	c.mu.Lock()
+	s.lastExecID = execID
 	if req.Meta.BaseSHA != "" {
-		c.mu.Lock()
 		s.baseSHA = req.Meta.BaseSHA
-		c.mu.Unlock()
+	}
+	c.mu.Unlock()
+	finished := func(frame execapi.Frame) execapi.Frame {
+		frame.ExecID = execID
+		return frame
 	}
 
 	last, err := c.follow(ctx, s.actor, execID, out)
@@ -455,7 +462,7 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 			c.logger.Warn("cancel exec failed; deleting session", slog.String("session", s.id), ownerAttr(s.owner), slog.String("error", cancelErr.Error()))
 		}
 		c.release(ctx, s, cancelErr == nil)
-		return resultCancelled, exitFrame(execapi.ExitInfra, 0, "cancelled")
+		return resultCancelled, finished(exitFrame(execapi.ExitInfra, 0, "cancelled"))
 	}
 	if err != nil {
 		c.release(ctx, s, false)
@@ -469,7 +476,7 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 	case last.ExitCode != 0:
 		result = resultFailed
 	}
-	return result, exitFrame(last.ExitCode, last.DurationMS, last.Error)
+	return result, finished(exitFrame(last.ExitCode, last.DurationMS, last.Error))
 }
 
 func exitFrame(code int, durationMS int64, errMsg string) execapi.Frame {
@@ -479,14 +486,31 @@ func exitFrame(code int, durationMS int64, errMsg string) execapi.Frame {
 // startExec uploads the request. It ignores a disconnected client: without the exec ID there is
 // no way to cancel a command that the agent already started.
 func (c *Controller) startExec(ctx context.Context, actor string, req execapi.Request) (string, error) {
+	ctx, cancel := c.detach(ctx, startExecTimeout)
+	defer cancel()
+	for busyUntil := time.Now().Add(agentBusyTimeout); ; {
+		execID, err := c.startExecOnce(ctx, actor, req)
+		// The agent did not start the command, so it is safe to repeat the request.
+		var refused *substrate.HTTPStatusError
+		busy := errors.As(err, &refused) && refused.FromAgent && refused.StatusCode == http.StatusConflict
+		if !busy || time.Now().After(busyUntil) {
+			return execID, err
+		}
+		select {
+		case <-ctx.Done():
+			return execID, err
+		case <-time.After(minPollRetryWait):
+		}
+	}
+}
+
+func (c *Controller) startExecOnce(ctx context.Context, actor string, req execapi.Request) (string, error) {
 	req.Meta.ForceFresh = false
 	body, err := execapi.NewBody(req.Meta, req.BundlePath, req.DirtyPath)
 	if err != nil {
 		return "", err
 	}
 	defer body.Close()
-	ctx, cancel := c.detach(ctx, startExecTimeout)
-	defer cancel()
 	return c.rt.StartExec(ctx, actor, body.ContentType, body)
 }
 

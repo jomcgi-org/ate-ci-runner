@@ -40,6 +40,7 @@ var (
 	errStopping    = errors.New("the server is shutting down")
 
 	errUserAtCapacity = errors.New("all session slots of this user are busy")
+	errStaleExec      = errors.New("another command ran in this session since the exec finished")
 )
 
 const deleteTimeout = 15 * time.Second
@@ -74,6 +75,7 @@ type session struct {
 	sourceTag    string
 	revision     string
 	baseSHA      string
+	lastExecID   string // the last command that the current actor accepted
 	createdAt    time.Time
 	lastUsedAt   time.Time
 	changedAt    time.Time // last change of state or actor
@@ -352,10 +354,14 @@ func (c *Controller) claim(ctx context.Context, key sessionKey, meta execapi.Met
 
 // claimForRead takes an existing session to read its files, and resumes it if it is suspended. The
 // session is then in StateExecuting, so that no command changes the files and no sweep suspends it. The
-// files exist only in this actor, so a read never forks a new one. The caller must release the session.
-func (c *Controller) claimForRead(ctx context.Context, key sessionKey) (*session, error) {
+// files exist only in this actor, so a read never forks a new one. With ifExec, the claim fails if that exec
+// is not the last one of the session. The caller must release the session.
+func (c *Controller) claimForRead(ctx context.Context, key sessionKey, ifExec string) (*session, error) {
 	c.mu.Lock()
 	s, err := c.settledLocked(ctx, key)
+	if err == nil && ifExec != "" && s.lastExecID != ifExec {
+		err = errStaleExec
+	}
 	if err != nil {
 		c.mu.Unlock()
 		return nil, err
@@ -373,7 +379,12 @@ func (c *Controller) claimForRead(ctx context.Context, key sessionKey) (*session
 	c.setStateLocked(s, StateCreating)
 	c.mu.Unlock()
 
-	if err := c.resumeForRead(ctx, s, victim); err != nil {
+	if suspended, err := c.resumeForRead(ctx, s, victim); err != nil {
+		if !suspended {
+			// The slot stays in use until the deletion of the actor is confirmed.
+			_ = c.drop(ctx, s)
+			return nil, fmt.Errorf("%w; the state of the runner is unknown, so the session was deleted", err)
+		}
 		c.mu.Lock()
 		c.setStateLocked(s, StateSuspended)
 		c.mu.Unlock()
@@ -386,32 +397,33 @@ func (c *Controller) claimForRead(ctx context.Context, key sessionKey) (*session
 	return s, nil
 }
 
-// resumeForRead resumes the suspended actor of a claimed session. After an error, the actor is
-// suspended.
-func (c *Controller) resumeForRead(ctx context.Context, s, victim *session) error {
+// resumeForRead resumes the suspended actor of a claimed session. After an error, it reports whether the
+// actor is certainly suspended. Otherwise the actor can still occupy a worker.
+func (c *Controller) resumeForRead(ctx context.Context, s, victim *session) (suspended bool, err error) {
 	if victim != nil {
 		if err := c.suspend(ctx, victim); err != nil {
-			return fmt.Errorf("free the slot of an idle session: %w", err)
+			return true, fmt.Errorf("free the slot of an idle session: %w", err)
 		}
 	}
 	// A client that disconnects must not leave the actor halfway.
 	resumeCtx, cancel := c.detach(ctx, c.cfg.SpawnTimeout)
 	defer cancel()
-	_, err := c.rt.ResumeSessionActor(resumeCtx, s.actor, c.cfg.resumeCapacityWait)
+	_, err = c.rt.ResumeSessionActor(resumeCtx, s.actor, c.cfg.resumeCapacityWait)
 	if err == nil {
-		return nil
+		return false, nil
 	}
 	c.noteStartError(err)
-	if !substrate.IsResourceExhausted(err) {
-		// The actor can have left its checkpoint and occupy a worker. If this fails too, the next Reap
-		// corrects the state of the session.
-		suspendCtx, cancel := c.detach(ctx, c.cfg.SpawnTimeout)
-		defer cancel()
-		if err := c.rt.SuspendSessionActor(suspendCtx, s.actor); err != nil {
-			c.logger.Warn("suspend session after a failed resume failed", slog.String("session", s.id), ownerAttr(s.owner), slog.String("error", err.Error()))
-		}
+	err = fmt.Errorf("resume the session runner: %w", err)
+	if substrate.IsResourceExhausted(err) {
+		return true, err // the actor never left its checkpoint
 	}
-	return fmt.Errorf("resume the session runner: %w", err)
+	suspendCtx, cancel := c.detach(ctx, c.cfg.SpawnTimeout)
+	defer cancel()
+	if suspendErr := c.rt.SuspendSessionActor(suspendCtx, s.actor); suspendErr != nil {
+		c.logger.Warn("suspend session after a failed resume failed; deleting it", slog.String("session", s.id), ownerAttr(s.owner), slog.String("error", suspendErr.Error()))
+		return false, err
+	}
+	return true, err
 }
 
 // newForkLocked gives the session the name of an actor that does not exist yet.

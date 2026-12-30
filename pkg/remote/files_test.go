@@ -14,6 +14,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -93,6 +94,12 @@ func (f *fakeRuntime) ListFiles(_ context.Context, _, name string) (execapi.File
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	res := execapi.FileListResponse{OK: true}
+	for _, name := range f.listed {
+		res.Files = append(res.Files, execapi.FileEntry{Path: name, Mode: "0644"})
+	}
+	if f.listed != nil {
+		return res, nil
+	}
 	for _, file := range slices.Sorted(maps.Keys(f.files)) {
 		if ok, _ := path.Match(name, file); ok || strings.HasPrefix(file, name+"/") {
 			info := f.files[file].info
@@ -372,6 +379,122 @@ func TestFileReadKeepsSessionAfterFailedResume(t *testing.T) {
 	}
 }
 
+func TestFailedResumeForReadKeepsSlot(t *testing.T) {
+	for name, deleteErr := range map[string]error{"deleted": nil, "deletion not confirmed": errors.New("control plane is down")} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, func(c *Config) { c.MaxActive = 1 })
+			h.session("s", map[string]fakeFile{"f": textFile("content", 0o644)})
+			h.c.mu.Lock()
+			s := h.c.sessions[sessionKey{id: "s"}]
+			h.c.mu.Unlock()
+			if err := h.c.suspend(context.Background(), s); err != nil {
+				t.Fatal(err)
+			}
+			h.rt.take()
+			h.rt.set(func() {
+				h.rt.resumeErr, h.rt.deleteErr = errors.New("boom"), deleteErr
+				h.rt.onSuspend = func(context.Context) error { return errors.New("checkpoint failed") }
+			})
+			h.wantStatus("/v1/sessions/s/files?path=f", http.StatusServiceUnavailable, "the session was deleted")
+			h.wantCalls("resume a1", "delete a1")
+			h.waitState("s", "")
+			if deleteErr != nil {
+				// The actor can occupy the only worker.
+				h.c.mu.Lock()
+				slots := h.c.doomedSlotsLocked()
+				h.c.mu.Unlock()
+				if slots != 1 {
+					t.Errorf("%d slots are held, want 1", slots)
+				}
+				resp := h.post(t.Context(), "other", echo("x"))
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusTooManyRequests {
+					t.Errorf("exec with an undeleted actor = %d, want 429", resp.StatusCode)
+				}
+			}
+			h.rt.set(func() { h.rt.resumeErr, h.rt.deleteErr, h.rt.onSuspend = nil, nil, nil })
+			h.c.Reap(t.Context())
+			if frames := h.exec("other", echo("x")); *frames[len(frames)-1].Code != 0 {
+				t.Errorf("frames = %+v", frames)
+			}
+			if actors, _, peak := h.rt.counts(); actors != 1 || peak != 1 {
+				t.Errorf("actors = %d, peak = %d, want 1", actors, peak)
+			}
+		})
+	}
+}
+
+func TestFileReadIsBoundToTheExec(t *testing.T) {
+	h := newHarness(t, nil)
+	exec := func(meta execapi.Meta) string {
+		t.Helper()
+		frames := h.exec("s", meta)
+		id := frames[len(frames)-1].ExecID
+		if id == "" {
+			t.Errorf("no exec ID: %+v", frames)
+		}
+		return id
+	}
+	first := exec(echo("1"))
+	h.rt.set(func() { h.rt.files = map[string]fakeFile{"f": textFile("content", 0o644)} })
+	const files, list = "/v1/sessions/s/files?path=f", "/v1/sessions/s/files/list?path=f"
+	want := func(id string, status int) {
+		t.Helper()
+		for _, path := range []string{files, "/v1/sessions/s/files?path=*&format=tar.zst", "/v1/sessions/s/files/list?path=*"} {
+			resp := h.wantStatus(path+"&if_exec="+id, status, "")
+			if stale := resp.Header.Get(execapi.HeaderStaleExec) != ""; stale != (status == http.StatusConflict) {
+				t.Errorf("%s: headers = %v", path, resp.Header)
+			}
+		}
+	}
+	want(first, http.StatusOK)
+	second := exec(execapi.Meta{Command: []string{"exit", "3"}})
+	want(first, http.StatusConflict)
+	want(second, http.StatusOK)
+	h.wantStatus(files+"&if_exec="+first, http.StatusConflict, "another command ran in this session since the exec finished")
+	h.wantStatus(files, http.StatusOK, "content")
+
+	// A cancelled command also changed the workspace, and a new runner has none of the files.
+	h.hang("s")()
+	h.waitState("s", StateRunning)
+	want(second, http.StatusConflict)
+	third := exec(echo("3"))
+	fresh := echo("4")
+	fresh.ForceFresh = true
+	fourth := exec(fresh)
+	want(third, http.StatusConflict)
+	want(fourth, http.StatusOK)
+
+	// A refused read does not resume the runner.
+	h.c.mu.Lock()
+	s := h.c.sessions[sessionKey{id: "s"}]
+	h.c.mu.Unlock()
+	if err := h.c.suspend(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	h.rt.take()
+	want(third, http.StatusConflict)
+	h.wantCalls()
+	for _, bad := range []string{"&if_exec=", "&if_exec=" + fourth + "&if_exec=" + fourth} {
+		h.wantStatus(files+bad, http.StatusBadRequest, "if_exec")
+		h.wantStatus(list+bad, http.StatusBadRequest, "if_exec")
+	}
+	want(fourth, http.StatusOK)
+}
+
+func TestExecWaitsForTheEndOfAFileRead(t *testing.T) {
+	h := newHarness(t, nil)
+	h.exec("s", echo("1"))
+	h.rt.take()
+	h.rt.set(func() {
+		h.rt.startErrs = []error{agentRefusal(http.StatusConflict, "a file is being read in this actor")}
+	})
+	if frames := h.exec("s", echo("2")); *frames[len(frames)-1].Code != 0 {
+		t.Errorf("frames = %+v", frames)
+	}
+	h.wantCalls() // the session keeps its runner
+}
+
 func TestFileReadIsOnlyForTheOwner(t *testing.T) {
 	h := newHarness(t, perUser(func(c *Config) { c.AdminUsers = []string{"root"} }))
 	h.mustExecAs("ada", "s")
@@ -468,6 +591,43 @@ func TestFileListWithUnsafePathIsRefused(t *testing.T) {
 	h.session("s", map[string]fakeFile{"../x": textFile("x", 0o644)})
 	h.wantStatus("/v1/sessions/s/files?path=*%2F*&format=tar.zst", http.StatusBadGateway, "invalid file")
 	h.wantStatus("/v1/sessions/s/files/list?path=*%2F*", http.StatusBadGateway, "invalid file")
+}
+
+func TestFileListOutsideTheRequestIsRefused(t *testing.T) {
+	h := newHarness(t, nil)
+	h.session("s", nil)
+	for _, tc := range []struct {
+		name string
+		list []string
+		want string // "" if the list is good
+	}{
+		{"dir", []string{"dir/a", "dir/b/c"}, ""},
+		{"dir/", []string{"dir/a"}, ""},
+		{"f", []string{"f"}, ""},
+		{"lit[1]", []string{"lit[1]"}, ""},
+		{"bazel-testlogs/**", []string{"bazel-testlogs/a/b"}, ""},
+		{"bazel-testlogs/**", []string{"bazel-testlogs/a", "Makefile"}, "outside the requested path"},
+		{"dir", []string{"dir-2/a"}, "outside the requested path"},
+		{"dir/*.xml", []string{"dir/a.sh"}, "outside the requested path"},
+		{"dir", []string{"dir/../Makefile"}, "invalid file"},
+		{"dir", slices.Repeat([]string{"dir/a"}, execapi.MaxListFiles+1), "more than the limit"},
+	} {
+		h.rt.set(func() {
+			h.rt.files = map[string]fakeFile{}
+			for _, name := range tc.list {
+				h.rt.files[name] = textFile("x", 0o644)
+			}
+			h.rt.listed = tc.list
+		})
+		status := http.StatusOK
+		if tc.want != "" {
+			status = http.StatusBadGateway
+		}
+		query := "?path=" + url.QueryEscape(tc.name)
+		h.wantStatus("/v1/sessions/s/files/list"+query, status, tc.want)
+		h.wantStatus("/v1/sessions/s/files"+query+"&format=tar.zst", status, tc.want)
+	}
+	h.wantCalls()
 }
 
 func TestClientDisconnectDuringDownloadReleasesSession(t *testing.T) {

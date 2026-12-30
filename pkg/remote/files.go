@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path"
 	"strconv"
 	"time"
 
@@ -90,9 +91,15 @@ func (c *Controller) handleFileList(w http.ResponseWriter, r *http.Request, call
 // readFiles claims the session of a request, runs read with its actor, and releases the session.
 func (c *Controller) readFiles(w http.ResponseWriter, r *http.Request, caller principal, validate func(string) error,
 	read func(r *http.Request, out *fileResponse, actor, name string) error) {
-	names := r.URL.Query()["path"]
+	query := r.URL.Query()
+	names, execs := query["path"], query[execapi.QueryIfExec]
 	if len(names) != 1 {
 		writeError(w, http.StatusBadRequest, "want one path parameter")
+		return
+	}
+	// An empty exec ID must not turn the check off.
+	if len(execs) > 1 || (len(execs) == 1 && execs[0] == "") {
+		writeError(w, http.StatusBadRequest, "invalid "+execapi.QueryIfExec+" parameter")
 		return
 	}
 	if err := validate(names[0]); err != nil {
@@ -100,7 +107,7 @@ func (c *Controller) readFiles(w http.ResponseWriter, r *http.Request, caller pr
 		return
 	}
 	key := targetKey(r, caller, "")
-	s, err := c.claimForRead(r.Context(), key)
+	s, err := c.claimForRead(r.Context(), key, query.Get(execapi.QueryIfExec))
 	if err != nil {
 		c.writeReadClaimError(w, err)
 		return
@@ -139,6 +146,9 @@ func (c *Controller) writeReadClaimError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, errStaleExec):
+		w.Header().Set(execapi.HeaderStaleExec, "true")
+		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, errSessionBusy):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, errAtCapacity), errors.Is(err, errUserAtCapacity):
@@ -199,7 +209,7 @@ func (c *Controller) retryRead(ctx context.Context, read func(ctx context.Contex
 	}
 }
 
-// listFiles does not trust the paths, because commands of the user can replace the agent.
+// listFiles does not trust the list, because commands of the user can replace the agent.
 func (c *Controller) listFiles(ctx context.Context, actor, name string) (list execapi.FileListResponse, err error) {
 	err = c.retryRead(ctx, func(ctx context.Context) (err error) {
 		list, err = c.rt.ListFiles(ctx, actor, name)
@@ -208,12 +218,24 @@ func (c *Controller) listFiles(ctx context.Context, actor, name string) (list ex
 	if err != nil {
 		return list, err
 	}
+	if len(list.Files) > execapi.MaxListFiles {
+		return list, fmt.Errorf("the agent listed %d files, more than the limit of %d", len(list.Files), execapi.MaxListFiles)
+	}
 	for _, f := range list.Files {
 		if err := execapi.ValidateRelPath(f.Path); err != nil {
 			return list, fmt.Errorf("the agent listed an invalid file: %w", err)
 		}
+		if !requested(name, f.Path) {
+			return list, fmt.Errorf("the agent listed %q, which is outside the requested path %q", f.Path, name)
+		}
 	}
 	return list, nil
+}
+
+// requested reports whether a request for name, which is a file, a directory, or a glob, covers file.
+func requested(name, file string) bool {
+	name, file = path.Clean(name), path.Clean(file)
+	return file == name || execapi.IsBelow(name, file) || (execapi.IsGlob(name) && execapi.MatchGlob(name, file))
 }
 
 func (c *Controller) fetchChunk(ctx context.Context, actor, name string, start, end int64, ifMatch string) (chunk substrate.FileChunkResponse, err error) {

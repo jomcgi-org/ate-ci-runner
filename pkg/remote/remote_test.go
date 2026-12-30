@@ -50,6 +50,7 @@ type fakeRuntime struct {
 	busyPods  map[string]struct{}
 	names     map[string]string // actor name -> short stable name
 	files     map[string]fakeFile
+	listed    []string // if set, the answer to every ListFiles
 	fetches   []fetch
 	peak      int // most actors that held a worker at the same time
 
@@ -214,7 +215,9 @@ func (f *fakeRuntime) StartExec(ctx context.Context, name, contentType string, b
 			return "", err
 		}
 	}
-	return "exec-1", nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return "exec-" + strconv.Itoa(len(f.starts)), nil
 }
 
 func (f *fakeRuntime) accept(name string, meta execapi.Meta) error {
