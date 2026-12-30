@@ -15,6 +15,7 @@ import (
 	"github.com/jomcgi-org/ate-ci-runner/pkg/doctor"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/k8s"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/remote"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 )
 
@@ -24,11 +25,12 @@ var errChecksFailed = errors.New("one or more checks failed")
 // any other error if the checks could not run.
 func runDoctor(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	var remoteCfg remote.Config
+	remoteAuthFlags(fs, &remoteCfg)
 	var (
 		format           = fs.String("format", "text", "Report format: text or json")
 		timeout          = fs.Duration("timeout", 15*time.Second, "Timeout per check (checks run concurrently)")
 		providerName     = fs.String("provider", "github", "CI provider implementation (github, webhook, or remote)")
-		remoteNoAuth     = fs.Bool("remote-allow-unauthenticated", false, "The remote provider accepts requests without credentials")
 		ghURL            = fs.String("github-url", "", "GitHub repository or organization URL for scale set registration")
 		ghName           = fs.String("github-name", "", "GitHub Actions runner scale set name")
 		ghGroup          = fs.String("github-runner-group", "default", "GitHub Actions runner group name")
@@ -85,7 +87,8 @@ func runDoctor(args []string, stdout io.Writer) error {
 	case "webhook":
 		providerCheck = doctor.WebhookProvider(*ghSecretDir)
 	case "remote":
-		providerCheck = doctor.RemoteProvider(*ghSecretDir, *remoteNoAuth)
+		remoteCfg.SecretDir = *ghSecretDir
+		providerCheck = doctor.RemoteProvider(remoteCfg)
 	default:
 		return fmt.Errorf("unsupported provider %q (supported: github, webhook, remote)", *providerName)
 	}

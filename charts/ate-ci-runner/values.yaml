@@ -32,7 +32,7 @@ provider:
   # - For github: GitHub App (client-id/app-id, installation-id, private-key) or PAT (token).
   # - For webhook: Bearer token (token / webhook-token) and/or v1 HMAC secret (hmac-secret / webhook-secret).
   # - For remote: the same keys as webhook. `ate-ci-runner exec` uses the Bearer token. Not needed
-  #   with remote.allowUnauthenticated.
+  #   with remote.allowUnauthenticated or remote.auth.oidc.
   existingSecret: ""
   github:
     # Repository or organization URL, e.g. https://github.com/my-org/my-repo or https://github.com/my-org
@@ -77,6 +77,40 @@ provider:
     staleSuspendedTTL: 10m
     # Suspended sessions to keep (0 deletes sessions instead of suspending them).
     maxSuspended: 4
+    # Limits for one user within runners.max and maxSuspended (0 for no limit). They need
+    # auth.identityHeader or auth.oidc.
+    maxActivePerUser: 0
+    maxSuspendedPerUser: 0
+    # Authentication per user, which also gives every user separate sessions (SECURITY.md). Set
+    # identityHeader or oidc, not both. By default, all clients share existingSecret and the sessions.
+    auth:
+      # Header in which a trusted proxy sends the user, e.g. X-Forwarded-User. The proxy must remove
+      # it from client requests, and sends the credentials in existingSecret. With
+      # allowUnauthenticated, limit networkPolicy.remoteIngress to the proxy.
+      identityHeader: ""
+      # Header in which the proxy sends the comma-separated groups.
+      groupsHeader: ""
+      # Verify JWT bearer tokens of an OIDC issuer. existingSecret is then not used.
+      oidc:
+        issuer: ""
+        # Required: the aud claim of the tokens.
+        audience: ""
+        # Key set URL (default: from OIDC discovery). networkPolicy.mode=cilium allows only the host
+        # of this URL, or else of the issuer.
+        jwksUrl: ""
+        # Claim with the user ID (default: sub).
+        userClaim: ""
+        # Claim with the list of groups.
+        groupsClaim: ""
+        # ConfigMap with the CA bundle of a private issuer.
+        caConfigMap: ""
+        caKey: ca.crt
+      # Users and groups that may use the API. If both are empty, every authenticated user may.
+      allowedUsers: []
+      allowedGroups: []
+      # Users and groups that may also list and delete the sessions of others.
+      adminUsers: []
+      adminGroups: []
     # When a newer snapshot tag replaces the sandbox of a session, at its next command:
     # "always", "on-rebase" (only if the merge base of the client changed too), or "never".
     invalidateOnNewTag: always

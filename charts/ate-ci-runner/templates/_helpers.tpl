@@ -142,8 +142,91 @@ HTTP API of the webhook or remote provider as YAML, or empty for a provider with
 
 {{/* Non-empty when the provider needs provider.existingSecret. */}}
 {{- define "ate-ci-runner.needsProviderSecret" -}}
-{{- if not (and (eq .Values.provider.type "remote") .Values.provider.remote.allowUnauthenticated) -}}
+{{- $remote := .Values.provider.remote -}}
+{{- if not (and (eq .Values.provider.type "remote") (or $remote.allowUnauthenticated (($remote.auth).oidc).issuer)) -}}
 true
+{{- end -}}
+{{- end -}}
+
+{{/* Per-user authentication flags of the remote provider, for the controller and doctor. */}}
+{{- define "ate-ci-runner.remoteAuthArgs" -}}
+{{- $auth := default dict .Values.provider.remote.auth -}}
+{{- $oidc := default dict $auth.oidc -}}
+{{- if and $auth.identityHeader $oidc.issuer -}}
+{{- fail "provider.remote.auth.identityHeader and provider.remote.auth.oidc.issuer are mutually exclusive" -}}
+{{- end -}}
+{{- if and $oidc.issuer (not $oidc.audience) -}}
+{{- fail "provider.remote.auth.oidc.issuer requires provider.remote.auth.oidc.audience" -}}
+{{- end -}}
+{{- if and $oidc.issuer .Values.provider.remote.allowUnauthenticated -}}
+{{- fail "provider.remote.auth.oidc.issuer cannot be combined with provider.remote.allowUnauthenticated" -}}
+{{- end -}}
+{{- $args := list -}}
+{{- range $flag, $value := dict
+  "identity-header" $auth.identityHeader
+  "groups-header" $auth.groupsHeader
+  "oidc-issuer" $oidc.issuer
+  "oidc-audience" $oidc.audience
+  "oidc-jwks-url" $oidc.jwksUrl
+  "oidc-user-claim" $oidc.userClaim
+  "oidc-groups-claim" $oidc.groupsClaim
+-}}
+{{- if not (kindIs "invalid" $value) -}}
+{{- if not (kindIs "string" $value) -}}
+{{- fail (printf "provider.remote.auth: %s must be a string (use --set-string)" $flag) -}}
+{{- end -}}
+{{- if $value -}}
+{{- $args = append $args (printf "--remote-%s=%s" $flag $value) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if not (kindIs "invalid" $oidc.caConfigMap) -}}
+{{- if not (kindIs "string" $oidc.caConfigMap) -}}
+{{- fail "provider.remote.auth.oidc.caConfigMap must be a string" -}}
+{{- end -}}
+{{- if $oidc.caConfigMap -}}
+{{- $caKey := default "ca.crt" $oidc.caKey -}}
+{{- if not (kindIs "string" $caKey) -}}
+{{- fail "provider.remote.auth.oidc.caKey must be a string" -}}
+{{- end -}}
+{{- $args = append $args (printf "--remote-oidc-ca-file=/var/run/oidc-ca/%s" $caKey) -}}
+{{- end -}}
+{{- end -}}
+{{- range $flag, $names := dict
+  "allowed-users" $auth.allowedUsers
+  "allowed-groups" $auth.allowedGroups
+  "admin-users" $auth.adminUsers
+  "admin-groups" $auth.adminGroups
+-}}
+{{- if $names -}}
+{{- range $names -}}
+{{- if contains "," (toString .) -}}
+{{- fail (printf "provider.remote.auth: the name %q must not contain a comma" (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- $args = append $args (printf "--remote-%s=%s" $flag (join "," $names)) -}}
+{{- end -}}
+{{- end -}}
+{{- range $args }}
+- {{ . | quote }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Host and port that the controller fetches the OIDC signing keys from, as YAML. Empty without OIDC
+and for a host inside the cluster, which a CiliumNetworkPolicy cannot match by FQDN.
+*/}}
+{{- define "ate-ci-runner.oidcEgress" -}}
+{{- $oidc := default dict (.Values.provider.remote.auth).oidc -}}
+{{- if and (eq .Values.provider.type "remote") $oidc.issuer -}}
+{{- $address := (urlParse (default $oidc.issuer $oidc.jwksUrl)).host | lower -}}
+{{- $port := regexFind ":[0-9]+$" $address -}}
+{{- $host := trimSuffix $port $address -}}
+{{- $internal := or (hasSuffix ".svc" $host) (hasSuffix ".svc.cluster.local" $host) (hasSuffix (printf ".svc.%s" (default "cluster.local" .Values.substrate.clusterDomain)) $host) -}}
+{{- if not (or $internal (eq $host "localhost") (regexMatch "^([0-9.]+|\\[.*\\])$" $host)) -}}
+host: {{ $host | quote }}
+port: {{ default "443" (trimPrefix ":" $port) | quote }}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -308,6 +391,13 @@ true
 {{- end -}}
 {{- end -}}
 
+{{/* ConfigMap with the CA bundle of the OIDC issuer, or empty. */}}
+{{- define "ate-ci-runner.oidcCAConfigMap" -}}
+{{- if eq .Values.provider.type "remote" -}}
+{{- ((.Values.provider.remote.auth).oidc).caConfigMap -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Volumes that hold the controller's identity and credentials, shared by the Deployment and the
 doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes API token>).
@@ -330,6 +420,11 @@ doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes A
 - name: router-ca
   mountPath: /var/run/router-ca
   readOnly: true
+{{- if include "ate-ci-runner.oidcCAConfigMap" .ctx }}
+- name: oidc-ca
+  mountPath: /var/run/oidc-ca
+  readOnly: true
+{{- end }}
 {{- if .kubeAPI }}
 - name: k8s-api-token
   mountPath: /var/run/k8s
@@ -370,6 +465,11 @@ doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes A
             matchLabels:
               podcert.ate.dev/canarying: live
           path: trust-bundle.pem
+{{- with include "ate-ci-runner.oidcCAConfigMap" .ctx }}
+- name: oidc-ca
+  configMap:
+    name: {{ . | quote }}
+{{- end }}
 {{- if .kubeAPI }}
 - name: k8s-api-token
   projected:

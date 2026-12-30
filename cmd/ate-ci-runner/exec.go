@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,12 +12,16 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/jomcgi-org/ate-ci-runner/pkg/execapi"
 )
@@ -34,7 +39,21 @@ const (
 	// busyRetryTimeout covers a previous exec of the session that is still being cancelled.
 	busyRetryTimeout = 15 * time.Second
 	maxErrorBody     = 64 << 10
+
+	tokenCmdTimeout = 30 * time.Second
 )
+
+// tokenCmdMinAge limits how often a 401 runs --token-cmd again. A token can expire during the wait
+// for a free runner. Tests change it.
+var tokenCmdMinAge = time.Minute
+
+var headerNameRe = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+
+// reservedHeaders belong to the request itself or to the connection.
+var reservedHeaders = []string{
+	"Connection", "Content-Length", "Content-Type", "Expect", "Host", "Keep-Alive", "Proxy-Connection",
+	"Te", "Trailer", "Transfer-Encoding", "Upgrade", "User-Agent",
+}
 
 var (
 	errExecTimeout = errors.New("timed out")
@@ -48,16 +67,41 @@ func (e signalError) Error() string { return "stopped by " + e.sig.String() }
 
 type execOptions struct {
 	server, token, session, base, execDir string
+	tokenCmd                              string // used if token is empty
+	authHeader                            string
+	headers                               map[string]string
 	noSync, refresh, quiet                bool
 	timeout                               time.Duration
 	env                                   map[string]string
 	command                               []string
 }
 
+// parseHeaders checks the --header flags. Its errors do not show values, which can be secret.
+func parseHeaders(pairs []string, authHeader string) (map[string]string, error) {
+	headers := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok || !headerNameRe.MatchString(name) {
+			return nil, errors.New("invalid --header (want KEY=VALUE)")
+		}
+		name = http.CanonicalHeaderKey(name)
+		switch {
+		case slices.Contains(reservedHeaders, name):
+			return nil, fmt.Errorf("--header cannot set %s", name)
+		case name == http.CanonicalHeaderKey(authHeader):
+			return nil, fmt.Errorf("--header cannot set %s, which holds the bearer token (see --auth-header)", name)
+		case strings.ContainsFunc(value, unicode.IsControl):
+			return nil, fmt.Errorf("the value of --header %s has control characters", name)
+		}
+		headers[name] = value
+	}
+	return headers, nil
+}
+
 func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
 	var opts execOptions
 	var tokenFile string
-	var envPairs envSliceFlag
+	var envPairs, headerPairs envSliceFlag
 	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
@@ -70,6 +114,9 @@ func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
 	// Not a flag default, because PrintDefaults would show the secret.
 	fs.StringVar(&opts.token, "token", "", "Bearer token (default from ATE_REMOTE_TOKEN; other local users can see a flag, so prefer that or --token-file)")
 	fs.StringVar(&tokenFile, "token-file", "", "File that holds the bearer token")
+	fs.StringVar(&opts.tokenCmd, "token-cmd", "", "Shell command that prints the bearer token (default from ATE_REMOTE_TOKEN_CMD, if there is no other token)")
+	fs.StringVar(&opts.authHeader, "auth-header", cmp.Or(os.Getenv("ATE_REMOTE_AUTH_HEADER"), "Authorization"), "Header for the bearer token (default from ATE_REMOTE_AUTH_HEADER)")
+	fs.Var(&headerPairs, "header", "KEY=VALUE request header for a proxy in front of the server (repeatable; other local users can see it)")
 	fs.StringVar(&opts.session, "session", "", "Session ID (default: derived from the host, user, remote URL, worktree path, and branch)")
 	fs.StringVar(&opts.base, "base", "origin/main", "Ref whose merge base with HEAD the remote workspace starts from")
 	fs.BoolVar(&opts.noSync, "no-sync", false, "Run in the remote workspace as it is, and send no local state")
@@ -86,10 +133,22 @@ func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
 	if opts.env, err = parseEnvPairs(envPairs); err != nil {
 		return opts, err
 	}
-	if tokenFile != "" {
-		if opts.token != "" {
-			return opts, errors.New("set only one of --token and --token-file")
+	if !headerNameRe.MatchString(opts.authHeader) || slices.Contains(reservedHeaders, http.CanonicalHeaderKey(opts.authHeader)) {
+		return opts, fmt.Errorf("invalid --auth-header %q", opts.authHeader)
+	}
+	if opts.headers, err = parseHeaders(headerPairs, opts.authHeader); err != nil {
+		return opts, err
+	}
+	sources := 0
+	for _, source := range []string{opts.token, tokenFile, opts.tokenCmd} {
+		if source != "" {
+			sources++
 		}
+	}
+	if sources > 1 {
+		return opts, errors.New("set only one of --token, --token-file, and --token-cmd")
+	}
+	if tokenFile != "" {
 		raw, err := os.ReadFile(tokenFile)
 		if err != nil {
 			return opts, fmt.Errorf("read --token-file: %w", err)
@@ -98,8 +157,10 @@ func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
 			return opts, fmt.Errorf("--token-file %s is empty", tokenFile)
 		}
 	}
-	if opts.token == "" {
-		opts.token = strings.TrimSpace(os.Getenv("ATE_REMOTE_TOKEN"))
+	if sources == 0 {
+		if opts.token = strings.TrimSpace(os.Getenv("ATE_REMOTE_TOKEN")); opts.token == "" {
+			opts.tokenCmd = os.Getenv("ATE_REMOTE_TOKEN_CMD")
+		}
 	}
 	switch u, err := url.Parse(opts.server); {
 	case opts.server == "":
@@ -241,12 +302,50 @@ func (c *execClient) run(ctx context.Context) (int, error) {
 	return c.stream(ctx, resp)
 }
 
+// runTokenCmd returns the token that --token-cmd prints. Errors never show its output.
+func (c *execClient) runTokenCmd(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, tokenCmdTimeout, fmt.Errorf("no result after %s", tokenCmdTimeout))
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", c.opts.tokenCmd)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.Stderr = c.stderr
+	cmd.WaitDelay = time.Second // for children that keep stdout open
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
+	if err != nil {
+		return "", fmt.Errorf("--token-cmd failed: %w", err)
+	}
+	token := strings.TrimSpace(string(out))
+	if token == "" || strings.ContainsFunc(token, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", errors.New("--token-cmd must print one token and nothing else")
+	}
+	return token, nil
+}
+
 // start sends the request until the session accepts it.
 func (c *execClient) start(ctx context.Context, session string, meta execapi.Meta, snap snapshot) (*http.Response, error) {
 	endpoint := strings.TrimRight(c.opts.server, "/") + "/v1/sessions/" + session + "/exec"
-	started, waiting := time.Now(), false
+	token := c.opts.token
+	var tokenTime time.Time
+	started, waiting, waited := time.Now(), false, false
 	for {
-		resp, err := c.post(ctx, endpoint, meta, snap)
+		if token == "" && c.opts.tokenCmd != "" {
+			var err error
+			if token, err = c.runTokenCmd(ctx); err != nil {
+				return nil, err
+			}
+			tokenTime = time.Now()
+		}
+		resp, err := c.post(ctx, endpoint, token, meta, snap)
 		if err != nil {
 			return nil, err
 		}
@@ -264,11 +363,17 @@ func (c *execClient) start(ctx context.Context, session string, meta execapi.Met
 				c.status("waiting for a free runner: %s", msg)
 				waiting = true
 			}
+			waited = true
 		case resp.StatusCode == http.StatusConflict && time.Since(started) < busyRetryTimeout:
+			waited = true
 		case resp.StatusCode == http.StatusConflict:
 			return nil, fmt.Errorf("session %s: %s (set another --session to run commands in parallel)", session, msg)
+		case resp.StatusCode == http.StatusUnauthorized && c.opts.tokenCmd != "" && (time.Since(tokenTime) >= tokenCmdMinAge || waited):
+			token, wait, waited = "", 0, false
 		case resp.StatusCode == http.StatusUnauthorized:
-			return nil, fmt.Errorf("server returned %d: %s (set ATE_REMOTE_TOKEN or --token-file)", resp.StatusCode, msg)
+			return nil, fmt.Errorf("server returned %d: %s (set ATE_REMOTE_TOKEN, --token-file, or --token-cmd)", resp.StatusCode, msg)
+		case resp.StatusCode == http.StatusForbidden:
+			return nil, fmt.Errorf("access denied: server returned %d: %s", resp.StatusCode, msg)
 		default:
 			return nil, fmt.Errorf("server returned %d: %s", resp.StatusCode, msg)
 		}
@@ -280,7 +385,7 @@ func (c *execClient) start(ctx context.Context, session string, meta execapi.Met
 	}
 }
 
-func (c *execClient) post(ctx context.Context, endpoint string, meta execapi.Meta, snap snapshot) (*http.Response, error) {
+func (c *execClient) post(ctx context.Context, endpoint, token string, meta execapi.Meta, snap snapshot) (*http.Response, error) {
 	body, err := execapi.NewBody(meta, snap.bundlePath, snap.dirtyPath)
 	if err != nil {
 		return nil, err
@@ -295,8 +400,11 @@ func (c *execClient) post(ctx context.Context, endpoint string, meta execapi.Met
 	req.Header.Set("Content-Type", body.ContentType)
 	req.Header.Set("Expect", "100-continue")
 	req.Header.Set("User-Agent", "ate-ci-runner/"+version)
-	if c.opts.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.opts.token)
+	for name, value := range c.opts.headers {
+		req.Header.Set(name, value)
+	}
+	if token != "" {
+		req.Header.Set(c.opts.authHeader, "Bearer "+token)
 	}
 	return c.http.Do(req)
 }

@@ -15,6 +15,8 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 	"github.com/actions/scaleset"
 
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/remote"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 )
 
@@ -128,8 +131,48 @@ func TestWebhookProviderCheck(t *testing.T) {
 }
 
 func TestRemoteProviderCheck(t *testing.T) {
-	wantResult(t, runOne(t, RemoteProvider(t.TempDir(), false)), StatusFail, "no token or hmac-secret")
-	wantResult(t, runOne(t, RemoteProvider(t.TempDir(), true)), StatusWarn, "without credentials")
+	wantResult(t, runOne(t, RemoteProvider(remote.Config{SecretDir: t.TempDir()})), StatusFail, "no token or hmac-secret")
+	wantResult(t, runOne(t, RemoteProvider(remote.Config{AllowUnauthenticated: true})), StatusWarn, "without credentials")
+
+	header := remote.Config{SecretDir: t.TempDir(), IdentityHeader: "X-User"}
+	wantResult(t, runOne(t, RemoteProvider(header)), StatusFail, "no token or hmac-secret")
+	if err := os.WriteFile(filepath.Join(header.SecretDir, "token"), []byte("very-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantResult(t, runOne(t, RemoteProvider(header)), StatusPass, "bearer token", "identity header X-User")
+	header.AllowUnauthenticated = true
+	wantResult(t, runOne(t, RemoteProvider(header)), StatusWarn, "X-User without credentials", "act as any user")
+	wantResult(t, runOne(t, RemoteProvider(remote.Config{AllowUnauthenticated: true, AllowedUsers: []string{"a"}})), StatusFail, "require an identity header")
+}
+
+func TestRemoteProviderOIDCCheck(t *testing.T) {
+	keys := `{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}`
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/keys" {
+			_, _ = io.WriteString(w, keys)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": srv.URL, "jwks_uri": srv.URL + "/keys"})
+	}))
+	defer srv.Close()
+	// SecretDir is not used in this mode.
+	cfg := remote.Config{SecretDir: "/missing", OIDCIssuer: srv.URL, OIDCAudience: "ate"}
+	res := runOne(t, RemoteProvider(cfg))
+	wantResult(t, res, StatusPass, "signing keys are reachable", "usable signing keys: 1")
+	if res.Details["issuer"] != srv.URL || res.Details["jwks_url"] != srv.URL+"/keys" || res.Details["audience"] != "ate" {
+		t.Errorf("details = %v", res.Details)
+	}
+	// Keys whose declared algorithm the verifier refuses do not count as usable.
+	keys = `{"keys":[{"kty":"OKP","crv":"Ed25519","alg":"HS256","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}`
+	wantResult(t, runOne(t, RemoteProvider(cfg)), StatusFail, "no usable signing key")
+	keys = `{"keys":[]}`
+	wantResult(t, runOne(t, RemoteProvider(cfg)), StatusFail, "no usable signing key")
+	cfg.OIDCAudience = ""
+	wantResult(t, runOne(t, RemoteProvider(cfg)), StatusFail, "audience is required")
+	srv.Close()
+	cfg.OIDCAudience = "ate"
+	wantResult(t, runOne(t, RemoteProvider(cfg)), StatusFail, "OIDC discovery")
 }
 
 func TestEgressCheck(t *testing.T) {

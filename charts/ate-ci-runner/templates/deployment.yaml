@@ -81,14 +81,23 @@ spec:
             {{- with .Values.provider.remote }}
             {{- if .allowUnauthenticated }}
             - --remote-allow-unauthenticated=true
-            {{- else }}
+            {{- else if include "ate-ci-runner.needsProviderSecret" $ }}
             - --github-secret-dir=/var/run/ci-secret
+            {{- end }}
+            {{- with include "ate-ci-runner.remoteAuthArgs" $ | trim }}
+            {{- . | nindent 12 }}
             {{- end }}
             - {{ printf "--remote-addr=%s:%d" (contains ":" .host | ternary (printf "[%s]" .host) .host) (int .port) | quote }}
             - {{ printf "--remote-idle-suspend=%s" .idleSuspend | quote }}
             - {{ printf "--remote-session-ttl=%s" .sessionTTL | quote }}
             - {{ printf "--remote-stale-suspended-ttl=%s" .staleSuspendedTTL | quote }}
             - {{ printf "--remote-max-suspended=%d" (int .maxSuspended) | quote }}
+            {{- if .maxActivePerUser }}
+            - {{ printf "--remote-max-active-per-user=%d" (int .maxActivePerUser) | quote }}
+            {{- end }}
+            {{- if .maxSuspendedPerUser }}
+            - {{ printf "--remote-max-suspended-per-user=%d" (int .maxSuspendedPerUser) | quote }}
+            {{- end }}
             - {{ printf "--remote-invalidate-on-new-tag=%s" .invalidateOnNewTag | quote }}
             - {{ printf "--remote-max-body-mb=%d" (int .maxBodyMB) | quote }}
             {{- end }}

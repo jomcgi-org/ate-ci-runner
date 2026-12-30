@@ -61,12 +61,31 @@ With `provider.type: webhook`:
 
 With `provider.type: remote`, a client can run any command in a sandbox. The sandbox, its `EgressPolicy` and the credential-free snapshot form the boundary.
 
-- **Authentication:** uses the webhook provider's authentication (Bearer or v1 HMAC) and fails closed without a Secret. `ate-ci-runner exec` sends the Bearer token, so terminate TLS in front of the API unless you trust the network. Each client with the token can use, read and delete every session.
+- **Authentication:** by default, uses the webhook provider's authentication (Bearer or v1 HMAC) and fails closed without a Secret. `ate-ci-runner exec` sends the Bearer token, so terminate TLS in front of the API unless you trust the network. Each client with the shared token can use, read and delete every session. To separate users, turn on [authentication per user](#authentication-per-user).
 - **`allowUnauthenticated: true`:** network access becomes the only control. With `networkPolicy.mode` set, the chart opens the port only to clients in `networkPolicy.remoteIngress`. Set `host: 127.0.0.1` to allow only `kubectl port-forward`.
 - **Browsers:** a request with an `Origin` header or a cross-site `Sec-Fetch-Site` header gets `403`, so a web page cannot use a port-forward.
 - **Egress:** `egress` applies to every session in the release, so avoid adding single-user credentials or broader cache write access than all session callers should share.
 - **Isolation:** sessions never become snapshots, and CI jobs never run inside them. Commands in the same session share a sandbox.
 - **Uploads:** they are size-limited. The agent writes only below the workspace, never through a symlink, and never into `.git`.
+
+### Authentication per user
+
+`provider.remote.auth` gives each user separate sessions. Set `identityHeader` or `oidc`, not both.
+
+| | `identityHeader` | `oidc` |
+|---|---|---|
+| Who verifies the user | A proxy in front of the API | The controller, from a JWT Bearer token |
+| Credentials | The proxy sends the Bearer token or v1 HMAC of `existingSecret` | The signing keys of the issuer |
+| Refused with `401` | A missing, repeated, blank or malformed header; more than 256 bytes | A wrong `iss`, `aud`, `exp`, `nbf` or signature; no `exp`; an HMAC or `none` algorithm |
+
+- **Trusted header:** whoever has the proxy's credentials can act as any user, so give them only to the proxy. The proxy must remove `identityHeader` and `groupsHeader` from client requests. An HMAC signature does not cover these headers or the query, so use TLS between the proxy and the API.
+- **Trusted header with `allowUnauthenticated: true`:** network access is the only proof that a request comes from the proxy. Limit `networkPolicy.remoteIngress` to the proxy pods.
+- **OIDC keys:** the controller caches them for 15 minutes, so a withdrawn key can stay valid that long. An unknown key ID causes at most one fetch every 30 seconds. If the keys expire while the issuer is down, requests get `503`.
+- **OIDC audience:** use an audience of its own for this API. Otherwise, a token that another service receives also works here.
+- **OIDC user claim:** the default is `sub`. Choose another claim only if the issuer never lets a user set it to the value of someone else. With `email`, the controller refuses a token whose `email_verified` claim is not `true`.
+- **Allowlists:** if `allowedUsers` or `allowedGroups` is set, any other caller gets `403`. If both are empty, every authenticated user may use the API. Names are case-sensitive.
+- **Admins:** `adminUsers` and `adminGroups` can list, read and delete the sessions of all users. They cannot run commands in them.
+- **Shared by all users:** the egress policy, the snapshot and the workers. Authentication per user does not separate those.
 
 ## Privilege inventory
 
@@ -84,7 +103,7 @@ With `provider.type: remote`, a client can run any command in a sandbox. The san
 
 `doctor` and `cleanup-scaleset` are off by default. They use the controller's ServiceAccount, pod hardening and network policy.
 
-- **`doctor.testHook.enabled: true`:** mounts the provider Secret and the controller's Substrate identities during `helm test`. The checks are read-only and do not print credentials.
+- **`doctor.testHook.enabled: true`:** mounts the provider Secret (if the provider uses one) and the controller's Substrate identities during `helm test`. The checks are read-only and do not print credentials.
 - **`provider.github.deleteScaleSetOnUninstall: true`:** mounts only the provider Secret and deletes the release's scale set on `helm uninstall`.
 
 ### Worker pods (optional `WorkerPool`)
