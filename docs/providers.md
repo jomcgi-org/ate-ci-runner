@@ -161,6 +161,8 @@ ate-ci-runner pull 'reports/**/*.xml'
 
 `pull` has the connection flags of `exec`: `--server`, `--session`, `--token`, `--token-file`, `--token-cmd`, `--auth-header`, `--header`, `--timeout` and `--quiet`. It exits with `0`, `2`, `124`, `125`, `130` or `143`. The agent in the seed image must support file reads.
 
+For Bazel with a remote cache, [`cas-pull`](../examples/bazel-seed/cas-pull/) downloads build outputs directly from the cache, so the sandbox does not have to store them.
+
 ### Separate the users
 
 By default, all clients share one token and all sessions. `remote.auth` (`provider.remote.auth` in a separate release) identifies each user and gives them separate sessions, even for the same session ID. Read [the security notes](../SECURITY.md#authentication-per-user) first.
