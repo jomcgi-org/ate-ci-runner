@@ -1,15 +1,12 @@
 # Rust + Cargo
 
-Start with a Rust library (`cargo new --lib hello --edition 2021`). Run
-`cargo generate-lockfile`, commit `Cargo.lock` and ignore `target/`. The
-[Dockerfile](Dockerfile) installs Rust and Cargo 1.85.
+[Warmup](warm.sh) fetches crates to `/cargo` and compiles dependencies and tests into `/ws/target` with `cargo test --no-run --locked`.
 
-[Warmup](warm.sh) fetches locked crates into `/cargo` and compiles the tests
-without running them. The snapshot keeps `/ws/target` alongside the checkout.
+- **Ignore `target/` in Git.** Workspace sync deletes untracked files that Git does not ignore.
+- **Commit `Cargo.lock`.** Warmup fails if it is missing or out of date.
+- **Toolchain:** the [Dockerfile](Dockerfile) installs Rust and Cargo 1.85.
 
-[Build and install](../../README.md#run-a-stack-example) from this directory
-with [values.yaml](values.yaml). Use `ghcr.io/example-org/hello/rust-cargo:main`
-as the image name, replacing `example-org/hello` with your public repository.
+To build and install, follow [Run a stack example](../../README.md#run-a-stack-example) with [values.yaml](values.yaml) and the image name `ghcr.io/example-org/hello/rust-cargo:main`.
 
 ## GitHub Actions
 
@@ -30,8 +27,7 @@ jobs:
 
 ## Remote session
 
-With the [second release](../../README.md#run-a-stack-example) running, try
-your local changes from the application worktree:
+[Install the second release](../../docs/providers.md#install-a-second-release) and set its server and token. Then run this from the application worktree:
 
 ```bash
 ate-ci-runner exec -- cargo test

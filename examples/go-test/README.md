@@ -1,22 +1,11 @@
-# Go tests
+# Go
 
-Run `go mod init example.org/hello` with Go 1.22 and add `hello_test.go`:
+[Warmup](warm.sh) downloads modules to `/go-cache/mod` and compiles packages and tests into `/go-cache/build` with `go test -run=^$ ./...` (compiles without running tests).
 
-```go
-package hello
+- **`TestMain` and package initializers run at warmup.** `-run=^$` still starts each test binary. If this code needs a service or a secret, warmup can fail.
+- **Toolchain:** the [Dockerfile](Dockerfile) installs Ubuntu 24.04's `golang-go` package (Go 1.22).
 
-import "testing"
-
-func TestHello(t *testing.T) { t.Log("hello") }
-```
-
-[Warmup](warm.sh) downloads modules into `/go-cache/mod`. `go test -run=^$ ./...`
-compiles packages and tests into the build cache at `/go-cache/build` without
-selecting any tests. Package initializers and `TestMain` can still run.
-
-[Build and install](../../README.md#run-a-stack-example) from this directory
-with [values.yaml](values.yaml). Use `ghcr.io/example-org/hello/go-test:main`
-as the image name, replacing `example-org/hello` with your public repository.
+To build and install, follow [Run a stack example](../../README.md#run-a-stack-example) with [values.yaml](values.yaml) and the image name `ghcr.io/example-org/hello/go-test:main`.
 
 ## GitHub Actions
 
@@ -37,8 +26,7 @@ jobs:
 
 ## Remote session
 
-With the [second release](../../README.md#run-a-stack-example) running, try
-your local changes from the application worktree:
+[Install the second release](../../docs/providers.md#install-a-second-release) and set its server and token. Then run this from the application worktree:
 
 ```bash
 ate-ci-runner exec -- go test ./...

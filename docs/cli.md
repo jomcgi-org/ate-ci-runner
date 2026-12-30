@@ -1,0 +1,131 @@
+# CLI and operator reference
+
+| Subcommand | Runs in | Purpose |
+|---|---|---|
+| `serve` | Controller Deployment | Turns CI jobs or remote commands into Substrate actors and exports demand metrics |
+| `exec` | Local git worktree | Runs a command in a [remote session](providers.md#remote-sessions) |
+| `agent` | Sandbox (PID 1) | Warms the workspace, then starts one job or a series of remote commands |
+| `refresh-tag` | `tagRefresh` CronJob | Publishes incremental snapshot tags for a Git ref |
+| `refresh` | `seedRefresh` CronJob | Resolves a seed image tag to a digest and rolls the `ActorTemplate` |
+| `seed-build` | `seedBuilder` CronJob | Builds a three-layer seed image without Docker |
+| `doctor` | `helm test` hook or controller pod | Checks credentials, egress config and Substrate connections |
+| `cleanup-scaleset` | Helm pre-delete hook | Deletes the release's GitHub runner scale set |
+
+Run `ate-ci-runner <subcommand> --help` for all flags.
+
+## Tag selection
+
+With `--tag-prefix` (Helm: `substrate.tagPrefix`), `serve` forks runners from the newest completed tag of a ready template. During a template rollover, it prefers the newest ready template that already has a completed matching tag, falling back to the newest template's base snapshot only if none exists.
+
+## `agent`
+
+- **Startup warmup:** `--warmup-cmd` (`WARMUP_CMD`) runs once before Substrate captures the golden snapshot.
+- **Incremental warmup:** `--warm-cmd` (`AGENT_WARM_CMD`) runs on `POST /warm`. The first job or remote command [locks this endpoint](../SECURITY.md#snapshot-tag-isolation).
+- **Egress CA:** the agent adds Substrate's egress-mitm CA to the trust bundle of each process it starts.
+- **Orphan reaping:** as Linux PID 1, the agent reaps orphaned processes, so clients can detect a stopped daemon.
+
+[`pkg/agent`](../pkg/agent/agent.go) defines the HTTP endpoints.
+
+### Warm environment
+
+Some build tools key caches on client environment. `--warm-env KEY=VALUE` (Helm: `seedRefresh.warmEnv`) gives the warm commands and the runner the same variables. Per-request variables, such as `runners.extraEnv`, override them.
+
+`--sanitize-env` (Helm: `seedRefresh.sanitizeEnv`) starts these processes from a minimal environment. Variables from `containerEnv` or the image then reach them only if you repeat them in `warmEnv`.
+
+## `refresh-tag`
+
+- **Verification:** each new snapshot must restore from a staging tag before `refresh-tag` publishes it. `tagRefresh.skipVerify: true` (`--skip-verify`) turns this check off.
+- **Rebase:** a tag chain restarts from the base template at `maxChainDepth` generations or `maxBaseAge`.
+- **Gates:** `tagRefresh.coldQueue` skips a refresh while more than `maxIdleRunners` runners are active. `tagRefresh.preflight` queries Prometheus for headroom and fails closed. See [disk guardrails](performance.md#node-disk-pressure-and-cache-eviction).
+
+## `refresh`
+
+`refresh` replaces the `ActorTemplate` blue/green over the `ate-api-server` gRPC API when the seed tag's digest changes.
+
+### Seed base image
+
+Each release publishes `ghcr.io/jomcgi-org/ate-ci-runner-base` for `linux/amd64` and `linux/arm64` with Ubuntu 24.04, the GitHub Actions runner, `git`, `curl`, `jq`, `zstd`, and the agent as entrypoint. The `ubuntu-24.04` tag moves to each new stable release.
+
+For jobs that need no warm toolchain, use it directly as the seed:
+
+```yaml
+seedRefresh:
+  enabled: true
+  imageRepo: jomcgi-org/ate-ci-runner-base
+  imageTag: ubuntu-24.04
+```
+
+For a warm toolchain, start your seed with `FROM ghcr.io/jomcgi-org/ate-ci-runner-base:vX.Y.Z@sha256:<digest>`, or set the image as `seedBuilder.baseImage`.
+
+### Volumes
+
+| Helm key | Access | In snapshots? | Use for |
+|---|---|---|---|
+| `seedRefresh.durableDirs` | Read-write | Yes | Checkouts, build outputs and package caches |
+| `seedRefresh.imageVolumes` | Read-only, shared by the actors on a node | No | Toolchains and test fixtures |
+
+```yaml
+seedRefresh:
+  imageVolumes:
+    - name: tools
+      mountPath: /opt/tools
+      reference: ghcr.io/example/tools:stable
+```
+
+- **Names and paths:** give each volume a unique DNS label and a unique absolute path across both volume types. The agent reserves the name `egress-mitm-ca` and the path `/etc/substrate/ca`.
+- **References:** each refresh resolves a tag to a digest, and a changed digest rolls the template. A `@sha256:<digest>` reference skips the lookup.
+- **Registry access:** the lookup uses the seed Docker config (`registryPullSecret` or `registryAuthInitContainer`), or anonymous access if no credentials match. The worker must be able to pull the image. For a tag on another registry, let the refresh job reach that registry; the chart's Cilium policy allows only the seed registry by default.
+
+## `seed-build`
+
+The CronJob runs its `checkout`, `warm` and `publish` phases in separate containers. See [seed builder credentials](../SECURITY.md#seed-builder-credential-isolation).
+
+## `doctor`
+
+With `doctor.testHook.enabled: true`, `helm test` runs these read-only checks with the controller's ServiceAccount, credentials and network access:
+
+```bash
+helm test ate-ci-runner --namespace ate-system
+kubectl -n ate-system logs ate-ci-runner-doctor   # failed runs only; Helm deletes the pod on success
+```
+
+Each check reports `pass`, `warn` or `fail`. Only `fail` gives a non-zero exit status. If a tag prefix is configured, a missing warm tag is a `warn`.
+
+To see the report of a passing run, use the controller pod with the controller's own flag values (`--format=json` for JSON):
+
+```bash
+kubectl -n ate-system exec deploy/ate-ci-runner -- /ko-app/ate-ci-runner doctor \
+  --github-url=https://github.com/my-org/my-repo --github-name=ate-ci-runner \
+  --atespace=<atespace> --template-prefix=<template-prefix> \
+  --egress-config=/etc/ate-ci-runner/egress.yaml
+```
+
+## `cleanup-scaleset`
+
+Set `provider.github.deleteScaleSetOnUninstall: true` to run this subcommand on `helm uninstall`. Jobs already queued for the scale set stay queued until another runner matches.
+
+## Egress presets
+
+`egress.presets` enables named host lists: `github-actions`, `bazel-bcr`, `oci-registries`, `go-proxy`, `pypi`, `npm`, `alpine` and `rust`. Define your own with `egress.extraPresets`:
+
+```yaml
+egress:
+  presets: [go-proxy, corp-artifacts]
+  extraPresets:
+    corp-artifacts: [artifacts.example.com, "*.cdn.example.com"]
+```
+
+Defining a preset with a built-in name overrides it. The controller refuses to start if a hostname is invalid. `tagRefresh.egress` has its own `presets` and `extraPresets`.
+
+## On-demand refresh
+
+With `trigger.enabled: true`, the controller serves a loopback-only endpoint that starts a Job from the `tagRefresh` or `seedRefresh` CronJob. Operators need only `pods/portforward`. Read the [RBAC consequences](../SECURITY.md#privilege-inventory) first.
+
+```bash
+kubectl -n ate-system port-forward deploy/ate-ci-runner 8080:8080 &
+curl -X POST http://127.0.0.1:8080/trigger/tag-refresh   # or /trigger/seed-refresh
+```
+
+The endpoint returns `201` with the Job name, or `409` with the active Job name if an earlier run is unfinished. The started Job still applies the `coldQueue` and `preflight` gates.
+
+The default `trigger.addr` port (`8080`) conflicts with the default `webhook` and `remote` listeners, causing chart rendering to fail. With those providers, pick another port such as `trigger.addr: 127.0.0.1:8081`.

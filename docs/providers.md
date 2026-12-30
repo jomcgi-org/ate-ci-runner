@@ -1,54 +1,100 @@
-# CI / SCM Providers
+# Providers
 
-`provider.type` selects one of three built-in providers:
+The [README](../README.md) compares the `github`, `webhook` and `remote` modes.
 
-| Provider | Work comes from | Sandbox lifetime |
-|---|---|---|
-| `github` | GitHub Actions Runner Scale Set | One job |
-| `webhook` | `POST /v1/jobs` | One job |
-| `remote` | `ate-ci-runner exec` in a local git worktree | One session with many commands |
+## Webhook jobs
+
+Create a Secret named `webhook-runner-secret` with a `token` key (Bearer), an `hmac-secret` key (v1 HMAC), or both. Then choose where the seed image comes from:
+
+- **Stack example:** add `--set provider.type=webhook,provider.existingSecret=webhook-runner-secret` to the [install command](../README.md#run-a-stack-example).
+- **Seed built in the cluster:** [examples/webhook-values.yaml](../examples/webhook-values.yaml) builds a Bazel seed with `seedBuilder`. First replace its `my-org` base image, Git URL and image repositories, and create `registry-push-secret` with registry push credentials.
+
+[Authenticate](../SECURITY.md#webhook-provider-authentication--tls) a `POST /v1/jobs` request. This body tests the Rust snapshot at its warmed revision:
+
+```json
+{"command":["/bin/sh","-ec","cd /ws && cargo test"]}
+```
+
+`command[0]` must be an absolute path.
+
+| Status | Meaning |
+|---|---|
+| `202` | The runner started |
+| `429` | The controller reached `runners.max` |
+| `502` | The runner failed to start |
+| `503` | The admission queue is full |
 
 ## Remote sessions
 
-`provider.type: remote` runs commands of developers and coding agents on the same warm snapshots as CI. A session is one sticky sandbox: the first command forks it from the newest snapshot tag, and later commands find the build outputs and daemons of the earlier ones.
+The first command forks a sticky sandbox from the newest snapshot tag; later commands reuse its build outputs and running daemons.
 
-```
-ate-ci-runner exec ──── one HTTP request, NDJSON output ────► serve --provider=remote
- (local worktree)                                                      │
-                                                                       │ POST /exec, then short
-                                                                       │ long-polls for output
-                                                                       ▼
-                                                             session sandbox (agent)
-                                                             git checkout + changed files
+```mermaid
+flowchart LR
+  exec["ate-ci-runner exec<br/>(local worktree)"] -->|"calls POST /v1/sessions/{id}/exec"| serve["serve --provider=remote"]
+  serve -->|"calls POST /exec, polls logs"| agent["Session sandbox (agent)"]
+  agent -->|"fetches a missing base commit"| origin["Git origin"]
 ```
 
-Install it as its own release, next to the release that makes the snapshots: [examples/remote-values.yaml](../examples/remote-values.yaml). It needs:
+### Install a second release
 
-- a seed image whose `ate-ci-runner` agent has `POST /exec`, and `git` in that image;
-- a git repository with an `origin` remote in the workspace, so that the sandbox can fetch a base commit that the snapshot does not have, and egress to that host;
-- its own `substrate.actorPrefix`;
+Install `remote` next to the release that makes the snapshots. It needs:
+
+- a seed image with `git` and an `ate-ci-runner` agent that serves `POST /exec`;
+- a git repository in the workspace with an `origin` remote, and egress to that host for missing base commits;
+- its own `substrate.actorPrefix`, because each controller deletes unknown actors with its prefix;
 - a WorkerPool with room for `runners.max` of all releases that share it.
+
+For the [stack examples](../README.md#run-a-stack-example), create a `ci-remote-token` Secret with a `token` key. [Set `CHART_VERSION`](../README.md#install-the-chart), then run this from the example directory with the first release's `values.yaml`:
+
+```bash
+helm upgrade --install ate-ci-remote \
+  oci://ghcr.io/jomcgi-org/charts/ate-ci-runner --version "${CHART_VERSION}" \
+  --namespace ate-system -f values.yaml \
+  --set provider.type=remote,provider.existingSecret=ci-remote-token,provider.remote.host=127.0.0.1 \
+  --set serviceAccount.create=false,serviceAccount.name=ate-ci-runner,substrate.actorPrefix=remote- \
+  --set workerPool.enabled=false,seedRefresh.enabled=false,tagRefresh.enabled=false
+kubectl -n ate-system port-forward deploy/ate-ci-remote-ate-ci-runner 8080:8080
+```
+
+This release shares the first controller's ServiceAccount, pool, and tags. `provider.remote.host=127.0.0.1` disables the Service so clients connect over port-forward at `http://127.0.0.1:8080`.
+
+For a values file with a Service, see [examples/remote-values.yaml](../examples/remote-values.yaml).
 
 ### Run a command
 
 ```bash
-export ATE_REMOTE_SERVER=http://ate-ci-remote-ate-ci-runner.ate-system.svc:8080
+export ATE_REMOTE_SERVER=http://127.0.0.1:8080   # or http://ate-ci-remote-ate-ci-runner.ate-system.svc:8080
 export ATE_REMOTE_TOKEN=...            # or --token-file
 ate-ci-runner exec -- make test
 ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 ```
 
-`exec` sends the difference between the merge base with `--base` (default `origin/main`) and the worktree: local commits as a git bundle, and changed, staged, and untracked files that git does not ignore. The sandbox checks out the commit, removes untracked files, and applies the changes. Ignored files, such as build outputs, stay in the sandbox. Results do not come back; only the output does.
+`exec` sends the difference between the worktree and its merge base with `--base`:
+
+- **Sent:** local commits as a git bundle, plus changed, staged and untracked files that git does not ignore.
+- **Not sent:** ignored files, changes in submodules, and symlinks that leave the repository. `exec` prints a warning for the last two.
+- **In the sandbox:** the agent checks out the commit, removes untracked files and applies the changes. Ignored files, such as build outputs, stay.
+- **Returned:** only the command's output. Files do not come back.
 
 | Flag | Effect |
 |---|---|
-| `--session` | Session ID. The default depends on the host, user, remote URL, worktree path, and branch. A session runs one command at a time, so use another ID to run commands in parallel. |
-| `--no-sync` | Run in the sandbox as it is. Works outside a git repository, and in one without a commit. |
+| `--session` | Session ID. The default derives from the host, user, remote URL, worktree path and branch. A session runs one command at a time, so use another ID to run commands in parallel. |
+| `--base` | Ref whose merge base with `HEAD` the sandbox starts from (default `origin/main`). |
+| `--no-sync` | Run in the sandbox as-is. Works outside a git repo or in a repo with no commits. |
 | `--refresh` | Fork a new sandbox first. |
-| `--timeout` | Limit for the whole exec (default `30m`). |
+| `--timeout` | Limit for the whole exec, including the wait for a free worker (default `30m`). |
 | `--quiet` | No status messages. |
 
-The exit code is the one of the command. `125` means that the command could not run, `124` that the timeout ended it, and `130` or `143` that a signal did. Ctrl-C stops the remote command. Changes in submodules, and symlinks that leave the repository, are not sent; `exec` prints a warning.
+`exec` exits with the command's exit code, or with one of these:
+
+| Exit code | Meaning |
+|---|---|
+| `2` | Invalid `exec` flags or configuration |
+| `124` | The timeout ended the command |
+| `125` | The command could not run, or its start is ambiguous |
+| `130`, `143` | SIGINT (Ctrl-C) or SIGTERM stopped the command |
+
+A command never starts twice. If the start response is lost (for example, on a router `502`), `exec` warns that the command may have started, exits `125`, and the controller deletes that sandbox.
 
 ### Session lifecycle
 
@@ -56,17 +102,19 @@ The exit code is the one of the command. `125` means that the command could not 
 |---|---|
 | Running, idle for `idleSuspend` | Suspended: the worker is free, and the next command resumes the sandbox |
 | Running, but another session needs its worker | The least recently used idle session is suspended |
-| A newer snapshot tag exists | `invalidateOnNewTag` decides if the next command gets a new sandbox |
+| A newer snapshot tag exists | `invalidateOnNewTag` (`always`, `on-rebase` or `never`) decides whether the next command gets a new sandbox |
 | Suspended, a newer tag exists, idle for `staleSuspendedTTL` | Deleted |
 | Idle for `sessionTTL`, or more than `maxSuspended` suspended | Deleted |
-| Suspended, but no worker is free for 10 seconds | The next command forks a new sandbox, because standby runners of a `github` release in the same atespace give way only to a new sandbox. If the fork gets no worker either, the suspended one stays |
-| Controller stops | Commands are cancelled and all sessions are deleted |
+| Suspended, but no worker is free for 10 seconds | The next command forks a new sandbox, because standby CI runners in the atespace yield only to new sandboxes. If the fork gets no worker either, the suspended sandbox is kept |
+| Controller stops | All commands are cancelled and all sessions are deleted |
 
-If all `runners.max` sessions run a command, the server returns `429`, and `exec` waits for a free one until its timeout. A sandbox whose deletion is not confirmed keeps its place in `runners.max`.
+If all `runners.max` sessions are running a command, the server returns `429`, and `exec` waits for a free one until its timeout. A sandbox counts towards `runners.max` until its deletion is confirmed.
 
-A command never starts twice. If the answer to its start is lost, for example because the router returns `502`, `exec` reports that the command may have run and exits with `125`. The controller deletes that sandbox, so the next command gets a new one.
+### Metrics and scaling
 
-The active sessions count in `ate_ci_runner_actors_active` with `scale_set="remote"`, so HPA and KEDA scale the pool for them. If the release shares its atespace with the one that makes the snapshots, set `tagRefresh.coldQueue.countAllActors: true` in that other release, so that its cold-queue gate counts the sessions too. `ate_ci_runner_remote_sessions` and `ate_ci_runner_remote_exec_total` show the sessions by state and the commands by result.
+Active sessions count in `ate_ci_runner_actors_active` with `scale_set="remote"`, so HPA and KEDA scale the pool for them. If the release that makes the snapshots uses the same atespace, set its `tagRefresh.coldQueue.countAllActors: true` to count sessions in the cold-queue gate.
+
+`ate_ci_runner_remote_sessions` reports sessions by state. `ate_ci_runner_remote_exec_total` reports commands by result.
 
 ### HTTP API
 
@@ -76,45 +124,18 @@ The active sessions count in `ate_ci_runner_actors_active` with `scale_set="remo
 | `GET /v1/sessions`, `GET /v1/sessions/{id}` | Session state |
 | `DELETE /v1/sessions/{id}` | Deletes an idle session |
 
-Authentication is the one of the webhook provider. See [SECURITY.md](../SECURITY.md#remote-provider) before you set `allowUnauthenticated`.
+The API uses the webhook provider's authentication. See [SECURITY.md](../SECURITY.md#remote-provider) before you set `allowUnauthenticated`.
 
-## Adding a provider
+## Adding a CI provider
 
-`ate-ci-runner` separates the CI control plane from Agent Substrate's actor lifecycle via a small Go interface in [`pkg/provider/provider.go`](../pkg/provider/provider.go):
+A CI provider implements [`provider.Provider`](../pkg/provider/provider.go). `remote` sessions bypass this interface.
 
-```go
-type Provider interface {
-    Name() string
-    DefaultEgressHosts() []string
-    Run(ctx context.Context, maxRunners int, handler Handler) error
-    MintBootstrap(ctx context.Context, runnerName string) (Bootstrap, error)
-}
-```
+- **`Run`** connects to the CI system and sends `provider.Event` batches to the handler. For demand, a queue-level provider sets `AssignedJobs` and a dispatch provider sets `SpawnRequests`. `Started` lists runners that claimed a job. `Completed` lists runners to delete.
+- **`MintBootstrap`** returns single-use runner credentials as a `provider.Bootstrap`: `Command` (executable and arguments), `Env`, and `WorkDir` under `/tmp/`.
+- **`DefaultEgressHosts`** returns only the TLS hostnames that the runner binary needs to reach the CI control plane.
 
-### How a provider interacts with Substrate
+To wire in a provider:
 
-1. **`Run(ctx, maxRunners, handler)`** connects to your CI system's queue or runner API and emits `provider.Event` batches:
-   - `AssignedJobs`: target concurrency from queued/assigned jobs.
-   - `Started`: runners that claimed a job.
-   - `Completed`: runners whose single-use job finished (triggers immediate `DeleteActor`).
-2. **`MintBootstrap(ctx, runnerName)`** mints single-use runner credentials and returns a `provider.Bootstrap`:
-   - `Command`: executable and arguments to launch inside the sandbox (e.g. `["/usr/local/bin/gitlab-runner", "run-single", "--url", ..., "--token", ...]`).
-   - `Env`: extra environment variables for the runner process.
-   - `WorkDir`: working directory under `/tmp/`.
-3. **`DefaultEgressHosts()`** returns only the minimal TLS hostnames the provider's runner binary needs to talk back to the CI control plane.
-4. The controller handles everything else: choosing the newest ready golden-snapshot `ActorTemplate`, creating the actor with its default-deny `EgressPolicy`, resuming it from the snapshot, posting `Bootstrap` to `POST /dispatch` over mTLS `atenet-router`, reaping exited actors, and emitting Prometheus HPA metrics.
-
-### Candidate providers
-
-| Provider | Demand signal | Ephemeral bootstrap command |
-|---|---|---|
-| **GitHub Actions** (built-in) | `actions/scaleset` message session | `Runner.Listener run --jitconfig <encoded>` |
-| **GitLab Runner** | GitLab Jobs API / fleeting autoscaler | `gitlab-runner run-single --url ... --token <ephemeral>` |
-| **Buildkite** | Buildkite Agent Queue API / webhook | `buildkite-agent start --disconnect-after-job` |
-| **Forgejo / Gitea** | Runner registration API | `forgejo-runner daemon --once` |
-
-### Wiring a new provider
-
-1. Create `pkg/provider/<name>/` implementing `provider.Provider` with unit tests.
-2. Register the provider name in `cmd/ate-ci-runner/main.go` (`switch *providerName`).
-3. Add the provider's configuration block under `provider.<name>` in `charts/ate-ci-runner/values.yaml` and `templates/deployment.yaml`.
+1. Implement `provider.Provider` in `pkg/provider/<name>/`, with unit tests.
+2. Register the name in `cmd/ate-ci-runner/main.go` (`switch *providerName`).
+3. Add a `provider.<name>` block to `charts/ate-ci-runner/values.yaml` and use it in `templates/deployment.yaml`.
