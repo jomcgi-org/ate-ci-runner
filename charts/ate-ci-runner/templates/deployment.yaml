@@ -1,6 +1,7 @@
 {{- $api := include "ate-ci-runner.httpAPI" . | fromYaml -}}
+{{- $statefulSet := include "ate-ci-runner.controllerStatefulSet" . -}}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $statefulSet }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
   name: {{ include "ate-ci-runner.fullname" . }}
   namespace: {{ .Release.Namespace }}
@@ -10,9 +11,17 @@ metadata:
 spec:
   replicas: 1
   revisionHistoryLimit: 3
+  {{- if $statefulSet }}
+  serviceName: {{ include "ate-ci-runner.controllerHeadlessServiceName" . }}
+  podManagementPolicy: Parallel
+  # Like Recreate, this stops the old pod before it starts the new one.
+  updateStrategy:
+    type: RollingUpdate
+  {{- else }}
   # One active listener session per scale set; Recreate prevents competing sessions on rollout.
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "ate-ci-runner.controllerSelectorLabels" . | nindent 6 }}
@@ -138,7 +147,7 @@ spec:
             {{- if .Values.workerPool.protectBusyPods }}
             - --protect-busy-pods=true
             {{- end }}
-            {{- if include "ate-ci-runner.triggerEnabled" . }}
+            {{- if and (include "ate-ci-runner.triggerEnabled" .) (not .Values.trigger.standalone) }}
             - {{ printf "--trigger-addr=%s" .Values.trigger.addr | quote }}
             - {{ printf "--trigger-namespace=%s" .Release.Namespace | quote }}
             {{- if .Values.tagRefresh.enabled }}

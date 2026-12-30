@@ -9,6 +9,7 @@
 | `refresh` | `seedRefresh` CronJob | Resolves a seed image tag to a digest and rolls the `ActorTemplate` |
 | `seed-build` | `seedBuilder` CronJob | Builds a three-layer seed image without Docker |
 | `doctor` | `helm test` hook or controller pod | Checks credentials, egress config and Substrate connections |
+| `trigger` | `trigger.standalone` StatefulSet | Serves only the [on-demand refresh](#on-demand-refresh) endpoint |
 | `cleanup-scaleset` | Helm pre-delete hook | Deletes the release's GitHub runner scale set |
 
 Run `ate-ci-runner <subcommand> --help` for all flags.
@@ -21,10 +22,34 @@ With `--tag-prefix` (Helm: `substrate.tagPrefix`), `serve` forks runners from th
 
 - **Startup warmup:** `--warmup-cmd` (`WARMUP_CMD`) runs once before Substrate captures the golden snapshot.
 - **Incremental warmup:** `--warm-cmd` (`AGENT_WARM_CMD`) runs on `POST /warm`. The first job or remote command [locks this endpoint](../SECURITY.md#snapshot-tag-isolation).
+- **Git sync:** with `--warm-git-sync` (`AGENT_WARM_GIT_SYNC`), the agent checks out the target revision before each `POST /warm` command. See [warm from a script in the repository](#warm-from-a-script-in-the-repository).
 - **Egress CA:** the agent adds Substrate's egress-mitm CA to the trust bundle of each process it starts.
 - **Orphan reaping:** as Linux PID 1, the agent reaps orphaned processes, so clients can detect a stopped daemon.
 
 [`pkg/agent`](../pkg/agent/agent.go) defines the HTTP endpoints.
+
+### Warm from a script in the repository
+
+With `seedRefresh.warmGitSync: true`, the warm command can be a script of the target revision, and the seed image needs no bootstrap script:
+
+```yaml
+seedRefresh:
+  warmGitSync: true
+  warmCmd: ./scripts/warm.sh   # runs in the workspace
+tagRefresh:
+  git:
+    url: https://github.com/my-org/my-repo.git
+  egress:
+    allowedHosts: [github.com]
+```
+
+- **Repository:** `refresh-tag` sends `tagRefresh.git.url` as `REPO_URL`, unless `tagRefresh.extraEnv` sets it. The agent uses the first value of the request, `warmEnv`, the container environment, and the existing `origin` remote. For a git host inside the cluster with a short `.svc` name, set `tagRefresh.extraEnv.REPO_URL` to the full name.
+- **Credentials:** `refresh-tag` removes credentials from the URL and does not send its git token. For a private repository, inject the header with a `tagRefresh.egress.httpsRules` rule. Every fork can read a token in `REPO_URL`.
+- **Fetch:** up to three attempts, with 50 commits of history (`--warm-git-depth`, `AGENT_WARM_GIT_DEPTH`).
+- **Workspace:** the agent restores tracked files and removes untracked files. Files that `.gitignore` names stay, so `target/` or `node_modules/` stay warm. The sync does not update submodules.
+- **Requirements:** the seed image needs `git` and an agent that has the flag. An older agent ignores the setting.
+
+`warmCmd` and `containerEnv.AGENT_WARM_CMD` together fail the chart rendering. A `--warm-cmd` in `containerCommand` overrides both.
 
 ### Warm environment
 
@@ -131,4 +156,26 @@ curl -X POST http://127.0.0.1:8080/trigger/tag-refresh   # or /trigger/seed-refr
 
 The endpoint returns `201` with the Job name, or `409` with the active Job name if an earlier run is unfinished. The started Job still applies the `coldQueue` and `preflight` gates.
 
-The default `trigger.addr` port (`8080`) conflicts with the default `webhook` and `remote` listeners, causing chart rendering to fail. With those providers, pick another port such as `trigger.addr: 127.0.0.1:8081`.
+The default `trigger.addr` port (`8080`) conflicts with the default `webhook` and `remote` listeners, causing chart rendering to fail. With those providers, pick another port such as `trigger.addr: 127.0.0.1:8081`, or use a standalone trigger.
+
+### Standalone trigger
+
+With `trigger.standalone: true`, the endpoint runs in its own pod `<fullname>-trigger-0`. The controller, which holds the CI credentials, then cannot create Jobs. The fixed pod name also lets RBAC limit an operator to this pod:
+
+```yaml
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["ate-ci-runner-trigger-0"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/portforward"]
+    resourceNames: ["ate-ci-runner-trigger-0"]
+    verbs: ["create"]
+```
+
+```bash
+kubectl -n ate-system port-forward pod/ate-ci-runner-trigger-0 8080:8080
+```
+
+If `<fullname>-trigger` is longer than 52 characters, the chart shortens it and adds a hash.

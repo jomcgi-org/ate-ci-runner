@@ -310,6 +310,42 @@ spec:
           protocol: TCP
     {{- end }}
 {{- end }}
+{{- if include "ate-ci-runner.triggerStandalone" . }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ate-ci-runner.triggerName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: trigger
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  # The pod finds the Kubernetes API by IP address, so it needs no DNS. 6443 is the port of most API
+  # servers behind the Service, which some CNIs match instead of 443.
+  {{- with .Values.networkPolicy.kubernetes.egressHttpsCIDRs }}
+  egress:
+    - to:
+        {{- range . }}
+        - ipBlock:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+  {{- else }}
+  egress: []
+  {{- end }}
+{{- end }}
 {{- if .Values.workerPool.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -716,6 +752,32 @@ spec:
       toPorts:
         - ports:
             - port: "443"
+              protocol: TCP
+{{- end }}
+{{- if include "ate-ci-runner.triggerStandalone" . }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "ate-ci-runner.triggerName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ate-ci-runner.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- include "ate-ci-runner.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: trigger
+  # One empty rule denies all ingress. An empty list would leave ingress open.
+  ingress:
+    - {}
+  # The pod finds the Kubernetes API by IP address, so it needs no DNS.
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: {{ default "6443" .Values.networkPolicy.cilium.kubeApiserverPort | quote }}
               protocol: TCP
 {{- end }}
 {{- if .Values.workerPool.enabled }}

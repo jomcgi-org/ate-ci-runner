@@ -58,6 +58,14 @@ kubectl -n ate-system port-forward deploy/ate-ci-remote-ate-ci-runner 8080:8080
 
 This release shares the first controller's ServiceAccount, pool, and tags. `provider.remote.host=127.0.0.1` disables the Service so clients connect over port-forward at `http://127.0.0.1:8080`.
 
+To let RBAC for `pods/portforward` name the pod in `resourceNames`, set `provider.remote.statefulSet: true`. The controller then runs as a StatefulSet, and its pod is always `<fullname>-0`:
+
+```bash
+kubectl -n ate-system port-forward pod/ate-ci-remote-ate-ci-runner-0 8080:8080
+```
+
+With a loopback `host`, the chart adds a headless Service without ports, which a StatefulSet requires. A switch between the two kinds replaces the controller and deletes its sessions. `<fullname>` can have at most 52 characters.
+
 For a values file with a Service, see [examples/remote-values.yaml](../examples/remote-values.yaml).
 
 ### Run a command

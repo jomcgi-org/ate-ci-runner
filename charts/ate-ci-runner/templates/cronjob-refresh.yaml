@@ -7,6 +7,12 @@
 {{- fail (printf "seedRefresh.warmEnv.%s must be a string (quote the value)" $k) }}
 {{- end }}
 {{- end }}
+{{- if and .Values.seedRefresh.warmCmd (hasKey .Values.seedRefresh.containerEnv "AGENT_WARM_CMD") }}
+{{- fail "set only one of seedRefresh.warmCmd or seedRefresh.containerEnv.AGENT_WARM_CMD" }}
+{{- end }}
+{{- if and .Values.seedRefresh.warmGitSync (hasKey .Values.seedRefresh.containerEnv "AGENT_WARM_GIT_SYNC") }}
+{{- fail "set only one of seedRefresh.warmGitSync or seedRefresh.containerEnv.AGENT_WARM_GIT_SYNC" }}
+{{- end }}
 {{- $hasRegistryAuth := or (not (empty .Values.seedRefresh.registryPullSecret)) (not (empty .Values.seedRefresh.registryAuthInitContainer)) -}}
 {{- if .Values.seedRefresh.createServiceAccount }}
 apiVersion: v1
@@ -133,6 +139,12 @@ spec:
                 {{- end }}
                 {{- if .Values.seedRefresh.sanitizeEnv }}
                 - --env=AGENT_SANITIZE_ENV=true
+                {{- end }}
+                {{- with .Values.seedRefresh.warmCmd }}
+                - {{ printf "--env=AGENT_WARM_CMD=%s" . | quote }}
+                {{- end }}
+                {{- if .Values.seedRefresh.warmGitSync }}
+                - --env=AGENT_WARM_GIT_SYNC=true
                 {{- end }}
                 {{- range $k := keys .Values.seedRefresh.durableDirs | sortAlpha }}
                 - {{ printf "--durable-dir=%s=%s" $k (index $.Values.seedRefresh.durableDirs $k) | quote }}

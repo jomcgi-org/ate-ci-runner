@@ -252,7 +252,7 @@ clusterFQDN: {{ printf "%s.%s" $host $clusterDomain | quote }}
 {{- end -}}
 {{- end -}}
 
-{{/* Non-empty when the loopback refresh trigger is enabled; validates its settings. */}}
+{{/* Non-empty when the refresh trigger is enabled; validates its settings. */}}
 {{- define "ate-ci-runner.triggerEnabled" -}}
 {{- if and .Values.trigger .Values.trigger.enabled -}}
 {{- if not (or .Values.tagRefresh.enabled .Values.seedRefresh.enabled) -}}
@@ -260,16 +260,50 @@ clusterFQDN: {{ printf "%s.%s" $host $clusterDomain | quote }}
 {{- end -}}
 {{- $port := splitList ":" (required "trigger.addr is required when trigger.enabled=true" .Values.trigger.addr) | last | int -}}
 {{- $api := include "ate-ci-runner.httpAPI" . | fromYaml -}}
-{{- if or (eq $port (int .Values.metrics.port)) (and $api (eq $port (int $api.port))) -}}
+{{- if and (not .Values.trigger.standalone) (or (eq $port (int .Values.metrics.port)) (and $api (eq $port (int $api.port)))) -}}
 {{- fail (printf "trigger.addr port %d is already used by the metrics or %s listener" $port (default "provider" $api.name)) -}}
 {{- end -}}
 true
 {{- end -}}
 {{- end -}}
 
+{{/* Non-empty when the refresh trigger runs in its own pod instead of the controller. */}}
+{{- define "ate-ci-runner.triggerStandalone" -}}
+{{- if and (include "ate-ci-runner.triggerEnabled" .) .Values.trigger.standalone -}}
+{{- if eq (include "ate-ci-runner.serviceAccountName" .) (include "ate-ci-runner.triggerName" .) -}}
+{{- fail (printf "serviceAccount.name (%s) must not match the standalone trigger ServiceAccount name" (include "ate-ci-runner.serviceAccountName" .)) -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Name of the standalone trigger objects: <fullname>-trigger. A StatefulSet name has the same
+52-character limit as a CronJob, because its pods get the label <name>-<10-character revision>.
+*/}}
+{{- define "ate-ci-runner.triggerName" -}}
+{{- include "ate-ci-runner.cronjobName" (dict "ctx" . "suffix" "trigger") -}}
+{{- end -}}
+
+{{/* Non-empty when the controller is a StatefulSet, whose pod is always <fullname>-0. */}}
+{{- define "ate-ci-runner.controllerStatefulSet" -}}
+{{- if and (eq .Values.provider.type "remote") .Values.provider.remote.statefulSet -}}
+{{- if gt (len (include "ate-ci-runner.fullname" .)) 52 -}}
+{{- fail "provider.remote.statefulSet requires a full name of at most 52 characters; set fullnameOverride" -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* Dedicated headless governing Service for StatefulSet mode (<= 61 chars since fullname <= 52). */}}
+{{- define "ate-ci-runner.controllerHeadlessServiceName" -}}
+{{- printf "%s-headless" (include "ate-ci-runner.fullname" .) -}}
+{{- end -}}
+
 {{/* Non-empty when the controller needs a Kubernetes API token. */}}
 {{- define "ate-ci-runner.needsKubeAPI" -}}
-{{- if or .Values.workerPool.protectBusyPods (include "ate-ci-runner.triggerEnabled" .) -}}
+{{- $trigger := include "ate-ci-runner.triggerEnabled" . -}}
+{{- if or .Values.workerPool.protectBusyPods (and $trigger (not .Values.trigger.standalone)) -}}
 true
 {{- end -}}
 {{- end -}}
@@ -493,6 +527,12 @@ doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes A
     name: {{ . | quote }}
 {{- end }}
 {{- if .kubeAPI }}
+{{ include "ate-ci-runner.kubeAPIVolume" .ctx }}
+{{- end }}
+{{- end -}}
+
+{{/* Kubernetes API token and CA of the pod's ServiceAccount. */}}
+{{- define "ate-ci-runner.kubeAPIVolume" -}}
 - name: k8s-api-token
   projected:
     sources:
@@ -504,7 +544,6 @@ doctor test pod. Pass (dict "ctx" . "kubeAPI" <non-empty to mount a Kubernetes A
           items:
             - key: ca.crt
               path: ca.crt
-{{- end }}
 {{- end -}}
 
 {{/* Non-empty when the doctor `helm test` pod is enabled. */}}

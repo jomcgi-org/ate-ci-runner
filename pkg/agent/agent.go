@@ -49,6 +49,11 @@ const (
 	// configure the agent whatever its container command is.
 	WarmEnvVar     = "AGENT_WARM_ENV"
 	SanitizeEnvVar = "AGENT_SANITIZE_ENV"
+
+	// WarmGitSyncEnvVar and WarmGitDepthEnvVar are the environment equivalents of
+	// --warm-git-sync and --warm-git-depth.
+	WarmGitSyncEnvVar  = "AGENT_WARM_GIT_SYNC"
+	WarmGitDepthEnvVar = "AGENT_WARM_GIT_DEPTH"
 )
 
 var (
@@ -107,14 +112,27 @@ type Config struct {
 	// SanitizeEnv starts both processes from a minimal deterministic baseline instead
 	// of inheriting the full container environment.
 	SanitizeEnv bool
+	// WarmGitSync checks WorkspaceDir out at the requested revision before each POST /warm
+	// command, from REPO_URL or the existing origin remote.
+	WarmGitSync bool
+	// WarmGitDepth is the history depth of the WarmGitSync fetch.
+	WarmGitDepth int
 	// MaxExecBodyBytes limits a POST /exec request (default execapi.DefaultMaxBodyBytes).
 	MaxExecBodyBytes int64
 }
 
-// Validate rejects malformed or policy-controlled WarmEnv keys.
+// Validate rejects malformed or policy-controlled WarmEnv keys and unusable git sync settings.
 func (c Config) Validate() error {
 	if err := validateExtraEnv(c.WarmEnv); err != nil {
 		return fmt.Errorf("invalid warm env: %w", err)
+	}
+	if c.WarmGitSync {
+		if c.WarmGitDepth < 1 {
+			return fmt.Errorf("invalid warm git depth %d: want at least 1", c.WarmGitDepth)
+		}
+		if c.WorkspaceDir == "" {
+			return errors.New("warm git sync requires a workspace directory")
+		}
 	}
 	return nil
 }
@@ -146,6 +164,7 @@ func DefaultConfig() Config {
 		CombinedCABundle: "/tmp/.ate-ca/substrate-ca-bundle.crt",
 		MetaFile:         "/etc/ate-ci-seed-meta.json",
 		DefaultWorkDir:   "/tmp/runner-work",
+		WarmGitDepth:     50,
 		MaxExecBodyBytes: execapi.DefaultMaxBodyBytes,
 	}
 }
@@ -155,6 +174,8 @@ type Server struct {
 	cfg    Config
 	logger *slog.Logger
 	exitFn func(int)
+
+	warmFetchBackoff []time.Duration // waits between git fetch attempts of a warm sync
 
 	mu            sync.Mutex
 	warmupMS      float64
@@ -183,6 +204,8 @@ func New(cfg Config, logger *slog.Logger) *Server {
 		warmStatus: "idle",
 		logger:     logger,
 		exitFn:     os.Exit,
+
+		warmFetchBackoff: []time.Duration{2 * time.Second, 4 * time.Second},
 	}
 }
 
@@ -342,6 +365,10 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid revision"})
 		return
 	}
+	if rev == "" && s.cfg.WarmGitSync {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "revision is required with --warm-git-sync"})
+		return
+	}
 
 	extra := make(map[string]string, len(req.Env)+2)
 	for k, v := range req.Env {
@@ -394,7 +421,7 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
 	s.warmStderr = ""
 	s.mu.Unlock()
 
-	go s.runWarmAsync(warmCmd, rev, env)
+	go s.runWarmAsync(context.Background(), warmCmd, s.warmRepoURL(req.Env), rev, env)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"ok":       true,
@@ -403,20 +430,10 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) runWarmAsync(warmCmd, rev string, env []string) {
+func (s *Server) runWarmAsync(ctx context.Context, warmCmd, repoURL, rev string, env []string) {
 	start := time.Now()
-	cmd := exec.Command("/bin/sh", "-eu", "-c", warmCmd)
-	if s.cfg.WorkspaceDir != "" {
-		if _, statErr := os.Stat(s.cfg.WorkspaceDir); statErr == nil {
-			cmd.Dir = s.cfg.WorkspaceDir
-		}
-	}
-	cmd.Env = env
 	errTail := &tailBuffer{max: maxWarmErrBytes}
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = io.MultiWriter(os.Stderr, errTail)
-
-	err := runCommand(cmd)
+	err := s.runWarm(ctx, warmCmd, repoURL, rev, env, errTail)
 	dur := time.Since(start)
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
@@ -432,6 +449,7 @@ func (s *Server) runWarmAsync(warmCmd, rev string, env []string) {
 			slog.String("revision", rev),
 			slog.Duration("duration", dur),
 			slog.String("error", err.Error()),
+			slog.String("stderr_tail", s.warmStderr),
 		)
 		return
 	}
@@ -447,6 +465,28 @@ func (s *Server) runWarmAsync(warmCmd, rev string, env []string) {
 		slog.String("revision", rev),
 		slog.Duration("duration", dur),
 	)
+}
+
+// runWarm syncs the workspace, if configured, and runs the warm command. It writes the details of
+// a failure to errTail.
+func (s *Server) runWarm(ctx context.Context, warmCmd, repoURL, rev string, env []string, errTail io.Writer) error {
+	if s.cfg.WarmGitSync {
+		if err := s.syncWarmWorkspace(ctx, repoURL, rev, env); err != nil {
+			// Clients read a limited part of /warm/status, so keep the long text in the tail.
+			_, _ = io.WriteString(errTail, err.Error())
+			return errors.New("git sync failed")
+		}
+	}
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-eu", "-c", warmCmd)
+	if s.cfg.WorkspaceDir != "" {
+		if _, statErr := os.Stat(s.cfg.WorkspaceDir); statErr == nil {
+			cmd.Dir = s.cfg.WorkspaceDir
+		}
+	}
+	cmd.Env = env
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = io.MultiWriter(os.Stderr, errTail)
+	return runCommand(cmd)
 }
 
 func (s *Server) handleWarmStatus(w http.ResponseWriter, _ *http.Request) {
@@ -601,6 +641,8 @@ func (s *Server) buildEnv(extra map[string]string, workDir string) ([]string, er
 	// Agent configuration, not part of the environment it describes.
 	delete(merged, WarmEnvVar)
 	delete(merged, SanitizeEnvVar)
+	delete(merged, WarmGitSyncEnvVar)
+	delete(merged, WarmGitDepthEnvVar)
 	maps.Copy(merged, s.cfg.WarmEnv)
 	maps.Copy(merged, extra)
 	// Policy-controlled variables always win after user extras.

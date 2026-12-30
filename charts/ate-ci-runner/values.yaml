@@ -65,6 +65,9 @@ provider:
     port: 8080
     # Listen host. "127.0.0.1" allows `kubectl port-forward` only and turns the Service off.
     host: ""
+    # Run the controller as a StatefulSet instead of a Deployment. Its pod is then always
+    # <fullname>-0, so that RBAC for pods/portforward can name it in resourceNames.
+    statefulSet: false
     # Accept requests without credentials. Whoever reaches the port can then run commands in the
     # sandboxes, with the egress of this release. networkPolicy.mode keeps the port closed to other
     # pods until networkPolicy.remoteIngress names the allowed clients.
@@ -293,6 +296,15 @@ seedRefresh:
   containerCommand: []
   # Extra environment variables passed into the ActorTemplate (e.g. WARMUP_CMD).
   containerEnv: {}
+  # Shell command that the agent runs in the workspace on POST /warm (tagRefresh), e.g.
+  # "./scripts/warm.sh". A --warm-cmd in containerCommand overrides it.
+  warmCmd: ""
+  # Check the workspace out at the target revision of tagRefresh.git before each warm command, so
+  # that the command can be a script of the repository. The agent fetches REPO_URL (tagRefresh sends
+  # its git.url) with 50 commits of history (containerEnv.AGENT_WARM_GIT_DEPTH), and removes
+  # untracked files except those that .gitignore names. The seed image needs git and an agent with
+  # --warm-git-sync, and tagRefresh.egress must allow the git host.
+  warmGitSync: false
   # Environment variables applied identically to the agent's warm commands (startup warmup and
   # POST /warm) and to the CI runner (POST /dispatch), so client-environment drift
   # does not invalidate build caches across a snapshot. Values must be strings. Per-request
@@ -352,7 +364,8 @@ tagRefresh:
     allowedHosts: []
     httpRules: []
     httpsRules: []
-  # Non-secret environment variables passed to the maintenance hook via POST /warm.
+  # Non-secret environment variables passed to the maintenance hook via POST /warm. REPO_URL
+  # defaults to git.url.
   extraEnv: {}
   keepTags: 2
   maxChainDepth: 24
@@ -402,16 +415,29 @@ tagRefresh:
   tolerations: []
   priorityClassName: ""
 
-# Optional: loopback-only HTTP endpoint in the controller pod that runs the tagRefresh and
+# Optional: loopback-only HTTP endpoint in the controller or its own pod that runs the tagRefresh and
 # seedRefresh CronJobs on demand (POST /trigger/tag-refresh, POST /trigger/seed-refresh).
 # Reach it with `kubectl port-forward deploy/<fullname> 8080:8080`; no Service or ingress rule
 # exposes it. Returns 409 while a Job of that CronJob is active.
-# Creates a Role/RoleBinding in the release namespace that lets the controller create Jobs.
+# Creates a Role/RoleBinding in the release namespace that lets the pod create Jobs.
 # RBAC cannot limit what those Jobs run, so review SECURITY.md before enabling.
 trigger:
   enabled: false
-  # Must be a loopback IP; the controller refuses to start otherwise.
+  # Must be a loopback IP; the pod refuses to start otherwise.
   addr: "127.0.0.1:8080"
+  # Run the endpoint in the StatefulSet pod <fullname>-trigger-0 with its own ServiceAccount. The
+  # controller, which holds the CI credentials, then cannot create Jobs, and RBAC for
+  # pods/portforward can name the pod. nodeSelector, tolerations, and priorityClassName of the
+  # controller apply. The settings below are for this pod only.
+  standalone: false
+  podLabels: {}
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      memory: 64Mi
 
 # Optional: Kubernetes-native, Docker-free 3-layer warm seed builder CronJob.
 # Runs in strictly isolated containers to protect credentials:
