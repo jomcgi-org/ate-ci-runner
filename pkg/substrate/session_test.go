@@ -2,6 +2,7 @@ package substrate
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/jomcgi-org/ate-ci-runner/pkg/ateapi"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/execapi"
 )
 
 type sessionControl struct {
@@ -308,5 +310,96 @@ func TestListActiveRunnersExcludesNestedPrefix(t *testing.T) {
 	cfg.ExcludeActorPrefix = "ci-"
 	if _, err := NewClient(nil, "http://unused", nil, cfg, nil); err == nil {
 		t.Error("expected an exclusion of the whole actor prefix to be rejected")
+	}
+}
+
+func TestFetchFileChunk(t *testing.T) {
+	const content = "0123456789"
+	info := execapi.FileInfo{Size: 10, SHA256: strings.Repeat("a", 64), Mode: 0o755}
+	var respond http.HandlerFunc
+	client := sessionClient(t, &fakeControl{}, func(w http.ResponseWriter, r *http.Request) { respond(w, r) })
+	fetch := func(start, end int64, ifMatch string, zstd bool) (FileChunkResponse, error) {
+		return client.FetchFileChunk(context.Background(), "remote-1", "a b/ü?.txt", start, end, ifMatch, zstd)
+	}
+	part := func(contentRange, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			info.SetHeaders(w.Header())
+			w.Header().Set("Content-Range", contentRange)
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, body)
+		}
+	}
+
+	respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/files" || r.URL.Query().Get("path") != "a b/ü?.txt" || r.Header.Get(targetActorHeader) != "ci-runners/remote-1" ||
+			r.Header.Get("Range") != "bytes=8-15" || r.Header.Get("If-Match") != `"x"` || !execapi.AcceptsZstd(r.Header) {
+			t.Errorf("request %s %v", r.URL, r.Header)
+		}
+		info.SetHeaders(w.Header())
+		w.Header().Set("Content-Range", "bytes 8-9/10")
+		w.Header().Set("Content-Encoding", "zstd")
+		w.WriteHeader(http.StatusPartialContent)
+		enc, err := execapi.NewZstdWriter(w)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = io.WriteString(enc, content[8:])
+		_ = enc.Close()
+	}
+	if got, err := fetch(8, 15, `"x"`, true); err != nil || string(got.Data) != "89" || got.FileInfo != info {
+		t.Errorf("got %+v, %v", got, err)
+	}
+
+	for name, bad := range map[string]http.HandlerFunc{
+		"other range": part("bytes 0-3/10", "0123"),
+		"short body":  part("bytes 2-5/10", "23"),
+		"long body":   part("bytes 2-5/10", "234567"),
+		"whole file": func(w http.ResponseWriter, _ *http.Request) {
+			info.SetHeaders(w.Header())
+			_, _ = io.WriteString(w, content)
+		},
+		"no file headers": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "2345") },
+		"broken zstd body": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "zstd")
+			part("bytes 2-5/10", "2345")(w, r)
+		},
+	} {
+		respond = bad
+		if got, err := fetch(2, 5, "", true); err == nil {
+			t.Errorf("%s: got %+v", name, got)
+		}
+	}
+	for _, r := range [][2]int64{{-1, 5}, {5, 4}, {0, maxFileChunk}} {
+		if _, err := fetch(r[0], r[1], "", false); err == nil {
+			t.Errorf("range %v was accepted", r)
+		}
+	}
+
+	respond = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(execapi.HeaderFileType, execapi.FileTypeDirectory)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"ok":false,"error":"path is a directory"}`)
+	}
+	var refused *HTTPStatusError
+	if _, err := fetch(0, 5, "", false); !errors.As(err, &refused) || !refused.FromAgent || !refused.IsDirectory || refused.StatusCode != 400 {
+		t.Errorf("directory: %v", err)
+	}
+	respond = http.NotFound
+	if _, err := fetch(0, 5, "", false); !errors.As(err, &refused) || refused.FromAgent || refused.StatusCode != 404 {
+		t.Errorf("old agent: %v", err)
+	}
+}
+
+func TestListFiles(t *testing.T) {
+	client := sessionClient(t, &fakeControl{}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/files/list" || r.URL.Query().Get("path") != "a/**" {
+			t.Errorf("request %s", r.URL)
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"files":[{"path":"a/b","size":3,"mode":"0644"}]}`)
+	})
+	got, err := client.ListFiles(context.Background(), "remote-1", "a/**")
+	if err != nil || !slices.Equal(got.Files, []execapi.FileEntry{{Path: "a/b", Size: 3, Mode: "0644"}}) {
+		t.Errorf("got %+v, %v", got, err)
 	}
 }

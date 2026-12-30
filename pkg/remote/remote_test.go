@@ -49,13 +49,16 @@ type fakeRuntime struct {
 	pollErrs  []error
 	busyPods  map[string]struct{}
 	names     map[string]string // actor name -> short stable name
-	peak      int               // most actors that held a worker at the same time
+	files     map[string]fakeFile
+	fetches   []fetch
+	peak      int // most actors that held a worker at the same time
 
 	// Hooks, called without the lock. A non-nil error fails the call.
 	onCreate  func()
 	onSuspend func(ctx context.Context) error
 	onStarted func(ctx context.Context) error // after the agent accepted the command
 	onPoll    func(ctx context.Context, wait time.Duration) (substrate.ExecLogsResponse, error)
+	onFetch   func(ctx context.Context, f fetch) error
 }
 
 // hook returns a hook function that a test can change while the controller runs.

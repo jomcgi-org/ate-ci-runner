@@ -19,7 +19,8 @@ import (
 // State is the lifecycle state of a session.
 type State string
 
-// Session states. Every state except StateSuspended holds a worker.
+// Session states. Every state except StateSuspended holds a worker. StateExecuting is also the state
+// during a file download.
 const (
 	StateCreating   State = "creating" // forking a new actor or resuming a suspended one
 	StateRunning    State = "running"  // idle
@@ -33,7 +34,7 @@ var allStates = []State{StateCreating, StateRunning, StateExecuting, StateSuspen
 func (s State) active() bool { return s != StateSuspended }
 
 var (
-	errSessionBusy = errors.New("another exec is running in this session")
+	errSessionBusy = errors.New("another exec or file download is running in this session")
 	errAtCapacity  = errors.New("all session slots are busy")
 	errNotFound    = errors.New("no such session")
 	errStopping    = errors.New("the server is shutting down")
@@ -347,6 +348,70 @@ func (c *Controller) claim(ctx context.Context, key sessionKey, meta execapi.Met
 	}
 	c.setStateLocked(cl.s, StateCreating)
 	return cl, nil
+}
+
+// claimForRead takes an existing session to read its files, and resumes it if it is suspended. The
+// session is then in StateExecuting, so that no command changes the files and no sweep suspends it. The
+// files exist only in this actor, so a read never forks a new one. The caller must release the session.
+func (c *Controller) claimForRead(ctx context.Context, key sessionKey) (*session, error) {
+	c.mu.Lock()
+	s, err := c.settledLocked(ctx, key)
+	if err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	if s.state == StateRunning {
+		c.setStateLocked(s, StateExecuting)
+		c.mu.Unlock()
+		return s, nil
+	}
+	victim, err := c.reserveSlotLocked(key.owner)
+	if err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	c.setStateLocked(s, StateCreating)
+	c.mu.Unlock()
+
+	if err := c.resumeForRead(ctx, s, victim); err != nil {
+		c.mu.Lock()
+		c.setStateLocked(s, StateSuspended)
+		c.mu.Unlock()
+		c.evictSuspended(ctx)
+		return nil, err
+	}
+	c.mu.Lock()
+	c.setStateLocked(s, StateExecuting)
+	c.mu.Unlock()
+	return s, nil
+}
+
+// resumeForRead resumes the suspended actor of a claimed session. After an error, the actor is
+// suspended.
+func (c *Controller) resumeForRead(ctx context.Context, s, victim *session) error {
+	if victim != nil {
+		if err := c.suspend(ctx, victim); err != nil {
+			return fmt.Errorf("free the slot of an idle session: %w", err)
+		}
+	}
+	// A client that disconnects must not leave the actor halfway.
+	resumeCtx, cancel := c.detach(ctx, c.cfg.SpawnTimeout)
+	defer cancel()
+	_, err := c.rt.ResumeSessionActor(resumeCtx, s.actor, c.cfg.resumeCapacityWait)
+	if err == nil {
+		return nil
+	}
+	c.noteStartError(err)
+	if !substrate.IsResourceExhausted(err) {
+		// The actor can have left its checkpoint and occupy a worker. If this fails too, the next Reap
+		// corrects the state of the session.
+		suspendCtx, cancel := c.detach(ctx, c.cfg.SpawnTimeout)
+		defer cancel()
+		if err := c.rt.SuspendSessionActor(suspendCtx, s.actor); err != nil {
+			c.logger.Warn("suspend session after a failed resume failed", slog.String("session", s.id), ownerAttr(s.owner), slog.String("error", err.Error()))
+		}
+	}
+	return fmt.Errorf("resume the session runner: %w", err)
 }
 
 // newForkLocked gives the session the name of an actor that does not exist yet.

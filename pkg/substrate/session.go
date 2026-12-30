@@ -27,11 +27,14 @@ const (
 	healthzTimeout    = 10 * time.Second
 	pollExtraTimeout  = 15 * time.Second
 	cancelExecTimeout = 15 * time.Second
+	readFilesTimeout  = 45 * time.Second
 	capacityRetryWait = 2 * time.Second
 	// sessionReadyTimeout applies if the caller sets no deadline.
 	sessionReadyTimeout = 2 * time.Minute
 	// maxLogsResponse is well above the base64 size of one agent response.
 	maxLogsResponse = 16 << 20
+	// maxFileChunk limits the memory of one FetchFileChunk.
+	maxFileChunk = 64 << 20
 )
 
 // ExecLogsResponse is the output of an exec from one offset on.
@@ -70,6 +73,11 @@ func IsNotAccepted(err error) bool {
 type HTTPStatusError struct {
 	StatusCode int
 	Message    string
+	// FromAgent is true if the body is a JSON error of the agent API, so a handler of the agent refused
+	// the request. It is false for errors of the router and for an endpoint that the agent does not have.
+	FromAgent bool
+	// IsDirectory is true if the agent refused to read a directory as a file.
+	IsDirectory bool
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -245,41 +253,132 @@ func (c *Client) CancelExec(ctx context.Context, actorName, execID string) error
 	return nil
 }
 
+// FileChunkResponse is a part of a file, and the description of the whole file.
+type FileChunkResponse struct {
+	execapi.FileInfo
+	Data []byte
+}
+
+// FetchFileChunk reads the bytes start to end, both inclusive, of a file in the workspace. The part is
+// shorter at the end of the file, and empty only for an empty file. With ifMatch, an ETag, it fails
+// with status 412 if the file changed. It sends one request, and the caller can repeat it.
+func (c *Client) FetchFileChunk(ctx context.Context, actorName, relPath string, start, end int64, ifMatch string, acceptZstd bool) (FileChunkResponse, error) {
+	fail := func(err error) (FileChunkResponse, error) {
+		return FileChunkResponse{}, fmt.Errorf("read file from %s: %w", actorName, err)
+	}
+	if start < 0 || end < start || end-start >= maxFileChunk {
+		return fail(fmt.Errorf("invalid range %d-%d", start, end))
+	}
+	ctx, cancel := context.WithTimeout(ctx, readFilesTimeout)
+	defer cancel()
+	header := http.Header{"Range": {fmt.Sprintf("bytes=%d-%d", start, end)}, "Accept-Encoding": {"identity"}}
+	if acceptZstd {
+		header.Set("Accept-Encoding", execapi.EncodingZstd)
+	}
+	if ifMatch != "" {
+		header.Set("If-Match", ifMatch)
+	}
+	resp, err := c.actorDo(ctx, http.MethodGet, actorName, "/files?"+url.Values{"path": {relPath}}.Encode(), header, nil)
+	if err != nil {
+		return fail(err)
+	}
+	defer resp.Body.Close()
+	info, err := execapi.ParseFileInfo(resp.Header)
+	if err != nil {
+		return fail(err)
+	}
+	length := min(end+1, info.Size) - start
+	switch {
+	case resp.StatusCode == http.StatusOK && start == 0 && length == info.Size: // the whole file
+	case resp.StatusCode == http.StatusPartialContent && length > 0 &&
+		resp.Header.Get("Content-Range") == fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, info.Size):
+	default:
+		return fail(fmt.Errorf("the agent did not return the range %d-%d (status %d)", start, end, resp.StatusCode))
+	}
+	body := io.Reader(resp.Body)
+	if resp.Header.Get("Content-Encoding") == execapi.EncodingZstd {
+		dec, err := execapi.NewZstdReader(resp.Body)
+		if err != nil {
+			return fail(err)
+		}
+		defer dec.Close()
+		body = dec
+	}
+	data := make([]byte, length)
+	if _, err := io.ReadFull(body, data); err != nil {
+		return fail(fmt.Errorf("incomplete response: %w", err))
+	}
+	// Reading to the end also checks the end of the compressed stream.
+	if n, err := io.CopyN(io.Discard, body, 1); n > 0 || !errors.Is(err, io.EOF) {
+		return fail(errors.New("the response is longer than the range, or did not end cleanly"))
+	}
+	return FileChunkResponse{FileInfo: info, Data: data}, nil
+}
+
+// ListFiles lists the regular files that a file path, a directory, or a glob in the workspace names. It
+// sends one request, and the caller can repeat it.
+func (c *Client) ListFiles(ctx context.Context, actorName, relPath string) (execapi.FileListResponse, error) {
+	var res execapi.FileListResponse
+	path := "/files/list?" + url.Values{"path": {relPath}}.Encode()
+	if err := c.actorRequest(ctx, readFilesTimeout, http.MethodGet, actorName, path, "", nil, &res); err != nil {
+		return execapi.FileListResponse{}, fmt.Errorf("list files of %s: %w", actorName, err)
+	}
+	return res, nil
+}
+
 // actorRequest sends one request to the agent of an actor and decodes a 2xx JSON response.
 func (c *Client) actorRequest(ctx context.Context, timeout time.Duration, method, actorName, path, contentType string, body io.Reader, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, c.routerBaseURL+path, body)
-	if err != nil {
-		return err
-	}
-	if sized, ok := body.(interface{ Size() int64 }); ok {
-		req.ContentLength = sized.Size()
-	}
-	req.Header.Set(targetActorHeader, c.cfg.Atespace+"/"+actorName)
-	req.Header.Set("User-Agent", "ate-ci-runner")
+	header := http.Header{}
 	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
+		header.Set("Content-Type", contentType)
 	}
-	resp, err := c.sessionHTTP.Do(req)
+	resp, err := c.actorDo(ctx, method, actorName, path, header, body)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		var agentErr struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(msg, &agentErr) == nil && agentErr.Error != "" {
-			msg = []byte(agentErr.Error)
-		}
-		return &HTTPStatusError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
-	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxLogsResponse)).Decode(out); err != nil {
 		return fmt.Errorf("decode response of %s %s: %w", method, strings.SplitN(path, "?", 2)[0], err)
 	}
 	return nil
+}
+
+// actorDo sends one request to the agent of an actor. Any status except 2xx is an HTTPStatusError. ctx
+// must stay live until the caller has read the body.
+func (c *Client) actorDo(ctx context.Context, method, actorName, path string, header http.Header, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.routerBaseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if sized, ok := body.(interface{ Size() int64 }); ok {
+		req.ContentLength = sized.Size()
+	}
+	req.Header = header
+	req.Header.Set(targetActorHeader, c.cfg.Atespace+"/"+actorName)
+	req.Header.Set("User-Agent", "ate-ci-runner")
+	resp, err := c.sessionHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		defer resp.Body.Close()
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		statusErr := &HTTPStatusError{
+			StatusCode:  resp.StatusCode,
+			IsDirectory: resp.Header.Get(execapi.HeaderFileType) == execapi.FileTypeDirectory,
+		}
+		var agentErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(msg, &agentErr) == nil && agentErr.Error != "" {
+			msg, statusErr.FromAgent = []byte(agentErr.Error), true
+		}
+		statusErr.Message = strings.TrimSpace(string(msg))
+		return nil, statusErr
+	}
+	return resp, nil
 }
 
 // sleep waits for d and reports whether ctx is still live.

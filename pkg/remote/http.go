@@ -74,10 +74,13 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // Handler returns the HTTP API.
 func (c *Controller) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/sessions", c.control(c.handleList))
-	mux.HandleFunc("GET /v1/sessions/{id}", c.control(c.handleGet))
-	mux.HandleFunc("DELETE /v1/sessions/{id}", c.control(c.handleDelete))
+	mux.HandleFunc("GET /v1/sessions", c.control(true, c.handleList))
+	mux.HandleFunc("GET /v1/sessions/{id}", c.control(true, c.handleGet))
+	mux.HandleFunc("DELETE /v1/sessions/{id}", c.control(true, c.handleDelete))
 	mux.HandleFunc("POST /v1/sessions/{id}/exec", c.handleExec)
+	// Like exec, the files of a workspace are only for its owner, not for an admin.
+	mux.HandleFunc("GET /v1/sessions/{id}/files", c.control(false, c.handleFiles))
+	mux.HandleFunc("GET /v1/sessions/{id}/files/list", c.control(false, c.handleFileList))
 	return rejectBrowsers(c.track(mux))
 }
 
@@ -170,9 +173,9 @@ func (c *Controller) requestedOwner(w http.ResponseWriter, r *http.Request, call
 	return "", false
 }
 
-// control wraps the small endpoints with authentication, the session ID check, and the check of
-// the requested owner.
-func (c *Controller) control(next func(w http.ResponseWriter, r *http.Request, caller principal, owner string)) http.HandlerFunc {
+// control wraps the endpoints without a large body with authentication, the session ID check, and the
+// check of the requested owner. With adminAccess, an admin may name another owner.
+func (c *Controller) control(adminAccess bool, next func(w http.ResponseWriter, r *http.Request, caller principal, owner string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := c.identify(w, r)
 		if !ok {
@@ -190,7 +193,7 @@ func (c *Controller) control(next func(w http.ResponseWriter, r *http.Request, c
 			writeError(w, http.StatusBadRequest, "invalid session id")
 			return
 		}
-		if owner, ok := c.requestedOwner(w, r, caller, true); ok {
+		if owner, ok := c.requestedOwner(w, r, caller, adminAccess); ok {
 			next(w, r, caller, owner)
 		}
 	}

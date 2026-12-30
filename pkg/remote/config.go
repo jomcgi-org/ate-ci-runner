@@ -30,6 +30,8 @@ type SessionRuntime interface {
 	StartExec(ctx context.Context, actorName, contentType string, body io.Reader) (string, error)
 	PollExecLogs(ctx context.Context, actorName, execID string, offset int, wait time.Duration) (substrate.ExecLogsResponse, error)
 	CancelExec(ctx context.Context, actorName, execID string) error
+	FetchFileChunk(ctx context.Context, actorName, relPath string, start, end int64, ifMatch string, acceptZstd bool) (substrate.FileChunkResponse, error)
+	ListFiles(ctx context.Context, actorName, relPath string) (execapi.FileListResponse, error)
 }
 
 var _ SessionRuntime = (*substrate.Client)(nil)
@@ -112,12 +114,15 @@ type Config struct {
 	DefaultWorkDir      string
 	PodProtector        PodProtector
 	provisionPingPeriod time.Duration
-	// pollFailureTimeout limits the recovery after a failed poll for output, over all retries.
+	// pollFailureTimeout limits the recovery after a failed poll for output, or a failed read of files,
+	// over all retries.
 	pollFailureTimeout time.Duration
 	// resumeCapacityWait is how long a suspended actor waits for a free worker before the
 	// session forks a new actor.
 	resumeCapacityWait time.Duration
 	shutdownTimeout    time.Duration // for requests to end by themselves
+	// fileChunkBytes is the part of a file that a download holds in memory.
+	fileChunkBytes int64
 }
 
 // DefaultConfig returns the production defaults.
@@ -138,6 +143,7 @@ func DefaultConfig() Config {
 		pollFailureTimeout:  time.Minute,
 		resumeCapacityWait:  10 * time.Second,
 		shutdownTimeout:     12 * time.Second,
+		fileChunkBytes:      execapi.DefaultFileChunkBytes,
 	}
 }
 
