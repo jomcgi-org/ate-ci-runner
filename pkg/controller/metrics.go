@@ -18,6 +18,8 @@ type Metrics struct {
 	runnersActive     prometheus.Gauge
 	runnersDesired    prometheus.Gauge
 	externalActive    prometheus.Gauge
+	deletingActors    prometheus.Gauge
+	oldestDeletionAge prometheus.Gauge
 	spawnsTotal       *prometheus.CounterVec
 	jobsCompleted     *prometheus.CounterVec
 	capacityExhausted *prometheus.CounterVec
@@ -83,6 +85,16 @@ func NewMetricsWithIdentity(poolNamespace, poolName, atespace, scaleSet string) 
 			Help:        "Number of active non-runner actors in the atespace (e.g. tagRefresh maintenance), which also occupy WorkerPool slots.",
 			ConstLabels: identity,
 		}),
+		deletingActors: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name:        "ate_ci_runner_deleting_actors",
+			Help:        "Number of actors in the atespace, of any owner, that were in DELETING on the last complete reap list.",
+			ConstLabels: identity,
+		}),
+		oldestDeletionAge: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name:        "ate_ci_runner_oldest_deletion_age_seconds",
+			Help:        "Age of the oldest pending actor deletion on the last complete reap list (0 when none are pending).",
+			ConstLabels: identity,
+		}),
 		spawnsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "ate_ci_runner_spawns_total",
 			Help:        "Total ephemeral CI runner spawn attempts by result.",
@@ -133,6 +145,8 @@ func NewMetricsWithIdentity(poolNamespace, poolName, atespace, scaleSet string) 
 		m.runnersActive,
 		m.runnersDesired,
 		m.externalActive,
+		m.deletingActors,
+		m.oldestDeletionAge,
 		m.spawnsTotal,
 		m.jobsCompleted,
 		m.capacityExhausted,
@@ -187,6 +201,12 @@ func (m *Metrics) SetActorCounts(active, desired int) {
 // SetExternalActors publishes the number of active non-runner actors in the atespace.
 func (m *Metrics) SetExternalActors(n int) {
 	m.externalActive.Set(float64(max(0, n)))
+}
+
+// SetDeletingActors publishes the number of actors in DELETING and the age of the oldest deletion.
+func (m *Metrics) SetDeletingActors(count int, oldestAge time.Duration) {
+	m.deletingActors.Set(float64(max(0, count)))
+	m.oldestDeletionAge.Set(max(0, oldestAge.Seconds()))
 }
 
 // SetPoolDemand publishes worker pod demand split by active vs pending workers for HPA.

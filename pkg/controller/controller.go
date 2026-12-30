@@ -77,6 +77,7 @@ type Controller struct {
 	mu                   sync.Mutex
 	runners              map[string]*runnerRecord
 	externalActive       int
+	deletingSince        DeletionTracker
 	levelAssignedJobs    int
 	hasLevelDemand       bool
 	minRunners           int
@@ -659,7 +660,7 @@ func (c *Controller) startRunner(ctx context.Context, name string) error {
 // waiting external actor, and retries unsatisfied level-triggered demand.
 func (c *Controller) Reap(ctx context.Context) {
 	sweepStart := time.Now()
-	reapCtx, reapCancel := context.WithTimeout(ctx, 15*time.Second)
+	reapCtx, reapCancel := context.WithTimeout(ctx, reapStepTimeout)
 	defer reapCancel()
 	clusterState, err := c.runtime.ListActiveRunners(reapCtx)
 	if err != nil {
@@ -676,64 +677,43 @@ func (c *Controller) Reap(ctx context.Context) {
 		}
 	}
 
-	// Retry any pending stateDeleting records first.
 	c.mu.Lock()
-	var retryDeletes []substrate.ActorInfo
+	c.metrics.SetDeletingActors(c.deletingSince.Observe(exited, sweepStart))
+	// Retry any pending stateDeleting records first.
+	var deletes []reapDelete
 	for name, rec := range c.runners {
 		if rec.state == stateDeleting {
-			retryDeletes = append(retryDeletes, substrate.ActorInfo{Name: name, UID: rec.uid})
+			deletes = append(deletes, reapDelete{name: name, uid: rec.uid, retry: true})
 		}
 	}
-	c.mu.Unlock()
-
-	handledDeletes := make(map[string]struct{}, len(retryDeletes))
-	for _, info := range retryDeletes {
-		handledDeletes[info.Name] = struct{}{}
-		if err := c.runtime.DeleteRunner(reapCtx, info.Name, info.UID); err != nil {
-			c.logger.Warn("reap retry delete failed", slog.String("runner", info.Name), slog.String("error", err.Error()))
-		} else {
-			c.mu.Lock()
-			delete(c.runners, info.Name)
-			c.publishMetricsLocked()
-			c.mu.Unlock()
-		}
+	handledDeletes := make(map[string]struct{}, len(deletes))
+	for _, d := range deletes {
+		handledDeletes[d.name] = struct{}{}
 	}
-
 	// Delete exited/crashed/old-suspended actors, skipping anything that was still starting
-	// when the sweep began or already handled by retryDeletes in this sweep.
+	// when the sweep began or that is already in deletes.
 	for _, info := range exited {
 		if _, handled := handledDeletes[info.Name]; handled {
 			continue
 		}
-		c.mu.Lock()
 		rec, tracked := c.runners[info.Name]
-		starting := tracked && rec.startedDuringSweep(sweepStart)
-		c.mu.Unlock()
-		if starting {
+		if tracked && rec.startedDuringSweep(sweepStart) {
 			continue
 		}
 		if !tracked && !info.CreateTime.IsZero() && sweepStart.Sub(info.CreateTime) < c.suspendedGracePeriod {
 			// Untracked recently-created actor in SUSPENDED state: allow Create->Resume to finish.
 			continue
 		}
-		if err := c.runtime.DeleteRunner(reapCtx, info.Name, info.UID); err != nil {
-			c.logger.Warn("reap delete exited actor failed",
-				slog.String("runner", info.Name),
-				slog.String("error", err.Error()),
-			)
-		} else {
-			c.logger.Info("reaped exited runner actor", slog.String("runner", info.Name))
-			c.metrics.reapedTotal.Inc()
-			c.mu.Lock()
-			delete(c.runners, info.Name)
-			c.publishMetricsLocked()
-			c.mu.Unlock()
-		}
+		deletes = append(deletes, reapDelete{name: info.Name, uid: info.UID})
 	}
+	c.mu.Unlock()
+	deleteCtx, deleteCancel := context.WithTimeout(ctx, reapDeletesTimeout)
+	ForEachDelete(deleteCtx, len(deletes), func(i int) { c.reapActor(deleteCtx, deletes[i]) })
+	deleteCancel()
 
 	c.mu.Lock()
 	// Adopt running actors left over from a previous controller pod instance,
-	// skipping any actor already handled by retryDeletes in this sweep.
+	// skipping any actor whose pending delete was retried in this sweep.
 	for name, info := range activeOnCluster {
 		if _, handled := handledDeletes[name]; handled {
 			continue
@@ -768,12 +748,15 @@ func (c *Controller) Reap(ctx context.Context) {
 	c.publishMetricsLocked()
 	c.mu.Unlock()
 
-	yielded := c.yieldIdleRunnerForExternal(reapCtx)
+	// Slow deletes can have used up reapCtx.
+	idleCtx, idleCancel := context.WithTimeout(ctx, reapStepTimeout)
+	defer idleCancel()
+	yielded := c.yieldIdleRunnerForExternal(idleCtx)
 
-	if seed, err := c.runtime.ActiveSeed(reapCtx); err == nil {
+	if seed, err := c.runtime.ActiveSeed(idleCtx); err == nil {
 		c.metrics.SetWarmTagTimestamp(seed.TagCreateTime)
 		if !yielded {
-			c.recycleStaleIdleRunner(reapCtx, seed.SourceTag)
+			c.recycleStaleIdleRunner(idleCtx, seed.SourceTag)
 		}
 	}
 
@@ -782,6 +765,35 @@ func (c *Controller) Reap(ctx context.Context) {
 	if err := c.retryLevelDemand(ctx); err != nil {
 		c.logger.Warn("reap retry demand failed", slog.String("error", err.Error()))
 	}
+}
+
+// reapDelete is one delete of a sweep.
+type reapDelete struct {
+	name, uid string
+	retry     bool // repeats an earlier delete of a tracked runner, instead of reaping an exited actor
+}
+
+// reapActor deletes one actor and forgets its runner. It has a timeout of its own, so that one
+// slow delete does not use up the time of the others.
+func (c *Controller) reapActor(ctx context.Context, d reapDelete) {
+	ctx, cancel := context.WithTimeout(ctx, reapStepTimeout)
+	defer cancel()
+	if err := c.runtime.DeleteRunner(ctx, d.name, d.uid); err != nil {
+		msg := "reap delete exited actor failed"
+		if d.retry {
+			msg = "reap retry delete failed"
+		}
+		c.logger.Warn(msg, slog.String("runner", d.name), slog.String("error", err.Error()))
+		return
+	}
+	if !d.retry {
+		c.logger.Info("reaped exited runner actor", slog.String("runner", d.name))
+		c.metrics.reapedTotal.Inc()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.runners, d.name)
+	c.publishMetricsLocked()
 }
 
 // yieldIdleRunnerForExternal deletes at most one idle level-triggered runner when the tracked

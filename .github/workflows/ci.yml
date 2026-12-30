@@ -255,7 +255,7 @@ jobs:
             > /tmp/long-name.yaml
           awk '/^kind: CronJob/{f=1} f && /^  name:/{if (length($2) > 52) {print "CronJob name too long:", $2; exit 1}; f=0}' /tmp/long-name.yaml
 
-      - name: Verify opt-in image volumes, warmEnv, coldQueue, and trigger rendering
+      - name: Verify opt-in image volumes, warmEnv, rebaseSchedule, coldQueue, and trigger rendering
         run: |
           set -euo pipefail
           render() {
@@ -275,7 +275,7 @@ jobs:
 
           # Everything is off by default.
           render > /tmp/off.yaml
-          for s in --image-volume= AGENT_WARM_ENV AGENT_SANITIZE_ENV skip-when-busy --trigger- refresh-trigger k8s-api-token; do
+          for s in --image-volume= AGENT_WARM_ENV AGENT_SANITIZE_ENV skip-when-busy --rebase- --trigger- refresh-trigger k8s-api-token; do
             lacks "$s" /tmp/off.yaml
           done
 
@@ -296,6 +296,15 @@ jobs:
           has '--env=AGENT_SANITIZE_ENV=true' /tmp/warm-env.yaml
           has '"--command=/usr/local/bin/ate-ci-runner,agent,--workspace=/ws,--warm-cmd=/usr/local/bin/warm.sh"' /tmp/warm-env.yaml
           expect_fail 'must be a string' --set seedRefresh.warmEnv.CGO_ENABLED=0
+
+          render --set-string 'tagRefresh.rebaseSchedule=0 3 * * 0' > /tmp/rebase.yaml
+          has '"--rebase-schedule=0 3 * * 0"' /tmp/rebase.yaml
+          has '"--rebase-timezone=UTC"' /tmp/rebase.yaml
+          render --set-string 'tagRefresh.rebaseSchedule=0 3 * * 0' \
+            --set tagRefresh.rebaseTimezone=Europe/London > /tmp/rebase-tz.yaml
+          has '"--rebase-timezone=Europe/London"' /tmp/rebase-tz.yaml
+          render --set tagRefresh.rebaseTimezone=Europe/London > /tmp/rebase-tz-only.yaml
+          lacks '--rebase-' /tmp/rebase-tz-only.yaml
 
           render --set tagRefresh.coldQueue.enabled=true \
             --set tagRefresh.coldQueue.maxIdleRunners=5 \

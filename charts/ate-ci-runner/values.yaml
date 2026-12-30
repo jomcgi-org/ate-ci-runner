@@ -353,6 +353,13 @@ tagRefresh:
   keepTags: 2
   maxChainDepth: 24
   maxBaseAge: "24h"
+  # Optional cron schedule for a clean rebase from the base template at off-peak times, e.g.
+  # "0 3 * * 0". The first tagRefresh run at or after each slot that passes the coldQueue and
+  # preflight gates rebases, even if the revision is unchanged. maxChainDepth and maxBaseAge still
+  # apply, so set maxBaseAge above the interval (e.g. "192h" for a weekly schedule).
+  rebaseSchedule: ""
+  # IANA time zone of rebaseSchedule, e.g. "Europe/London".
+  rebaseTimezone: "UTC"
   warmTimeout: "20m"
   suspendTimeout: "10m"
   tagWait: "5m"

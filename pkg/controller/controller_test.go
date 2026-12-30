@@ -53,10 +53,11 @@ type fakeRuntime struct {
 	extActive     int
 	busyPods      map[string]struct{}
 	onSpawn       func(name string)
-	spawnFn       func(name string) error       // called without the lock; a non-nil error fails the spawn
-	listFn        func() substrate.ClusterState // called without the lock; replaces the default listing
-	deleteFn      func(name string)             // called without the lock, before the delete
-	trackActive   bool                          // when true, SpawnRunner adds to activeList and DeleteRunner removes from activeList
+	spawnFn       func(name string) error                      // called without the lock; a non-nil error fails the spawn
+	listFn        func() substrate.ClusterState                // called without the lock; replaces the default listing
+	deleteFn      func(name string)                            // called without the lock, before the delete
+	deleteCtxFn   func(ctx context.Context, name string) error // called without the lock; a non-nil error fails the delete
+	trackActive   bool                                         // when true, SpawnRunner adds to activeList and DeleteRunner removes from activeList
 }
 
 func (r *fakeRuntime) ActiveSeed(context.Context) (substrate.SeedRef, error) {
@@ -106,9 +107,14 @@ func (r *fakeRuntime) SpawnRunner(_ context.Context, actorName string, seed subs
 	return substrate.SpawnResult{UID: uid, Duration: 150 * time.Millisecond}, nil
 }
 
-func (r *fakeRuntime) DeleteRunner(_ context.Context, actorName, _ string) error {
+func (r *fakeRuntime) DeleteRunner(ctx context.Context, actorName, _ string) error {
 	if r.deleteFn != nil {
 		r.deleteFn(actorName)
+	}
+	if r.deleteCtxFn != nil {
+		if err := r.deleteCtxFn(ctx, actorName); err != nil {
+			return err
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

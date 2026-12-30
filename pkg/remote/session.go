@@ -107,6 +107,8 @@ type Controller struct {
 	closed   bool // no new request may start
 	sessions map[sessionKey]*session
 	deleting map[string]doomedActor // by actor name
+
+	deletingSince controller.DeletionTracker // every actor in DELETING, also those of other owners
 }
 
 // New constructs a Controller. It fails if authentication is on and SecretDir has no secret.
@@ -237,10 +239,9 @@ func (c *Controller) deleteActor(ctx context.Context, actor string) error {
 }
 
 func (c *Controller) deleteActors(ctx context.Context, actors []string) error {
-	var errs []error
-	for _, actor := range actors {
-		errs = append(errs, c.deleteActor(ctx, actor))
-	}
+	errs := make([]error, len(actors))
+	// Decouple from caller cancellation (e.g. client disconnect or shutdown) just like deleteRunner.
+	controller.ForEachDelete(context.WithoutCancel(ctx), len(actors), func(i int) { errs[i] = c.deleteActor(ctx, actors[i]) })
 	return errors.Join(errs...)
 }
 
@@ -759,6 +760,7 @@ func (c *Controller) reconcile(ctx context.Context, state substrate.ClusterState
 
 	var doomed []string
 	c.mu.Lock()
+	c.metrics.SetDeletingActors(c.deletingSince.Observe(state.Exited, sweepStart))
 	owned := make(map[string]bool, len(c.sessions))
 	for _, s := range c.sessions {
 		owned[s.actor] = true

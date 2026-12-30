@@ -35,7 +35,8 @@ Some build tools key caches on client environment. `--warm-env KEY=VALUE` (Helm:
 ## `refresh-tag`
 
 - **Verification:** each new snapshot must restore from a staging tag before `refresh-tag` publishes it. `tagRefresh.skipVerify: true` (`--skip-verify`) turns this check off.
-- **Rebase:** a tag chain restarts from the base template at `maxChainDepth` generations or `maxBaseAge`.
+- **Rebase:** a tag chain restarts from the base template at `maxChainDepth` generations or `maxBaseAge`. The tag name holds the start time of the chain, so `maxBaseAge` also works with `keepTags: 1`. A tag prefix over 29 characters can leave no room for it; the age then counts from the oldest tag that is left.
+- **Scheduled rebase:** `tagRefresh.rebaseSchedule` (`--rebase-schedule`) is a five-field cron schedule in `tagRefresh.rebaseTimezone` (`--rebase-timezone`, default `UTC`). The first run at or after each slot rebases, even if the revision is unchanged. If a gate skips that run or it fails, the next run tries again. See [off-peak rebases](performance.md#tag-rotation-and-lazy-standby-recycling).
 - **Gates:** `tagRefresh.coldQueue` skips a refresh while more than `maxIdleRunners` runners are active. `tagRefresh.preflight` queries Prometheus for headroom and fails closed. See [disk guardrails](performance.md#node-disk-pressure-and-cache-eviction).
 
 ## `refresh`

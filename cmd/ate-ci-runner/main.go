@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata" // --rebase-timezone must not depend on the base image
 
 	"gopkg.in/yaml.v3"
 
@@ -289,7 +290,9 @@ func runServe(args []string, logger *slog.Logger) error {
 		return fmt.Errorf("create substrate client: %w", err)
 	}
 
-	sweepTimeout := max(30*time.Second, *spawnTimeout+30*time.Second)
+	// Before it spawns, a sweep lists actors, retries deletes, and handles idle runners, with up to
+	// 15s for each step.
+	sweepTimeout := max(0, *spawnTimeout) + time.Minute
 
 	var podProtector controller.PodProtector
 	if *protectBusyPods {
@@ -822,6 +825,8 @@ func runRefreshTag(args []string, logger *slog.Logger) error {
 	fs.IntVar(&cfg.KeepTags, "keep-tags", cfg.KeepTags, "Number of verified ready tags to retain for rollback")
 	fs.IntVar(&cfg.MaxChainDepth, "max-chain-depth", cfg.MaxChainDepth, "Maximum incremental generations before forcing a clean rebase from base template")
 	fs.DurationVar(&cfg.MaxBaseAge, "max-base-age", cfg.MaxBaseAge, "Maximum age of an incremental lineage before clean rebase (0 disables)")
+	fs.StringVar(&cfg.RebaseSchedule, "rebase-schedule", "", "Optional five-field cron schedule for a clean rebase, also with an unchanged revision (e.g. \"0 3 * * 0\"); the first run at or after each slot rebases")
+	fs.StringVar(&cfg.RebaseTimezone, "rebase-timezone", cfg.RebaseTimezone, "IANA time zone of --rebase-schedule")
 	fs.BoolVar(&cfg.Force, "force", false, "Run warm even if newest ready tag already matches target revision")
 	fs.BoolVar(&cfg.ForceRebase, "force-rebase", false, "Force a clean rebase from the base template golden snapshot")
 	fs.BoolVar(&cfg.SkipVerify, "skip-verify", false, "Promote the snapshot tag without the restore verification actor check")

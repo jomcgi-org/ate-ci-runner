@@ -45,6 +45,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -68,6 +69,9 @@ const (
 	targetActorHeader  = "ate-target-actor"
 	maxTagNameLen      = 63
 	maxRestoreAttempts = 2
+
+	// originMarker starts the optional tag name segment that holds the start of the lineage.
+	originMarker = "b"
 
 	// maxStagingPrefixLen leaves 31 characters for "<gen>-<rev12>-<unix>": up to 7 generation digits.
 	maxStagingPrefixLen = 32
@@ -98,6 +102,8 @@ type Config struct {
 	KeepTags         int
 	MaxChainDepth    int
 	MaxBaseAge       time.Duration
+	RebaseSchedule   string // five-field cron expression of clean rebases; empty turns them off
+	RebaseTimezone   string // IANA time zone of RebaseSchedule
 	Force            bool
 	ForceRebase      bool
 	SkipVerify       bool
@@ -138,6 +144,7 @@ func DefaultConfig() Config {
 		KeepTags:         2,
 		MaxChainDepth:    24,
 		MaxBaseAge:       24 * time.Hour,
+		RebaseTimezone:   "UTC",
 		WarmTimeout:      20 * time.Minute,
 		SuspendTimeout:   10 * time.Minute,
 		TagWait:          5 * time.Minute,
@@ -176,6 +183,8 @@ type Reconciler struct {
 	checkHTTPClient     *http.Client
 	preflightHTTPClient *http.Client
 	resolveRevision     RevisionResolver
+	rebaseCron          *cronSchedule // nil without RebaseSchedule
+	rebaseLoc           *time.Location
 	nowFn               func() time.Time
 	logger              *slog.Logger
 }
@@ -259,6 +268,20 @@ func New(
 	if cfg.MaxTagAge < 0 {
 		return nil, errors.New("--max-tag-age must be >= 0")
 	}
+	cfg.RebaseTimezone = strings.TrimSpace(cfg.RebaseTimezone)
+	if cfg.RebaseTimezone == "" {
+		cfg.RebaseTimezone = "UTC"
+	}
+	rebaseLoc, err := time.LoadLocation(cfg.RebaseTimezone)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --rebase-timezone: %w", err)
+	}
+	var rebaseCron *cronSchedule
+	if cfg.RebaseSchedule = strings.TrimSpace(cfg.RebaseSchedule); cfg.RebaseSchedule != "" {
+		if rebaseCron, err = parseCron(cfg.RebaseSchedule); err != nil {
+			return nil, fmt.Errorf("invalid --rebase-schedule: %w", err)
+		}
+	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
@@ -297,8 +320,10 @@ func New(
 				return http.ErrUseLastResponse
 			},
 		},
-		nowFn:  time.Now,
-		logger: logger,
+		rebaseCron: rebaseCron,
+		rebaseLoc:  rebaseLoc,
+		nowFn:      time.Now,
+		logger:     logger,
 	}
 	r.resolveRevision = r.defaultResolveRevision
 	return r, nil
@@ -312,6 +337,21 @@ func FormatTagName(prefix string, gen int, rev string, now time.Time) (string, e
 		return "", err
 	}
 	return formatTagName(prefix, gen, rev, now)
+}
+
+// FormatTagNameWithOrigin is FormatTagName for a tag of the lineage that started at origin. From
+// generation 2 on, it appends "-b<origin>" (Unix time in base 36), so that the origin is still
+// known after the older tags are pruned. A name that would be too long gets no origin.
+func FormatTagNameWithOrigin(prefix string, gen int, rev string, now, origin time.Time) (string, error) {
+	name, err := FormatTagName(prefix, gen, rev, now)
+	if err != nil || gen == 1 || origin.Unix() <= 0 {
+		return name, err
+	}
+	full := name + "-" + originMarker + strconv.FormatInt(origin.Unix(), 36)
+	if len(full) > maxTagNameLen {
+		return name, nil
+	}
+	return full, nil
 }
 
 func formatTagName(prefix string, gen int, rev string, now time.Time) (string, error) {
@@ -333,29 +373,47 @@ func formatTagName(prefix string, gen int, rev string, now time.Time) (string, e
 	return name, nil
 }
 
-// ParseTagName parses a tag name produced by FormatTagName or FormatStagingTagName.
+// ParseTagName parses a tag name produced by FormatTagName, FormatTagNameWithOrigin, or
+// FormatStagingTagName.
 func ParseTagName(prefix, name string) (gen int, rev12 string, unixTS int64, ok bool) {
+	gen, rev12, unixTS, _, ok = ParseTagNameWithOrigin(prefix, name)
+	return gen, rev12, unixTS, ok
+}
+
+// ParseTagNameWithOrigin is ParseTagName that also returns the Unix time at which the lineage of
+// the tag started. It is 0 if the name does not tell it. Generation 1 is its own origin.
+func ParseTagNameWithOrigin(prefix, name string) (gen int, rev12 string, unixTS, originTS int64, ok bool) {
 	cleanPrefix := strings.ToLower(strings.TrimSpace(prefix))
-	if !strings.HasPrefix(name, cleanPrefix) {
-		return 0, "", 0, false
+	rest, ok := strings.CutPrefix(name, cleanPrefix)
+	if !ok {
+		return 0, "", 0, 0, false
 	}
-	rest := strings.TrimPrefix(name, cleanPrefix)
 	parts := strings.Split(rest, "-")
-	if len(parts) != 3 {
-		return 0, "", 0, false
+	if len(parts) != 3 && len(parts) != 4 {
+		return 0, "", 0, 0, false
 	}
 	g, err := strconv.Atoi(parts[0])
 	if err != nil || g < 1 {
-		return 0, "", 0, false
+		return 0, "", 0, 0, false
 	}
 	if len(parts[1]) != 12 || !hexSHARe.MatchString(parts[1]) {
-		return 0, "", 0, false
+		return 0, "", 0, 0, false
 	}
 	ts, err := strconv.ParseInt(parts[2], 10, 64)
 	if err != nil || ts <= 0 {
-		return 0, "", 0, false
+		return 0, "", 0, 0, false
 	}
-	return g, strings.ToLower(parts[1]), ts, true
+	if len(parts) == 4 {
+		text, marked := strings.CutPrefix(parts[3], originMarker)
+		originTS, err = strconv.ParseInt(text, 36, 64)
+		if !marked || err != nil || originTS <= 0 {
+			return 0, "", 0, 0, false
+		}
+	}
+	if g == 1 {
+		originTS = ts
+	}
+	return g, strings.ToLower(parts[1]), ts, originTS, true
 }
 
 // StagingTagPrefix returns the name prefix of the unverified tags that belong to the public tag
@@ -563,6 +621,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		newestGen    int
 		newestRev12  string
 		newestParsed bool
+		originTime   = now // start of the lineage that the new tag belongs to
 	)
 	if len(readyTags) > 0 {
 		newestTag = readyTags[0]
@@ -573,11 +632,20 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		if newestGen >= r.cfg.MaxChainDepth {
 			needsRebase = true
 		}
-		if r.cfg.MaxBaseAge > 0 {
-			chainBaseTime := chainOriginTime(readyTags, r.cfg.TagPrefix)
-			if !chainBaseTime.IsZero() && now.Sub(chainBaseTime) >= r.cfg.MaxBaseAge {
-				needsRebase = true
-			}
+		originTime = chainOriginTime(readyTags, r.cfg.TagPrefix)
+		if r.cfg.MaxBaseAge > 0 && now.Sub(originTime) >= r.cfg.MaxBaseAge {
+			needsRebase = true
+		}
+		// The slot stays due until a rebase that starts after it succeeds, so a run that a gate
+		// skips or that fails is repeated on the next tick.
+		if slot, due := r.dueRebaseSlot(originTime, now); due {
+			r.logger.Info("scheduled rebase is due; rebasing from the base template",
+				slog.String("tag", newestTag.GetMetadata().GetName()),
+				slog.String("rebase_schedule", r.cfg.RebaseSchedule),
+				slog.Time("slot", slot),
+				slog.Time("lineage_origin", originTime),
+			)
+			needsRebase = true
 		}
 	}
 
@@ -647,7 +715,7 @@ func (r *Reconciler) Run(ctx context.Context) (Result, error) {
 		rebased = false
 	}
 
-	newTagName, err := FormatTagName(r.cfg.TagPrefix, nextGen, rev, now)
+	newTagName, err := FormatTagNameWithOrigin(r.cfg.TagPrefix, nextGen, rev, now, originTime)
 	if err != nil {
 		return Result{}, err
 	}
@@ -919,29 +987,35 @@ func (r *Reconciler) listTemplateTags(ctx context.Context, tplUID string) (ready
 	return ready, stale, nil
 }
 
-// chainOriginTime estimates when the current incremental lineage started by looking
-// at the oldest surviving tag whose generation is <= newest generation (or the
-// newest tag's creation time if it is gen 1).
+// dueRebaseSlot returns the last slot of the rebase schedule, and whether the lineage that started
+// at origin is older than it.
+func (r *Reconciler) dueRebaseSlot(origin, now time.Time) (time.Time, bool) {
+	if r.rebaseCron == nil {
+		return time.Time{}, false
+	}
+	slot, ok := r.rebaseCron.Prev(now.In(r.rebaseLoc))
+	return slot, ok && origin.Before(slot)
+}
+
+// chainOriginTime returns when the current incremental lineage started. Tag names normally tell
+// it. For a tag without an origin in its name, it is estimated from the oldest surviving tag of
+// the lineage.
 func chainOriginTime(readyDesc []*ateapi.Tag, prefix string) time.Time {
 	if len(readyDesc) == 0 {
 		return time.Time{}
 	}
-	newestGen, _, _, ok := ParseTagName(prefix, readyDesc[0].GetMetadata().GetName())
-	if !ok || newestGen <= 1 {
-		return readyDesc[0].GetMetadata().GetCreateTime().AsTime()
-	}
 	origin := readyDesc[0].GetMetadata().GetCreateTime().AsTime()
-	prevGen := newestGen
-	for _, tag := range readyDesc[1:] {
-		g, _, _, parsed := ParseTagName(prefix, tag.GetMetadata().GetName())
-		if !parsed || g >= prevGen {
+	prevGen := math.MaxInt
+	for _, tag := range readyDesc {
+		gen, _, _, originTS, parsed := ParseTagNameWithOrigin(prefix, tag.GetMetadata().GetName())
+		if !parsed || gen >= prevGen {
 			break
+		}
+		if originTS > 0 {
+			return time.Unix(originTS, 0).UTC()
 		}
 		origin = tag.GetMetadata().GetCreateTime().AsTime()
-		prevGen = g
-		if g == 1 {
-			break
-		}
+		prevGen = gen
 	}
 	return origin
 }
