@@ -125,6 +125,8 @@ type Config struct {
 	MaxIdleRunners    int
 	RunnerActorPrefix string        // empty counts every active non-maintenance actor
 	MaxTagAge         time.Duration // 0 disables the age bypass
+	// ExcludeActorPrefix names actors that do not count although they match RunnerActorPrefix.
+	ExcludeActorPrefix string
 	// With PoolNamespace, PoolName, and a Prometheus URL, the gate also counts the runners of
 	// other releases that share the WorkerPool. ColdQueuePromURL defaults to PreflightPromURL.
 	PoolNamespace    string
@@ -1033,6 +1035,20 @@ func (r *Reconciler) warmEnv() map[string]string {
 		}
 	}
 	return env
+}
+
+// GitEgressHosts returns the hostname that the maintenance actor needs to fetch gitURL, or nil if
+// gitURL is not an https URL with a DNS name on port 443. TLS egress rules apply to port 443 only.
+func GitEgressHosts(gitURL string) []string {
+	u, err := url.Parse(strings.TrimSpace(gitURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || (u.Port() != "" && u.Port() != "443") {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if net.ParseIP(host) != nil || !substrate.IsDNSHostname(host) {
+		return nil
+	}
+	return []string{host}
 }
 
 // withoutUserinfo removes credentials from a URL, because every fork of the snapshot can read

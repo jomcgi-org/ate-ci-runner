@@ -1,4 +1,39 @@
-# Bazel seed image
+# Bazel
+
+There are two ways to give each job a warm Bazel server and its external repositories:
+
+- **[Incremental tags](#incremental-tags-and-a-read-only-dependency-image)** (recommended): a small toolchain image, a read-only image with large repositories, and `tagRefresh`.
+- **[Three-layer seed image](#three-layer-seed-image):** the checkout and the caches are in the seed image. Use it without `tagRefresh`.
+
+## Incremental tags and a read-only dependency image
+
+Use [incremental-tags-values.yaml](../incremental-tags-values.yaml). It refers to three parts:
+
+1. **`ci-base`:** a seed image with only the toolchain. Start `FROM ghcr.io/jomcgi-org/ate-ci-runner-base` and add Bazel, or use the base image directly if `bazel` comes from your repository.
+2. **`bazel-deps`:** the large, stable external repositories, such as SDKs and base images. An [`imageVolumes`](../../docs/cli.md#volumes) entry mounts it read-only at `/bazel-deps`. The actors on a node share one copy, and it adds no bytes to a snapshot.
+3. **[warm.sh](warm.sh):** the warm command. Copy it to your repository.
+
+Build `bazel-deps` from a checkout at `/ws` when the dependencies change. Use the paths and the client environment of the actor, because some repository markers hash them. Bazel fetches a repository again if its marker does not match.
+
+```bash
+cd /ws
+export HOME=/bazel-out/.home TMPDIR=/bazel-out/.tmp && mkdir -p "$HOME" "$TMPDIR"
+bazel --nohome_rc --output_user_root=/bazel-out vendor --vendor_dir=/tmp/bazel-deps \
+  --repo=@@rules_go++go_sdk+main___download_0_linux_amd64   # repeat --repo for each large repository
+# Links between repositories go through bazel-external, which is writable only in the actor.
+ln -sfn /bazel-out/.vendor/bazel-external /tmp/bazel-deps/bazel-external
+printf 'FROM scratch\nCOPY . /\n' |
+  docker build -f - -t ghcr.io/example-org/example-repo/bazel-deps:main /tmp/bazel-deps
+```
+
+`warm.sh` also keeps the snapshots small:
+
+- **Vendor directory:** Bazel must write the `bazel-external` link, so `--vendor_dir` is a directory of links to `/bazel-deps`. Use the same `--vendor_dir` in CI jobs, or Bazel drops the warm graph.
+- **`prune_external`:** deletes repositories that the module graph no longer has. It needs a Bazel version with `mod show_repo --all_repos`.
+- **JVM memory:** each snapshot keeps the server of the one before, so its RSS only grows. The script limits the heap and restarts the server above about 3.5 GB.
+- **`tagRefresh.rebaseSchedule`:** starts a new chain at a quiet time, which removes all other leftovers.
+
+## Three-layer seed image
 
 [build-seed.sh](build-seed.sh) builds a warm Bazel seed image in three layers, with `docker build` and `crane append`. It rebuilds a layer only when that layer's inputs change:
 
@@ -14,9 +49,11 @@
 
 Before publishing layer 2, the script runs `bazel build --nobuild --nofetch` on `WARM_TARGETS` with networking disabled; any missing external dependency fails the build.
 
+With this image, keep `tagRefresh` off, or set `seedRefresh.durableDirs.workspace: ""`. Otherwise, an empty volume hides the checkout in `/ws`.
+
 When Substrate creates the golden snapshot, the agent runs `WARMUP_CMD` once to warm the Bazel server and analysis graph (configured via `seedRefresh.containerEnv` in [bazel-values.yaml](../bazel-values.yaml)).
 
-## Usage
+### Usage
 
 Run from your repository root (requires `docker`, `crane`, `jq`, and `sudo`):
 

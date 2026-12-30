@@ -51,8 +51,7 @@ hpa:
 
 seedRefresh:
   enabled: true
-  imageRepo: my-org/my-repo/bazel-seed
-  imageTag: main
+  image: ghcr.io/my-org/my-repo/bazel-seed:main
   containerEnv:
     WARMUP_CMD: >-
       bazel --nohome_rc --max_idle_secs=0 --install_base=/bazel-install --output_user_root=/bazel-out

@@ -1,4 +1,6 @@
 {{- if include "ate-ci-runner.doctorEnabled" . }}
+{{- $pod := include "ate-ci-runner.controllerPod" . | fromYaml -}}
+{{- $protect := include "ate-ci-runner.protectBusyPods" . -}}
 # Runs the read-only `ate-ci-runner doctor` checks on `helm test`, with the ServiceAccount,
 # credentials, and network access of the controller.
 apiVersion: v1
@@ -55,19 +57,19 @@ spec:
         - {{ printf "--provider=%s" .Values.provider.type | quote }}
         {{- if eq .Values.provider.type "github" }}
         - {{ printf "--github-url=%s" .Values.provider.github.registrationUrl | quote }}
-        - {{ printf "--github-name=%s" .Values.provider.github.scaleSetName | quote }}
+        - {{ printf "--github-name=%s" (include "ate-ci-runner.scaleSetName" .) | quote }}
         - {{ printf "--github-runner-group=%s" .Values.provider.github.runnerGroup | quote }}
         {{- if .Values.provider.github.labels }}
         - {{ printf "--github-labels=%s" (join "," .Values.provider.github.labels) | quote }}
         {{- end }}
         {{- end }}
-        {{- if include "ate-ci-runner.needsProviderSecret" . }}
+        {{- if include "ate-ci-runner.needsProviderSecret" $pod }}
         - --github-secret-dir=/var/run/ci-secret
         {{- else if .Values.provider.remote.allowUnauthenticated }}
         - --remote-allow-unauthenticated=true
         {{- end }}
         {{- if eq .Values.provider.type "remote" }}
-        {{- with include "ate-ci-runner.remoteAuthArgs" . | trim }}
+        {{- with include "ate-ci-runner.remoteAuthArgs" $pod | trim }}
         {{- . | nindent 8 }}
         {{- end }}
         {{- end }}
@@ -88,10 +90,10 @@ spec:
         - {{ printf "--cluster-domain=%s" .Values.substrate.clusterDomain | quote }}
         {{- end }}
         - --egress-config=/etc/ate-ci-runner/egress.yaml
-        {{- if .Values.workerPool.protectBusyPods }}
+        {{- if $protect }}
         - --protect-busy-pods=true
-        - {{ printf "--pool-namespace=%s" .Values.workerPool.namespace | quote }}
-        - {{ printf "--pool-name=%s" .Values.workerPool.name | quote }}
+        - {{ printf "--pool-namespace=%s" (include "ate-ci-runner.workerPoolNamespace" .) | quote }}
+        - {{ printf "--pool-name=%s" (include "ate-ci-runner.workerPoolName" .) | quote }}
         - --k8s-token-file=/var/run/k8s/token
         - --k8s-ca-file=/var/run/k8s/ca.crt
         {{- end }}
@@ -108,7 +110,7 @@ spec:
           drop:
             - ALL
       volumeMounts:
-        {{- include "ate-ci-runner.controllerVolumeMounts" (dict "ctx" . "kubeAPI" .Values.workerPool.protectBusyPods) | nindent 8 }}
+        {{- include "ate-ci-runner.controllerVolumeMounts" (dict "ctx" . "pod" $pod "kubeAPI" $protect) | nindent 8 }}
   volumes:
-    {{- include "ate-ci-runner.controllerVolumes" (dict "ctx" . "kubeAPI" .Values.workerPool.protectBusyPods) | nindent 4 }}
+    {{- include "ate-ci-runner.controllerVolumes" (dict "ctx" . "pod" $pod "kubeAPI" $protect) | nindent 4 }}
 {{- end }}

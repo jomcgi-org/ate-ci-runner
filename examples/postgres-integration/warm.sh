@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd /ws
-git init -q
-git config remote.origin.url "${REPO_URL:?}"
-git fetch --no-tags --depth=1 origin "${TARGET_REVISION:?}"
-git checkout --force --detach FETCH_HEAD
-git clean -fd
+# warmGitSync has checked out the target revision in this directory, /ws.
 
 # Keep the socket and test data private to this sandbox. No TCP listener.
 install -d -m 0700 -o postgres -g postgres /pgdata

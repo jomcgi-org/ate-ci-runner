@@ -1,8 +1,10 @@
 # Example Helm values for remote sessions: `ate-ci-runner exec` runs a command with the commits and
 # changes of a local git worktree on a warm sandbox, forked from the snapshots of CI.
 #
-# Install it as a second release next to the one of examples/incremental-tags-values.yaml. That
-# release owns the WorkerPool, the templates, and the tags. This one only starts actors from them:
+# Most installs do not need this file: set remote.enabled in the CI release instead, as in
+# examples/incremental-tags-values.yaml. Use a second release if sessions need other egress or runner
+# settings than CI jobs. The first release, named ate-ci-runner, owns the WorkerPool, the templates,
+# and the tags. This one only starts actors from them:
 #
 #   helm upgrade --install ate-ci-remote oci://ghcr.io/jomcgi-org/charts/ate-ci-runner \
 #     --namespace ate-system -f examples/remote-values.yaml
@@ -43,11 +45,10 @@ serviceAccount:
 # The same atespace and prefixes as the release that makes the snapshots, except actorPrefix, which
 # must be unique: each controller deletes the actors with its prefix that it does not know.
 substrate:
-  atespace: ci-incremental
-  templatePrefix: ci-base-gs-
-  tagPrefix: ci-warm-t-
+  atespace: ate-ci-runner
+  templatePrefix: ate-ci-runner-gs-
+  tagPrefix: ate-ci-runner-t-
   actorPrefix: ci-remote-
-  clusterDomain: cluster.local
 
 # Clients choose the commands, so allow only what untrusted pull requests may reach too. `git fetch`
 # of a base commit that the snapshot does not have needs the git host.
@@ -65,9 +66,8 @@ egress:
 # Metric labels and pod protection use these; the other release creates the pool.
 workerPool:
   enabled: false
-  namespace: substrate-ci-incremental
-  name: ci-incremental
-  workloadLabel: ci-incremental
+  namespace: substrate-ate-ci-runner
+  name: ate-ci-runner
 
 networkPolicy:
   mode: kubernetes

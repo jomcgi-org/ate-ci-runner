@@ -1,4 +1,4 @@
-{{- if .Values.workerPool.protectBusyPods }}
+{{- if include "ate-ci-runner.protectBusyPods" . }}
 # Scoped RBAC allowing the controller to annotate WorkerPool pods in workerPool.namespace
 # with its busy lease (ate-ci-runner.io/busy-<atespace>) and
 # controller.kubernetes.io/pod-deletion-cost ("1" while any release holds a lease, else "0")
@@ -7,7 +7,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "ate-ci-runner.fullname" . }}-pod-protect
-  namespace: {{ .Values.workerPool.namespace }}
+  namespace: {{ include "ate-ci-runner.workerPoolNamespace" . }}
   labels:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 rules:
@@ -19,7 +19,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "ate-ci-runner.fullname" . }}-pod-protect
-  namespace: {{ .Values.workerPool.namespace }}
+  namespace: {{ include "ate-ci-runner.workerPoolNamespace" . }}
   labels:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 roleRef:

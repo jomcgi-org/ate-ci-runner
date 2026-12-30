@@ -5,15 +5,15 @@
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: {{ .Values.workerPool.name }}
-  namespace: {{ .Values.workerPool.namespace }}
+  name: {{ include "ate-ci-runner.workerPoolName" . }}
+  namespace: {{ include "ate-ci-runner.workerPoolNamespace" . }}
   labels:
     {{- include "ate-ci-runner.labels" . | nindent 4 }}
 spec:
   scaleTargetRef:
     apiVersion: ate.dev/v1
     kind: WorkerPool
-    name: {{ .Values.workerPool.name }}
+    name: {{ include "ate-ci-runner.workerPoolName" . }}
   minReplicas: {{ include "ate-ci-runner.hpaMinReplicas" . }}
   maxReplicas: {{ include "ate-ci-runner.hpaMaxReplicas" . }}
   metrics:
@@ -23,8 +23,8 @@ spec:
           name: {{ .Values.hpa.metricName }}
           selector:
             matchLabels:
-              pool_namespace: {{ .Values.workerPool.namespace | quote }}
-              pool: {{ .Values.workerPool.name | quote }}
+              pool_namespace: {{ include "ate-ci-runner.workerPoolNamespace" . | quote }}
+              pool: {{ include "ate-ci-runner.workerPoolName" . | quote }}
         target:
           type: AverageValue
           averageValue: "1"

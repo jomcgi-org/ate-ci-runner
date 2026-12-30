@@ -272,3 +272,41 @@ func TestListActiveRunnersIgnoresParkedSessions(t *testing.T) {
 		}
 	}
 }
+
+// TestListActiveRunnersExcludesNestedPrefix covers a CI controller whose actor prefix is also the
+// start of the session prefix. Without the exclusion, it would adopt running sessions as jobs and
+// delete suspended ones.
+func TestListActiveRunnersExcludesNestedPrefix(t *testing.T) {
+	old := timestamppb.New(time.Now().Add(-time.Hour))
+	actor := func(name string, state ateapi.ActorState) *ateapi.Actor {
+		return &ateapi.Actor{
+			Metadata: &ateapi.ResourceMetadata{Name: name, CreateTime: old},
+			Status:   &ateapi.ActorStatus{State: state},
+		}
+	}
+	fake := &fakeControl{actors: []*ateapi.Actor{
+		actor("ci-1", ateapi.ActorState_ACTOR_STATE_RUNNING),
+		actor("ci-2", ateapi.ActorState_ACTOR_STATE_SUSPENDED),
+		actor("ci-remote-1", ateapi.ActorState_ACTOR_STATE_RUNNING),
+		actor("ci-remote-2", ateapi.ActorState_ACTOR_STATE_SUSPENDED),
+	}}
+	cfg := ClientConfig{
+		Atespace: "a", TemplatePref: "t-", ActorPrefix: "ci-", ExcludeActorPrefix: "ci-remote-", AllowInsecureRouter: true,
+	}
+	client, err := NewClient(startFakeControl(t, fake), "http://unused", nil, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := client.ListActiveRunners(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := state.Active["ci-1"]; !ok || len(state.Active) != 1 || len(state.Exited) != 1 || state.Exited[0].Name != "ci-2" || state.ExternalActive != 1 {
+		t.Errorf("got active=%v exited=%v external=%d", state.Active, state.Exited, state.ExternalActive)
+	}
+
+	cfg.ExcludeActorPrefix = "ci-"
+	if _, err := NewClient(nil, "http://unused", nil, cfg, nil); err == nil {
+		t.Error("expected an exclusion of the whole actor prefix to be rejected")
+	}
+}

@@ -54,9 +54,6 @@ runners:
   warmWorkers: 4
   spawnTimeout: 300s
 
-workerPool:
-  protectBusyPods: true
-
 tagRefresh:
   keepTags: 1
   coldQueue:
@@ -67,7 +64,7 @@ tagRefresh:
 ```
 
 - **Refill:** when a job claims a standby, the controller reserves replacement slots atomically. It spawns the replacements concurrently in the background, up to `--max-concurrent-spawns` (default `4`).
-- **Scale-down:** `workerPool.protectBusyPods: true` makes HPA and KEDA evict idle worker pods before pods that host active jobs or standbys.
+- **Scale-down:** `workerPool.protectBusyPods` (on by default with HPA or KEDA) makes them evict idle worker pods before pods that host active jobs or standbys.
 
 ### Tag rotation and lazy standby recycling
 

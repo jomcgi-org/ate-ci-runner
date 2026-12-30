@@ -272,3 +272,10 @@ func TestNewRejectsNegativeColdQueueSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestIsRunnerActorExcludesRemoteSessions(t *testing.T) {
+	r := &Reconciler{cfg: Config{RunnerActorPrefix: "ci-", MaintActorPrefix: "tag-refresh-", ExcludeActorPrefix: "ci-remote-"}}
+	if !r.isRunnerActor("ci-abc") || r.isRunnerActor("ci-remote-abc") {
+		t.Error("the excluded prefix must hide only the sessions")
+	}
+}

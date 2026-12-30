@@ -53,6 +53,7 @@ type Config struct {
 	RegistryHost         string
 	ImageRepo            string
 	ImageTag             string
+	ImageDigest          string // pins the seed and turns off the ImageTag lookup
 	Atespace             string
 	PoolNamespace        string
 	PoolName             string
@@ -97,6 +98,30 @@ func DefaultConfig() Config {
 		SeedWait:             7 * time.Minute,
 		PollInterval:         3 * time.Second,
 	}
+}
+
+// SetImage sets the registry, repository, and tag or digest from one OCI reference such as
+// "localhost:5000/org/seed:main". The tag defaults to "latest" and the registry to Docker Hub.
+func (c *Config) SetImage(raw string) error {
+	ref, err := name.ParseReference(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("parse seed image: %w", err)
+	}
+	repo := ref.Context().RepositoryStr()
+	// The OCI parser allows empty and relative path components.
+	if path.Clean("/"+repo) != "/"+repo {
+		return fmt.Errorf("invalid repository path %q in seed image %q", repo, raw)
+	}
+	c.RegistryHost, c.ImageRepo, c.ImageTag, c.ImageDigest = ref.Context().RegistryStr(), repo, "", ""
+	if d, pinned := ref.(name.Digest); pinned {
+		if !digestRe.MatchString(d.DigestStr()) {
+			return fmt.Errorf("invalid digest in seed image %q", raw)
+		}
+		c.ImageDigest = d.DigestStr()
+	} else {
+		c.ImageTag = ref.Identifier()
+	}
+	return nil
 }
 
 // DigestResolver resolves an OCI reference to its immutable sha256 digest (injectable for tests).
@@ -144,6 +169,9 @@ func New(cfg Config, conn grpc.ClientConnInterface, logger *slog.Logger) (*Recon
 }
 
 func (r *Reconciler) resolveOCIDigest(ctx context.Context) (string, error) {
+	if r.cfg.ImageDigest != "" {
+		return r.cfg.ImageDigest, nil
+	}
 	refStr := fmt.Sprintf("%s/%s:%s", r.cfg.RegistryHost, r.cfg.ImageRepo, r.cfg.ImageTag)
 	var nameOpts []name.Option
 	if r.cfg.InsecureRegistry {

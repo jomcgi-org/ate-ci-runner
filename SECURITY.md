@@ -27,7 +27,7 @@ Point `tagRefresh` at a protected branch.
 
 1. **Operator-controlled warm hook:** `POST /warm` runs only the `--warm-cmd` set when the `ActorTemplate` was created, or `--warmup-cmd` if none is set. It validates `revision` and rejects reserved `env` keys. HTTP callers cannot supply a command. With `seedRefresh.warmGitSync: true`, a command that runs a repository script gets its code from the `revision` and `REPO_URL` of the caller, which is `refresh-tag`.
 2. **One-way taint guard:** after `POST /dispatch` starts a runner or `POST /exec` receives a command, `POST /warm` returns `409` until the actor ends. Restore verification rejects a staging tag whose actor reports `runner_started: true` or `exec_used: true`. `tagRefresh.skipVerify: true` skips this check.
-3. **Separate maintenance egress:** `tagRefresh.egress` and `tagRefresh.extraEnv` apply to warmup actors, while `egress` and `runners.extraEnv` apply to runners. Share a writable cache across both on trusted repos, or restrict untrusted PRs to read-only cache access and keep writes in `tagRefresh.egress`.
+3. **Separate maintenance egress:** `tagRefresh.egress` and `tagRefresh.extraEnv` apply only to warmup actors, never to runners. By default, warmup actors also get `egress`; `tagRefresh.egress.inherit: false` stops that. Share a writable cache across both on trusted repos, or restrict untrusted PRs to read-only cache access and keep writes in `tagRefresh.egress`.
 4. **No tags from failures:** if a warmup fails, the maintenance actor is deleted without a `SuspendActor` or `CreateTag` call.
 5. **No pruning of active tags:** pruning lists all actors first and keeps every tag that an actor references.
 
@@ -59,8 +59,9 @@ With `provider.type: webhook`:
 
 ## Remote provider
 
-With `provider.type: remote`, a client can run any command in a sandbox. The sandbox, its `EgressPolicy` and the credential-free snapshot form the boundary.
+With `remote.enabled: true` or `provider.type: remote`, a client can run any command in a sandbox. The sandbox, its `EgressPolicy` and the credential-free snapshot form the boundary. The settings below have the same names in `remote` and `provider.remote`.
 
+- **Separate pod:** with `remote.enabled`, the API runs in its own pod, which mounts `remote.existingSecret` but never `provider.existingSecret`. The GitHub App key stays in the CI controller. Both pods use the same ServiceAccount, so they have the same Substrate and Kubernetes API access.
 - **Authentication:** by default, uses the webhook provider's authentication (Bearer or v1 HMAC) and fails closed without a Secret. `ate-ci-runner exec` sends the Bearer token, so terminate TLS in front of the API unless you trust the network. Each client with the shared token can use, read and delete every session. To separate users, turn on [authentication per user](#authentication-per-user).
 - **`allowUnauthenticated: true`:** network access becomes the only control. With `networkPolicy.mode` set, the chart opens the port only to clients in `networkPolicy.remoteIngress`. Set `host: 127.0.0.1` to allow only `kubectl port-forward`, and `statefulSet: true` to give the pod a fixed name for `resourceNames` in that RBAC rule.
 - **Browsers:** a request with an `Origin` header or a cross-site `Sec-Fetch-Site` header gets `403`, so a web page cannot use a port-forward.
@@ -70,7 +71,7 @@ With `provider.type: remote`, a client can run any command in a sandbox. The san
 
 ### Authentication per user
 
-`provider.remote.auth` gives each user separate sessions. Set `identityHeader` or `oidc`, not both.
+`remote.auth` or `provider.remote.auth` gives each user separate sessions. Set `identityHeader` or `oidc`, not both.
 
 | | `identityHeader` | `oidc` |
 |---|---|---|
@@ -95,9 +96,9 @@ With `provider.type: remote`, a client can run any command in a sandbox. The san
 
 - **Pod hardening:** `runAsNonRoot: true`, UID/GID `65532`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`.
 - **Network peers:** the controller connects to the CI API, `ate-api-server` (gRPC) and `atenet-router` (mTLS). The two options below add the Kubernetes API.
-- **Kubernetes API:** `automountServiceAccountToken: false`, and no `Role` or `ClusterRole` by default.
-- **`workerPool.protectBusyPods: true`:** grants the controller `pods: get, list, patch` in `workerPool.namespace`.
-- **`trigger.enabled: true`:** grants the controller `get` on the configured refresh CronJobs and `jobs: get, list, create` in the release namespace. RBAC cannot restrict what a created Job runs. A compromised controller could then run a pod as any ServiceAccount in that namespace.
+- **Kubernetes API:** `automountServiceAccountToken: false`, and no `Role` or `ClusterRole` without the options below.
+- **`workerPool.protectBusyPods: true`:** grants the controller and the remote pod `pods: get, list, patch` in `workerPool.namespace`. It is on by default if the release has the pool and `hpa` or `keda` is enabled.
+- **`trigger.enabled: true`:** grants the controller (and the remote pod, which shares its ServiceAccount) `get` on the configured refresh CronJobs and `jobs: get, list, create` in the release namespace. RBAC cannot restrict what a created Job runs. A compromised controller could then run a pod as any ServiceAccount in that namespace. With `remote.enabled`, use `trigger.standalone: true`, so that the pod of the remote API cannot do this either.
 - **`trigger.standalone: true` (recommended with the trigger):** moves those grants to the ServiceAccount `<fullname>-trigger`. Its pod mounts only a Kubernetes API token: no CI credentials, Substrate token or router certificate. `networkPolicy.mode` denies all ingress to it. `cilium` limits its egress to the Kubernetes API server. `kubernetes` cannot select the API server, so it allows ports 443 and 6443 of `egressHttpsCIDRs`.
 - **Trigger endpoint:** unauthenticated, binds loopback only (enforced at startup), takes no parameters, and rejects cross-origin browser requests. Anyone with `pods/portforward` on its pod can call it. A standalone trigger pod has a fixed name, so RBAC can grant `pods/portforward` for that pod only.
 - **Substrate identity:** `serve`, `refresh` and `refresh-tag` authenticate to `ate-api-server` with a projected `serviceAccountToken` (`audience: api.ate-system.svc`) and a rotating `clusterTrustBundle` (`servicedns.podcert.ate.dev/identity`). `serve` and `refresh-tag` also present a rotating `podCertificate` (`podidentity.podcert.ate.dev/identity`) to `atenet-router`.

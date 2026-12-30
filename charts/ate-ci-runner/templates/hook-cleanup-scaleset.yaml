@@ -60,7 +60,7 @@ spec:
           args:
             - cleanup-scaleset
             - {{ printf "--github-url=%s" .Values.provider.github.registrationUrl | quote }}
-            - {{ printf "--github-name=%s" .Values.provider.github.scaleSetName | quote }}
+            - {{ printf "--github-name=%s" (include "ate-ci-runner.scaleSetName" .) | quote }}
             - {{ printf "--github-runner-group=%s" .Values.provider.github.runnerGroup | quote }}
             - --github-secret-dir=/var/run/ci-secret
           resources:

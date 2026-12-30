@@ -1,0 +1,11 @@
+{{- if include "ate-ci-runner.remoteEnabled" . }}
+{{- $args := dict "ctx" . "pod" (include "ate-ci-runner.remotePod" . | fromYaml) -}}
+# Remote sessions next to the CI controller. This pod does not get provider.existingSecret.
+{{ include "ate-ci-runner.serveWorkload" $args }}
+{{- range $template := list "serveServices" "serveServiceMonitor" }}
+{{- with include (printf "ate-ci-runner.%s" $template) $args | trim }}
+---
+{{ . }}
+{{- end }}
+{{- end }}
+{{- end }}

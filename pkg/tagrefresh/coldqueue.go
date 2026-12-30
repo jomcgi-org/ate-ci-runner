@@ -99,10 +99,13 @@ func (r *Reconciler) countActiveRunners(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// isRunnerActor matches RunnerActorPrefix. Maintenance actors do not count, unless the
+// isRunnerActor matches RunnerActorPrefix without ExcludeActorPrefix. Maintenance actors do not count, unless the
 // runner prefix is the more specific of two overlapping prefixes.
 func (r *Reconciler) isRunnerActor(name string) bool {
 	if !strings.HasPrefix(name, r.cfg.RunnerActorPrefix) {
+		return false
+	}
+	if r.cfg.ExcludeActorPrefix != "" && strings.HasPrefix(name, r.cfg.ExcludeActorPrefix) {
 		return false
 	}
 	return len(r.cfg.RunnerActorPrefix) >= len(r.cfg.MaintActorPrefix) ||

@@ -8,7 +8,8 @@
 #   - ate_ci_runner_worker_pool_demand{pool_namespace, pool, source="actors|pending"}
 #   - ate_ci_runner_worker_pool_spare{pool_namespace, pool}
 #
-# Option A (single release per WorkerPool): sums per-controller worker demand + spare.
+# Option A (single release per WorkerPool, without remote.enabled): sums per-controller worker demand
+# + spare. The remote pod of remote.enabled is a second controller, so use Option B with it.
 # `resources.namespaced: false` lets an HPA in the WorkerPool namespace query controller
 # metrics scraped from another namespace (such as ate-system) using explicit pool selectors.
 externalRules:
@@ -29,7 +30,7 @@ externalRules:
         )
       )
 
-# Option B (multiple repos/orgs sharing ONE WorkerPool): compute exact packed workers
+# Option B (multiple repos/orgs sharing ONE WorkerPool, or remote.enabled): compute exact packed workers
 # from total actors across all releases (replace `2` with your runnersPerWorker).
 # Grouping by (atespace, scale_set) counts each release once. The external actors of a release are
 # tagRefresh maintenance and golden-snapshot actors, which also occupy worker slots, and the actors
