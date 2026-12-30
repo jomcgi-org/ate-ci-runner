@@ -27,7 +27,7 @@ Point `tagRefresh` at a protected branch.
 
 1. **Operator-controlled warm hook:** `POST /warm` runs only the `--warm-cmd` set when the `ActorTemplate` was created, or `--warmup-cmd` if none is set. It validates `revision` and rejects reserved `env` keys. HTTP callers cannot supply a command.
 2. **One-way taint guard:** after `POST /dispatch` starts a runner or `POST /exec` receives a command, `POST /warm` returns `409` until the actor ends. Restore verification rejects a staging tag whose actor reports `runner_started: true` or `exec_used: true`. `tagRefresh.skipVerify: true` skips this check.
-3. **Separate maintenance egress:** use `tagRefresh.egress` and `tagRefresh.extraEnv` for trusted warmups. Use `egress` and `runners.extraEnv` for PR runners. Allow writable caches only in the maintenance policy.
+3. **Separate maintenance egress:** `tagRefresh.egress` and `tagRefresh.extraEnv` apply to warmup actors, while `egress` and `runners.extraEnv` apply to runners. Share a writable cache across both on trusted repos, or restrict untrusted PRs to read-only cache access and keep writes in `tagRefresh.egress`.
 4. **No tags from failures:** if a warmup fails, the maintenance actor is deleted without a `SuspendActor` or `CreateTag` call.
 5. **No pruning of active tags:** pruning lists all actors first and keeps every tag that an actor references.
 
@@ -64,7 +64,7 @@ With `provider.type: remote`, a client can run any command in a sandbox. The san
 - **Authentication:** uses the webhook provider's authentication (Bearer or v1 HMAC) and fails closed without a Secret. `ate-ci-runner exec` sends the Bearer token, so terminate TLS in front of the API unless you trust the network. Each client with the token can use, read and delete every session.
 - **`allowUnauthenticated: true`:** network access becomes the only control. With `networkPolicy.mode` set, the chart opens the port only to clients in `networkPolicy.remoteIngress`. Set `host: 127.0.0.1` to allow only `kubectl port-forward`.
 - **Browsers:** a request with an `Origin` header or a cross-site `Sec-Fetch-Site` header gets `403`, so a web page cannot use a port-forward.
-- **Egress:** use the PR runner read-only egress policy. `egress` applies to all sessions, so do not add writable caches or credentials for a single client.
+- **Egress:** `egress` applies to every session in the release, so avoid adding single-user credentials or broader cache write access than all session callers should share.
 - **Isolation:** sessions never become snapshots, and CI jobs never run inside them. Commands in the same session share a sandbox.
 - **Uploads:** they are size-limited. The agent writes only below the workspace, never through a symlink, and never into `.git`.
 
