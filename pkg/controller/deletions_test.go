@@ -196,8 +196,10 @@ func TestReapCapsDeletePhaseUnderProductionDeadline(t *testing.T) {
 		if got := time.Since(start); got != reapDeletesTimeout {
 			t.Errorf("sweep took %v, want %v (capped delete phase)", got, reapDeletesTimeout)
 		}
-		if got := calls.Load(); got != 2*maxConcurrentDeletes {
-			t.Errorf("delete attempts = %d, want %d (2 full batches)", got, 2*maxConcurrentDeletes)
+		// At t=reapDeletesTimeout the batch-2 per-call timer and batch cap fire at the same
+		// instant, so a few extra goroutines may enter before ctx cancels, but never all 64.
+		if got := calls.Load(); got < 2*maxConcurrentDeletes || got >= 64 {
+			t.Errorf("delete attempts = %d, want in [%d, 64)", got, 2*maxConcurrentDeletes)
 		}
 		if sweepCtx.Err() != nil {
 			t.Errorf("sweepCtx expired: %v", sweepCtx.Err())
