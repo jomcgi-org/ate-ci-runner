@@ -184,6 +184,37 @@ func TestDuplicateAndUnusableOutputs(t *testing.T) {
 	if _, _, err := resolve(t, selection{}, completed("//a", binFile("a", casURI(1))+","+exec)); err == nil || !strings.Contains(err.Error(), "two outputs") {
 		t.Errorf("two configurations: %v", err)
 	}
+	// Two configurations without digests also conflict.
+	execLocal := `{"name":"a","uri":"file:///ws/bazel-out/k8-opt/bin/a","pathPrefix":["bazel-out","k8-opt","bin"]}`
+	if _, _, err := resolve(t, selection{}, completed("//a", local+","+execLocal)); err == nil || !strings.Contains(err.Error(), "two outputs") {
+		t.Errorf("two local configurations: %v", err)
+	}
+
+	// OutputGroup.inlineFiles is included.
+	inlineCompleted := `{"id":{"targetCompleted":{"label":"//inline:t"}},"completed":{"outputGroup":[{"name":"default","inlineFiles":[` + binFile("inlined", casURI(1)) + `]}]}}`
+	if got, _, err := resolve(t, selection{}, inlineCompleted); err != nil || !slices.Equal(got, []string{"bazel-bin/inlined"}) {
+		t.Errorf("inlineFiles: got %q (%v)", got, err)
+	}
+
+	// Empty file:// output with ProtoJSON-omitted zero length preserves the empty SHA-256 digest.
+	emptyFile := `{"name":"empty","uri":"file:///ws/bazel-bin/empty","digest":"` + emptySHA256 + `","pathPrefix":["bazel-out","k8-fastbuild","bin"]}`
+	b, err := parseBEP(strings.NewReader(completed("//empty:t", emptyFile) + "\n" + lastEvent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	arts, _, err := b.artifacts(selection{remoteWorkspace: "/ws"})
+	if err != nil || len(arts) != 1 || arts[0].digest == nil || arts[0].digest.size != 0 || arts[0].digest.sha256 != emptySHA256 {
+		t.Errorf("empty file:// digest: got %+v (%v)", arts, err)
+	}
+	// Malformed digest or length on file:// is rejected instead of silently dropped.
+	badDigest := `{"name":"bad","uri":"file:///ws/bazel-bin/bad","digest":"not-a-hash","pathPrefix":["bazel-out","k8-fastbuild","bin"]}`
+	if _, _, err := resolve(t, selection{}, completed("//bad:t", badDigest)); err == nil {
+		t.Errorf("malformed digest succeeded")
+	}
+	badLength := `{"name":"bad","uri":"file:///ws/bazel-bin/bad","digest":"` + hashA + `","length":"-5","pathPrefix":["bazel-out","k8-fastbuild","bin"]}`
+	if _, _, err := resolve(t, selection{}, completed("//bad:t", badLength)); err == nil {
+		t.Errorf("malformed length succeeded")
+	}
 
 	got, warnings, err := resolve(t, selection{}, completed("//a", `{"name":"link","symlinkTargetPath":"/etc"}`))
 	if err != nil || len(got) > 0 || len(warnings) != 1 {

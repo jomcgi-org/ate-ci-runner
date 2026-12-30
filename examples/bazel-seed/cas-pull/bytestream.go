@@ -213,7 +213,7 @@ func (c *casClient) dial(e endpoint) (*grpc.ClientConn, error) {
 
 // resourceName returns the name of the blob for ByteStream.Read, and whether its data is compressed.
 func (c *casClient) resourceName(b blob) (string, bool) {
-	instance := b.instance
+	instance := strings.Trim(b.instance, "/")
 	if c.instance != nil {
 		instance = strings.Trim(*c.instance, "/")
 	}

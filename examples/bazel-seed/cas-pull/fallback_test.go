@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -55,28 +54,26 @@ func TestFallbackForFileURIs(t *testing.T) {
 	out := t.TempDir()
 	args := []string{"--bep", bep, "--out-dir", out, "--cas", "grpc://" + cas.addr, "--ate-bin", bin}
 	mustPull(t, args...)
-	call := func(flags, remote string) string {
-		return "from-env|pull " + flags + "-- " + remote + " " + filepath.Join(out, remote)
+	checkCalls := func(got []string, wantFlags string, remotes ...string) {
+		t.Helper()
+		if len(got) != len(remotes) {
+			t.Fatalf("calls (%d):\n%s\nwant %d", len(got), strings.Join(got, "\n"), len(remotes))
+		}
+		for i, remote := range remotes {
+			prefix := "from-env|pull " + wantFlags + "-- " + remote + " " + filepath.Join(filepath.Dir(filepath.Join(out, remote)), ".cas-pull-stage-")
+			if !strings.HasPrefix(got[i], prefix) || !strings.HasSuffix(got[i], "/file") {
+				t.Errorf("call[%d] = %q, want prefix %q and suffix \"/file\"", i, got[i], prefix)
+			}
+		}
 	}
-	want := []string{
-		call("", "bazel-bin/app/app"),
-		call("", "bazel-bin/app/known"),
-		call("", "-token-cmd=evil"),
-		call("", "bazel-testlogs/app/test/test.log"),
-	}
-	if got := calls(); !slices.Equal(got, want) {
-		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
+	checkCalls(calls(), "", "bazel-bin/app/app", "bazel-bin/app/known", "-token-cmd=evil", "bazel-testlogs/app/test/test.log")
 	wantFile(t, filepath.Join(out, "bazel-bin/app/app"), "local", 0o755)
 	wantFile(t, filepath.Join(out, "bazel-testlogs/app/test/test.log"), "local", 0o755)
 	wantFile(t, filepath.Join(out, "bazel-bin/app/remote"), "remote", 0o644)
 
 	// The flags are passed on. A file with a digest in the BEP is not pulled again.
 	mustPull(t, append(args, "--session=s1", "--server=http://ate", "--token-file=/token", "--quiet", "--no-tests")...)
-	want = []string{call("--session=s1 --server=http://ate --token-file=/token --quiet ", "bazel-bin/app/app")}
-	if got := calls(); !slices.Equal(got, want) {
-		t.Errorf("calls %q, want %q", got, want)
-	}
+	checkCalls(calls(), "--session=s1 --server=http://ate --token-file=/token --quiet ", "bazel-bin/app/app")
 
 	cas.traffic()
 	out = t.TempDir()
@@ -193,4 +190,48 @@ func TestSourceFilesAreKept(t *testing.T) {
 		t.Errorf("output: %s", stderr)
 	}
 	wantFile(t, file, "edited", 0o644)
+}
+
+func TestFallbackStagingPreservesExistingFileAndFiltersOutput(t *testing.T) {
+	out := t.TempDir()
+	dest := filepath.Join(out, "bazel-bin/app")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dest, []byte("previous-good"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub pull writes mismatched content and emits a secret + control char to stderr.
+	stub := filepath.Join(t.TempDir(), "fake-ate")
+	script := "#!/bin/sh\nprintf 'child saw secret-hdr-val\\033[31m\\n' >&2\nfor last; do :; done\nprintf 'wrong-bytes' > \"$last\"\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bep := writeBEP(t, completed("//a", fmt.Sprintf(
+		`{"name":"app","uri":"file:///ws/bazel-bin/app","digest":%q,"length":"4","pathPrefix":["bazel-out","k8-fastbuild","bin"]}`,
+		hashA,
+	)))
+	code, stderr := casPull(t, "--bep", bep, "--out-dir", out, "--cas", "grpc://127.0.0.1:1", "--header", "authorization=Bearer secret-hdr-val", "--ate-bin", stub)
+	if code != exitFailure || !strings.Contains(stderr, "does not match the digest") {
+		t.Fatalf("code=%d stderr=%s", code, stderr)
+	}
+	if strings.Contains(stderr, "secret-hdr-val") || strings.Contains(stderr, "\x1b") {
+		t.Errorf("child output leaked secret or control char: %q", stderr)
+	}
+	// Pre-existing good output stays intact and no staging dir remains.
+	wantFile(t, dest, "previous-good", 0o755)
+	if entries, err := os.ReadDir(filepath.Dir(dest)); err != nil || len(entries) != 1 {
+		t.Errorf("leftover entries in destination dir: %v (%v)", entries, err)
+	}
+
+	// Stub pull writing a directory instead of a single file is rejected without touching dest.
+	dirStub := filepath.Join(t.TempDir(), "fake-ate-dir")
+	dirScript := "#!/bin/sh\nfor last; do :; done\nmkdir -p \"$last\"\nprintf 'x' > \"$last/extra\"\n"
+	if err := os.WriteFile(dirStub, []byte(dirScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bepNoDigest := writeBEP(t, completed("//a", `{"name":"app","uri":"file:///ws/bazel-bin/app","pathPrefix":["bazel-out","k8-fastbuild","bin"]}`))
+	wantFailure(t, exitFailure, "non-regular file", "--bep", bepNoDigest, "--out-dir", out, "--ate-bin", dirStub)
+	wantFile(t, dest, "previous-good", 0o755)
 }

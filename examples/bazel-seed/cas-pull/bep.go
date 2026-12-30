@@ -19,6 +19,8 @@ import (
 // change it.
 var maxFiles = 100_000
 
+const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
 // digest identifies the content of a file.
 type digest struct {
 	sha256 string // lowercase hex
@@ -77,10 +79,12 @@ func parseBytestream(uri string) (blob, error) {
 
 // artifact is one output of the build and where it goes on this machine.
 type artifact struct {
-	name   string  // clean and relative to --out-dir
-	remote string  // the path of the same file in the remote workspace
-	blob   *blob   // nil for a file that exists only in the sandbox
-	digest *digest // nil if the BEP does not have it
+	name     string  // clean and relative to --out-dir
+	remote   string  // the path of the same file in the remote workspace
+	execPath string  // clean execroot path before mapping bazel-out/<cfg>/bin -> bazel-bin
+	uri      string  // original BEP URI for conflict detection when a digest is absent
+	blob     *blob   // nil for a file that exists only in the sandbox
+	digest   *digest // nil if the BEP does not have it
 }
 
 // The JSON form of build_event_stream.proto, with only the fields that matter here.
@@ -102,8 +106,9 @@ type (
 	}
 	bepCompleted struct {
 		OutputGroup []struct {
-			Name     string     `json:"name"`
-			FileSets []bepSetID `json:"fileSets"`
+			Name        string     `json:"name"`
+			FileSets    []bepSetID `json:"fileSets"`
+			InlineFiles []bepFile  `json:"inlineFiles"`
 		} `json:"outputGroup"`
 		ImportantOutput []bepFile `json:"importantOutput"`
 	}
@@ -269,6 +274,9 @@ func (b *bep) artifacts(sel selection) ([]artifact, []string, error) {
 		for _, group := range target.OutputGroup {
 			if group.Name != "default" && !slices.Contains(sel.groups, group.Name) {
 				continue
+			}
+			if err := c.addAll(group.InlineFiles); err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", target.label, err)
 			}
 			if err := c.addSets(group.FileSets); err != nil {
 				return nil, nil, fmt.Errorf("%s: %w", target.label, err)
@@ -462,12 +470,13 @@ func (c *collector) add(f bepFile, name string) error {
 		return fmt.Errorf("invalid output: %w", err)
 	}
 	name = path.Clean(name)
+	execPath := name
 	if strings.HasPrefix(name, "bazel-out/") {
 		if p, ok := conveniencePath(name); ok {
 			name = p
 		}
 	}
-	a := artifact{name: name, remote: name}
+	a := artifact{name: name, remote: name, execPath: execPath, uri: f.URI}
 	switch {
 	case strings.HasPrefix(f.URI, "bytestream://"):
 		b, err := parseBytestream(f.URI)
@@ -480,8 +489,10 @@ func (c *collector) add(f bepFile, name string) error {
 		if a.remote, err = c.remotePath(f.URI, name); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
-		if d, err := parseDigest(f.Digest, f.Length.String()); err == nil {
-			a.digest = &d
+		if d, err := parseBEPDigest(f.Digest, f.Length.String()); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		} else if d != nil {
+			a.digest = d
 		}
 	case f.URI == "":
 		what := "no URI"
@@ -496,7 +507,16 @@ func (c *collector) add(f bepFile, name string) error {
 
 	if i, ok := c.byName[name]; ok {
 		old := &c.artifacts[i]
-		if old.digest != nil && a.digest != nil && *old.digest != *a.digest {
+		conflict := false
+		switch {
+		case old.digest != nil && a.digest != nil:
+			conflict = *old.digest != *a.digest
+		case old.execPath != a.execPath:
+			conflict = true
+		case old.blob == nil && a.blob == nil && old.uri != a.uri:
+			conflict = true
+		}
+		if conflict {
 			return fmt.Errorf("two outputs with different content map to %s, for example from two configurations (choose one with --target)", name)
 		}
 		if old.blob == nil && a.blob != nil {
@@ -510,6 +530,36 @@ func (c *collector) add(f bepFile, name string) error {
 	c.byName[name] = len(c.artifacts)
 	c.artifacts = append(c.artifacts, a)
 	return nil
+}
+
+// parseBEPDigest validates optional digest and length metadata on a file:// BEP entry. ProtoJSON
+// omits zero-valued int64 fields, so an empty file carries the empty SHA-256 digest with no length.
+func parseBEPDigest(hash, size string) (*digest, error) {
+	if hash == "" && size == "" {
+		return nil, nil
+	}
+	if hash == "" {
+		if _, err := strconv.ParseInt(size, 10, 64); err != nil || strings.Trim(size, "0123456789") != "" {
+			return nil, fmt.Errorf("invalid size %q", size)
+		}
+		return nil, nil
+	}
+	if size == "" {
+		if strings.EqualFold(hash, emptySHA256) {
+			d := digest{sha256: emptySHA256, size: 0}
+			return &d, nil
+		}
+		// Reject malformed hashes; valid non-empty hashes without length cannot be size-checked.
+		if _, err := parseDigest(hash, "0"); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	d, err := parseDigest(hash, size)
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
 }
 
 // remotePath returns the path that `ate-ci-runner pull` can read for a file URI. The file itself is in the

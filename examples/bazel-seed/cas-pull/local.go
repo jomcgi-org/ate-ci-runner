@@ -154,6 +154,18 @@ func (t *localTree) createTemp(dir string) (*os.File, string, error) {
 	}
 }
 
+// createStageDir creates a private directory next to the destination for staging a fallback pull
+// before digest verification and atomic rename.
+func (t *localTree) createStageDir(dir string) (string, error) {
+	for try := 0; ; try++ {
+		name := path.Join(dir, fmt.Sprintf(".cas-pull-stage-%d-%d", os.Getpid(), time.Now().UnixNano()))
+		err := t.root.Mkdir(name, 0o700)
+		if err == nil || !errors.Is(err, fs.ErrExist) || try == 10 {
+			return name, err
+		}
+	}
+}
+
 // mode returns the permissions for a file. Neither the BEP nor a CAS has them, so the content decides.
 func (t *localTree) mode(f io.ReaderAt) (fs.FileMode, error) {
 	head := make([]byte, 8)

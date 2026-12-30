@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -199,6 +200,16 @@ func (l *logger) statusf(format string, args ...any) {
 	}
 }
 
+// logLines writes child process output line by line through the same redaction and control-character filter.
+func (l *logger) logLines(raw []byte) {
+	for _, line := range strings.Split(strings.TrimRight(string(raw), "\r\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		l.print(l.redact.Replace(line))
+	}
+}
+
 type puller struct {
 	options
 	log  *logger
@@ -340,7 +351,9 @@ func (p *puller) skip(a artifact) (bool, error) {
 	return false, nil
 }
 
-// pullFile copies an output that is not in the CAS out of the sandbox.
+// pullFile copies an output that is not in the CAS out of the sandbox. It pulls into a private
+// staging directory next to the target, verifies that one regular file with the expected digest was
+// written, and renames it atomically so a failure never removes an earlier valid file.
 func (p *puller) pullFile(ctx context.Context, a artifact) error {
 	if skip, err := p.skip(a); skip || err != nil {
 		return err
@@ -351,6 +364,16 @@ func (p *puller) pullFile(ctx context.Context, a artifact) error {
 	if a.blob != nil {
 		p.log.statusf("%s is not in the CAS", a.name)
 	}
+	stageRel, err := p.tree.createStageDir(path.Dir(a.name))
+	if err != nil {
+		return err
+	}
+	stageAbs := filepath.Join(p.outDir, filepath.FromSlash(stageRel))
+	defer os.RemoveAll(stageAbs)
+
+	stageFileRel := path.Join(stageRel, "file")
+	stageFileAbs := filepath.Join(stageAbs, "file")
+
 	args := []string{"pull"}
 	if p.session != "" {
 		args = append(args, "--session="+p.session)
@@ -365,28 +388,49 @@ func (p *puller) pullFile(ctx context.Context, a artifact) error {
 		args = append(args, "--quiet")
 	}
 	// Without "--", a path in the BEP file could be a flag, such as --token-cmd.
-	args = append(args, "--", a.remote, filepath.Join(p.outDir, filepath.FromSlash(a.name)))
+	args = append(args, "--", a.remote, stageFileAbs)
+	var childOut bytes.Buffer
 	cmd := exec.CommandContext(ctx, p.ateBin, args...)
-	cmd.Stdout, cmd.Stderr = p.log.w, p.log.w
+	cmd.Stdout, cmd.Stderr = &childOut, &childOut
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 10 * time.Second
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s pull %s: %w", p.ateBin, a.remote, err)
+	runErr := cmd.Run()
+	if childOut.Len() > 0 {
+		p.log.logLines(childOut.Bytes())
+	}
+	if runErr != nil {
+		return fmt.Errorf("%s pull %s: %w", p.ateBin, a.remote, runErr)
 	}
 
-	if exists, err := p.tree.exists(a.name); err != nil {
+	entries, err := os.ReadDir(stageAbs)
+	if err != nil {
 		return err
-	} else if !exists {
+	}
+	if len(entries) == 0 {
 		return fmt.Errorf("%s pull did not write %s", p.ateBin, a.name)
 	}
-	if a.digest != nil && !p.tree.matches(a.name, *a.digest) {
-		_ = p.tree.root.Remove(a.name)
+	if len(entries) != 1 || entries[0].Name() != "file" {
+		return fmt.Errorf("%s pull %s did not write a single file", p.ateBin, a.remote)
+	}
+	info, err := p.tree.root.Lstat(stageFileRel)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s pull %s wrote a non-regular file", p.ateBin, a.remote)
+	}
+	if a.digest != nil && !p.tree.matches(stageFileRel, *a.digest) {
 		return fmt.Errorf("%s: the file in the sandbox does not match the digest in the BEP file (did another build run since?)", a.name)
 	}
-	p.pulled.Add(1)
 	if p.executable {
-		return p.tree.ensureExecutable(a.name)
+		if err := p.tree.ensureExecutable(stageFileRel); err != nil {
+			return err
+		}
 	}
+	if err := p.tree.root.Rename(stageFileRel, a.name); err != nil {
+		return err
+	}
+	p.pulled.Add(1)
 	return nil // pull keeps the permissions
 }
 

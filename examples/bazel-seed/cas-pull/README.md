@@ -42,7 +42,7 @@ exit "${code}"
 - **`.gitignore`:** add `/.bep.json` and `/bazel-*`, without a slash at the end. Otherwise, `exec` sends the pulled files to the sandbox as local changes.
 - **Local Bazel:** if Bazel also runs in the same checkout, `bazel-bin` is a symlink, and `cas-pull` refuses to write through it. Set `--out-dir` to another directory.
 
-A second run transfers nothing for the files that did not change: `cas-pull` compares their size and SHA-256 digest with the BEP file first.
+A second run transfers nothing for unchanged files that have a digest in the BEP file: `cas-pull` compares their size and SHA-256 digest first.
 
 ## What it pulls
 
@@ -54,7 +54,7 @@ A second run transfers nothing for the files that did not change: `cas-pull` com
 
 The defaults are the `default` output group of all completed targets, and all test outputs. If two configurations build the same path with different content, `cas-pull` fails. Choose one target with `--target`.
 
-The BEP file has no permissions. ELF and Mach-O files and scripts with `#!` get `0755`, all other files `0644`.
+The BEP file has no permissions. Files downloaded from the CAS get `0755` if they are ELF, Mach-O, or `#!` scripts, and `0644` otherwise (unchanged skipped executables gain execute bits if missing). Files copied by the `ate-ci-runner pull` fallback keep their remote permissions.
 
 ## Flags
 
@@ -73,7 +73,7 @@ The BEP file has no permissions. ELF and Mach-O files and scripts with `#!` get 
 | `--concurrency` | Parallel downloads (default `4`). |
 | `--timeout` | Limit for the whole run (default `15m`). |
 | `--quiet` | Only warnings and errors. |
-| `--executable` | `0755` for every file. |
+| `--executable` | Ensure executable bits (`+x`) on every pulled or skipped generated file (`0755` for CAS downloads). |
 | `--no-fallback` | Fail if an output is not in the CAS. |
 | `--ate-bin` | The `ate-ci-runner` executable for the fallback (default `ate-ci-runner`). |
 | `--session`, `--server`, `--token-file` | Passed to `ate-ci-runner pull`. It also reads the `ATE_REMOTE_*` variables. |
