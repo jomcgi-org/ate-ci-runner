@@ -74,10 +74,13 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // Handler returns the HTTP API.
 func (c *Controller) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/sessions", c.control(c.handleList))
-	mux.HandleFunc("GET /v1/sessions/{id}", c.control(c.handleGet))
-	mux.HandleFunc("DELETE /v1/sessions/{id}", c.control(c.handleDelete))
+	mux.HandleFunc("GET /v1/sessions", c.control(true, c.handleList))
+	mux.HandleFunc("GET /v1/sessions/{id}", c.control(true, c.handleGet))
+	mux.HandleFunc("DELETE /v1/sessions/{id}", c.control(true, c.handleDelete))
 	mux.HandleFunc("POST /v1/sessions/{id}/exec", c.handleExec)
+	// Like exec, the files of a workspace are only for its owner, not for an admin.
+	mux.HandleFunc("GET /v1/sessions/{id}/files", c.control(false, c.handleFiles))
+	mux.HandleFunc("GET /v1/sessions/{id}/files/list", c.control(false, c.handleFileList))
 	return rejectBrowsers(c.track(mux))
 }
 
@@ -170,9 +173,9 @@ func (c *Controller) requestedOwner(w http.ResponseWriter, r *http.Request, call
 	return "", false
 }
 
-// control wraps the small endpoints with authentication, the session ID check, and the check of
-// the requested owner.
-func (c *Controller) control(next func(w http.ResponseWriter, r *http.Request, caller principal, owner string)) http.HandlerFunc {
+// control wraps the endpoints without a large body with authentication, the session ID check, and the
+// check of the requested owner. With adminAccess, an admin may name another owner.
+func (c *Controller) control(adminAccess bool, next func(w http.ResponseWriter, r *http.Request, caller principal, owner string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := c.identify(w, r)
 		if !ok {
@@ -190,7 +193,7 @@ func (c *Controller) control(next func(w http.ResponseWriter, r *http.Request, c
 			writeError(w, http.StatusBadRequest, "invalid session id")
 			return
 		}
-		if owner, ok := c.requestedOwner(w, r, caller, true); ok {
+		if owner, ok := c.requestedOwner(w, r, caller, adminAccess); ok {
 			next(w, r, caller, owner)
 		}
 	}
@@ -434,13 +437,18 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 		}
 		// The agent refused the request itself, so the actor is still good. Otherwise the actor
 		// is deleted, which also stops a command that it did start.
-		c.release(ctx, s, code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge)
+		c.release(ctx, s, code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge || isFileReadBusy(err))
 		return failed(err)
 	}
+	c.mu.Lock()
+	s.lastExecID = execID
 	if req.Meta.BaseSHA != "" {
-		c.mu.Lock()
 		s.baseSHA = req.Meta.BaseSHA
-		c.mu.Unlock()
+	}
+	c.mu.Unlock()
+	finished := func(frame execapi.Frame) execapi.Frame {
+		frame.ExecID = execID
+		return frame
 	}
 
 	last, err := c.follow(ctx, s.actor, execID, out)
@@ -452,7 +460,7 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 			c.logger.Warn("cancel exec failed; deleting session", slog.String("session", s.id), ownerAttr(s.owner), slog.String("error", cancelErr.Error()))
 		}
 		c.release(ctx, s, cancelErr == nil)
-		return resultCancelled, exitFrame(execapi.ExitInfra, 0, "cancelled")
+		return resultCancelled, finished(exitFrame(execapi.ExitInfra, 0, "cancelled"))
 	}
 	if err != nil {
 		c.release(ctx, s, false)
@@ -466,24 +474,55 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 	case last.ExitCode != 0:
 		result = resultFailed
 	}
-	return result, exitFrame(last.ExitCode, last.DurationMS, last.Error)
+	return result, finished(exitFrame(last.ExitCode, last.DurationMS, last.Error))
 }
 
 func exitFrame(code int, durationMS int64, errMsg string) execapi.Frame {
 	return execapi.Frame{Type: execapi.FrameExit, Code: &code, DurationMS: durationMS, Error: errMsg}
 }
 
-// startExec uploads the request. It ignores a disconnected client: without the exec ID there is
-// no way to cancel a command that the agent already started.
+// isFileReadBusy reports whether the agent explicitly refused to start a command because a file
+// read is still active in the actor.
+func isFileReadBusy(err error) bool {
+	var refused *substrate.HTTPStatusError
+	return errors.As(err, &refused) && refused.FromAgent &&
+		refused.StatusCode == http.StatusConflict && refused.Message == execapi.FileReadBusyMessage
+}
+
+// startExec uploads the request. Each single attempt ignores a disconnected client (without the
+// exec ID there is no way to cancel a command that the agent already started), but confirmed
+// file-read busy refusals stop retrying as soon as the caller disconnects.
 func (c *Controller) startExec(ctx context.Context, actor string, req execapi.Request) (string, error) {
+	busyWindow := c.cfg.agentBusyTimeout
+	if busyWindow <= 0 {
+		busyWindow = 5 * time.Second
+	}
+	for busyUntil := time.Now().Add(busyWindow); ; {
+		attemptCtx, cancel := c.detach(ctx, startExecTimeout)
+		execID, err := c.startExecOnce(attemptCtx, actor, req)
+		cancel()
+		// The agent did not start the command, so it is safe to repeat the request unless the
+		// caller already disconnected.
+		if !isFileReadBusy(err) || ctx.Err() != nil || time.Now().After(busyUntil) {
+			return execID, err
+		}
+		select {
+		case <-ctx.Done():
+			return execID, err
+		case <-c.stopping.Done():
+			return execID, err
+		case <-time.After(minPollRetryWait):
+		}
+	}
+}
+
+func (c *Controller) startExecOnce(ctx context.Context, actor string, req execapi.Request) (string, error) {
 	req.Meta.ForceFresh = false
 	body, err := execapi.NewBody(req.Meta, req.BundlePath, req.DirtyPath)
 	if err != nil {
 		return "", err
 	}
 	defer body.Close()
-	ctx, cancel := c.detach(ctx, startExecTimeout)
-	defer cancel()
 	return c.rt.StartExec(ctx, actor, body.ContentType, body)
 }
 

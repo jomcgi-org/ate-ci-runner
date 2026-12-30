@@ -5,7 +5,7 @@
 Ephemeral CI runners usually throw away the expensive part of every build: cold workspaces, cold dependency caches, cold build daemons, and unmigrated databases. `ate-ci-runner` warms your repository once on `main` inside an [Agent Substrate](https://ate.dev) gVisor sandbox, checkpoints its filesystem and process memory, and forks isolated copies on demand:
 
 - **Warm ephemeral CI:** every job starts from a snapshot that already holds compiled caches, a hot Bazel server, or a running database, runs only the PR delta, and deletes the sandbox on exit.
-- **Hot remote execution:** developers and coding agents run `ate-ci-runner exec -- <cmd>` from a local git worktree in a sticky sandbox forked from the exact same CI snapshot, keeping build outputs and daemons alive across commands.
+- **Hot remote execution:** developers and coding agents run `ate-ci-runner exec -- <cmd>` from a local git worktree in a sticky sandbox forked from the exact same CI snapshot, keeping build outputs and daemons alive across commands. `exec --output` and `pull` [copy files back](docs/providers.md#copy-files-back).
 
 Originally built for a 14 GiB Bazel monorepo (replacing a ~29-minute cold warmup with an 11 to 18s spawn, or ~0s wait from a standby pool), it works with any stack you can warm from a shell script: Bazel, Cargo, pnpm, Go, or live databases.
 

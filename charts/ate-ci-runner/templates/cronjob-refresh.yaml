@@ -13,6 +13,17 @@
 {{- if and .Values.seedRefresh.warmGitSync (hasKey .Values.seedRefresh.containerEnv "AGENT_WARM_GIT_SYNC") }}
 {{- fail "set only one of seedRefresh.warmGitSync or seedRefresh.containerEnv.AGENT_WARM_GIT_SYNC" }}
 {{- end }}
+{{- if not (kindIs "slice" .Values.seedRefresh.allowFileRoots) }}
+{{- fail "seedRefresh.allowFileRoots must be a list of absolute paths" }}
+{{- end }}
+{{- range $root := .Values.seedRefresh.allowFileRoots }}
+{{- if not (and (kindIs "string" $root) (hasPrefix "/" (toString $root)) (eq (clean (toString $root)) (toString $root)) (ne (toString $root) "/")) }}
+{{- fail (printf "seedRefresh.allowFileRoots: %v must be an absolute and clean path other than \"/\"" $root) }}
+{{- end }}
+{{- end }}
+{{- if and .Values.seedRefresh.allowFileRoots (hasKey .Values.seedRefresh.containerEnv "AGENT_ALLOW_FILE_ROOTS") }}
+{{- fail "set only one of seedRefresh.allowFileRoots or seedRefresh.containerEnv.AGENT_ALLOW_FILE_ROOTS" }}
+{{- end }}
 {{- if and .Values.seedRefresh.image .Values.seedRefresh.imageRepo }}
 {{- fail "set only one of seedRefresh.image or seedRefresh.imageRepo" }}
 {{- end }}
@@ -153,6 +164,9 @@ spec:
                 {{- end }}
                 {{- if .Values.seedRefresh.warmGitSync }}
                 - --env=AGENT_WARM_GIT_SYNC=true
+                {{- end }}
+                {{- with .Values.seedRefresh.allowFileRoots }}
+                - {{ printf "--env=AGENT_ALLOW_FILE_ROOTS=%s" (toJson .) | quote }}
                 {{- end }}
                 {{- range $k := keys $durableDirs | sortAlpha }}
                 - {{ printf "--durable-dir=%s=%s" $k (index $durableDirs $k) | quote }}

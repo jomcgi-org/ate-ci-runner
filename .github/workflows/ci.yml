@@ -340,7 +340,7 @@ jobs:
 
           # Everything is off by default.
           render > /tmp/off.yaml
-          for s in --image-volume= AGENT_WARM_ENV AGENT_SANITIZE_ENV AGENT_WARM_CMD AGENT_WARM_GIT skip-when-busy --rebase- --trigger- refresh-trigger k8s-api-token 'kind: StatefulSet'; do
+          for s in --image-volume= AGENT_WARM_ENV AGENT_SANITIZE_ENV AGENT_WARM_CMD AGENT_WARM_GIT AGENT_ALLOW_FILE_ROOTS skip-when-busy --rebase- --trigger- refresh-trigger k8s-api-token 'kind: StatefulSet'; do
             lacks "$s" /tmp/off.yaml
           done
 
@@ -372,6 +372,16 @@ jobs:
             --set seedRefresh.warmCmd=a --set seedRefresh.containerEnv.AGENT_WARM_CMD=b
           expect_fail 'set only one of seedRefresh.warmGitSync' \
             --set seedRefresh.warmGitSync=true --set-string seedRefresh.containerEnv.AGENT_WARM_GIT_SYNC=false
+
+          render --set 'seedRefresh.allowFileRoots={/bazel-out,/data/out}' > /tmp/file-roots.yaml
+          has '"--env=AGENT_ALLOW_FILE_ROOTS=[\"/bazel-out\",\"/data/out\"]"' /tmp/file-roots.yaml
+          for root in / // bazel-out ./bazel-out /bazel-out/ /bazel-out/../etc 1; do
+            expect_fail 'must be an absolute and clean path' --set "seedRefresh.allowFileRoots={$root}"
+          done
+          expect_fail 'must be a list of absolute paths' --set seedRefresh.allowFileRoots.a=/bazel-out
+          expect_fail 'must be a list of absolute paths' --set seedRefresh.allowFileRoots=/bazel-out
+          expect_fail 'set only one of seedRefresh.allowFileRoots' --set 'seedRefresh.allowFileRoots={/bazel-out}' \
+            --set-string 'seedRefresh.containerEnv.AGENT_ALLOW_FILE_ROOTS=[]'
 
           render --set-string 'tagRefresh.rebaseSchedule=0 3 * * 0' > /tmp/rebase.yaml
           has '"--rebase-schedule=0 3 * * 0"' /tmp/rebase.yaml

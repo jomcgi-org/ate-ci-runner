@@ -194,6 +194,8 @@ type Frame struct {
 	Code       *int   `json:"code,omitempty"`
 	DurationMS int64  `json:"duration_ms,omitempty"`
 	Error      string `json:"error,omitempty"`
+	// ExecID is set on the exit frame of a command that the agent accepted. See QueryIfExec.
+	ExecID string `json:"exec_id,omitempty"`
 }
 
 // Body is a streaming multipart exec request of known size.

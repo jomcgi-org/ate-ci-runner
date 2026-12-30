@@ -49,13 +49,18 @@ type fakeRuntime struct {
 	pollErrs  []error
 	busyPods  map[string]struct{}
 	names     map[string]string // actor name -> short stable name
-	peak      int               // most actors that held a worker at the same time
+	files     map[string]fakeFile
+	listed    []string // if set, the answer to every ListFiles
+	fetches   []fetch
+	peak      int // most actors that held a worker at the same time
 
 	// Hooks, called without the lock. A non-nil error fails the call.
 	onCreate  func()
 	onSuspend func(ctx context.Context) error
+	onStart   func(ctx context.Context) error // before the agent accepts the command
 	onStarted func(ctx context.Context) error // after the agent accepted the command
 	onPoll    func(ctx context.Context, wait time.Duration) (substrate.ExecLogsResponse, error)
+	onFetch   func(ctx context.Context, f fetch) error
 }
 
 // hook returns a hook function that a test can change while the controller runs.
@@ -203,6 +208,11 @@ func (f *fakeRuntime) StartExec(ctx context.Context, name, contentType string, b
 	if err != nil {
 		return "", err
 	}
+	if fn := hook(f, func() func(context.Context) error { return f.onStart }); fn != nil {
+		if err := fn(ctx); err != nil {
+			return "", err
+		}
+	}
 	if err := f.accept(name, req.Meta); err != nil {
 		return "", err
 	}
@@ -211,7 +221,9 @@ func (f *fakeRuntime) StartExec(ctx context.Context, name, contentType string, b
 			return "", err
 		}
 	}
-	return "exec-1", nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return "exec-" + strconv.Itoa(len(f.starts)), nil
 }
 
 func (f *fakeRuntime) accept(name string, meta execapi.Meta) error {

@@ -53,6 +53,8 @@ func main() {
 	case "exec":
 		// The remote command owns stdout and the exit code.
 		os.Exit(runExec(os.Args[2:], os.Stdout, os.Stderr))
+	case "pull":
+		os.Exit(runPull(os.Args[2:], os.Stderr))
 	case "refresh":
 		err = runRefresh(os.Args[2:], logger)
 	case "refresh-tag":
@@ -93,6 +95,8 @@ Usage:
   ate-ci-runner serve            [flags]   Run the CI runner controller (github, webhook, or remote provider)
   ate-ci-runner exec             [flags] -- <command> [args...]
                                            Run a command with the local working tree on a warm remote session
+  ate-ci-runner pull             [flags] <remote-path> [local-path]
+                                           Copy files from the workspace of a remote session
   ate-ci-runner agent            [flags]   Run the in-sandbox golden-snapshot actor entrypoint
   ate-ci-runner seed-build       [flags]   Build and push a 3-layer warm seed OCI image (no Docker needed)
   ate-ci-runner refresh          [flags]   Reconcile a seed OCI tag to a blue/green golden ActorTemplate
@@ -500,10 +504,13 @@ func parseAgentConfig(args []string) (agent.Config, error) {
 			return cfg, fmt.Errorf("parse %s: %w", agent.WarmGitDepthEnvVar, err)
 		}
 	}
+	if cfg.AllowedFileRoots, err = agent.ParseFileRoots(os.Getenv(agent.AllowFileRootsEnvVar)); err != nil {
+		return cfg, fmt.Errorf("parse %s: %w", agent.AllowFileRootsEnvVar, err)
+	}
 	var warmEnvPairs envSliceFlag
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
-	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Listen address for /healthz, /dispatch, /warm, and /exec")
-	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for the warm commands and /exec")
+	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "Listen address for /healthz, /dispatch, /warm, /exec, and /files")
+	fs.StringVar(&cfg.WorkspaceDir, "workspace", cfg.WorkspaceDir, "Workspace directory for the warm commands, /exec, and /files")
 	fs.StringVar(&cfg.WarmupCmd, "warmup-cmd", os.Getenv("WARMUP_CMD"), "Optional shell command executed once before serving /healthz")
 	fs.StringVar(&cfg.WarmCmd, "warm-cmd", os.Getenv("AGENT_WARM_CMD"), "Optional shell command executed on POST /warm for incremental tag refreshes")
 	fs.BoolVar(&cfg.WarmGitSync, "warm-git-sync", cfg.WarmGitSync, "Check --workspace out at the requested revision before each POST /warm command, from REPO_URL or the existing origin remote; it removes untracked files that git does not ignore (default from "+agent.WarmGitSyncEnvVar+")")
@@ -517,6 +524,7 @@ func parseAgentConfig(args []string) (agent.Config, error) {
 	fs.Func("max-exec-body-mb", fmt.Sprintf("Maximum size of one POST /exec request in MiB; keep it at or above --remote-max-body-mb of the controller (default %d)", cfg.MaxExecBodyBytes>>20), func(v string) error {
 		return parseMiB(v, &cfg.MaxExecBodyBytes)
 	})
+	fs.Var((*envSliceFlag)(&cfg.AllowedFileRoots), "allow-file-root", "Absolute directory outside --workspace whose files GET /files may read through a symlink in the workspace, such as /bazel-out (repeatable; adds to the "+agent.AllowFileRootsEnvVar+" JSON array)")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
@@ -767,6 +775,9 @@ func runRefresh(args []string, logger *slog.Logger) error {
 	// Fail here rather than after the new template's agent never becomes ready.
 	if _, err := agent.ParseWarmEnv(envMap[agent.WarmEnvVar]); err != nil {
 		return fmt.Errorf("parse %s: %w", agent.WarmEnvVar, err)
+	}
+	if _, err := agent.ParseFileRoots(envMap[agent.AllowFileRootsEnvVar]); err != nil {
+		return fmt.Errorf("parse %s: %w", agent.AllowFileRootsEnvVar, err)
 	}
 	cfg.ContainerEnv = envMap
 	durableMap, err := parseEnvPairs(durablePairs)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -109,10 +110,11 @@ func (a *agentRuntime) DeleteRunner(_ context.Context, name, _ string) error {
 	return nil
 }
 
-func startRemote(t *testing.T, workspace string) (*agentRuntime, string) {
+// startRemote runs the API and one agent for all sessions. The files of fileRoots can be read through a symlink.
+func startRemote(t *testing.T, workspace string, fileRoots ...string) (*agentRuntime, string) {
 	t.Helper()
 	cfg := agent.DefaultConfig()
-	cfg.WorkspaceDir = workspace
+	cfg.WorkspaceDir, cfg.AllowedFileRoots = workspace, fileRoots
 	cfg.DefaultWorkDir = filepath.Join("/tmp", "ate-exec-test-work")
 	cfg.CombinedCABundle = filepath.Join(t.TempDir(), "ca.crt")
 	t.Cleanup(func() { _ = os.RemoveAll(cfg.DefaultWorkDir) })
@@ -388,6 +390,11 @@ func TestExecUsageErrors(t *testing.T) {
 		{[]string{server, "--header=User-Agent=x", "true"}, "cannot set User-Agent"},
 		{[]string{server, "--header=authorization=Bearer x", "true"}, "cannot set Authorization"},
 		{[]string{server, "--auth-header=X-Mesh-Authorization", "--header=x-mesh-authorization=x", "true"}, "cannot set X-Mesh-Authorization"},
+		{[]string{server, "--output=", "true"}, "path is empty"},
+		{[]string{server, "--output=a:", "true"}, "REMOTE:LOCAL"},
+		{[]string{server, "--output=/etc/passwd:x", "true"}, "is absolute"},
+		{[]string{server, "--output=a", "--output=../b", "true"}, "contains \"..\""},
+		{[]string{server, "--output=[a", "true"}, "invalid pattern"},
 		{[]string{server, "--unknown", "true"}, "not defined"},
 	} {
 		var stdout, stderr bytes.Buffer
@@ -672,6 +679,27 @@ func TestExecRedactsReflectedTokenInError(t *testing.T) {
 	code := runExec([]string{"--server=" + srv.URL, "--token=" + secret, "--no-sync", "--", "true"}, &stdout, &stderr)
 	if code != execapi.ExitInfra || strings.Contains(stderr.String(), secret) || !strings.Contains(stderr.String(), "[redacted]") {
 		t.Errorf("code=%d stderr=%s", code, stderr.String())
+	}
+}
+
+func TestErrorMessageRedactsBeforeItShortens(t *testing.T) {
+	const secret = `super"secret\bearer-token`
+	for name, tc := range map[string]struct{ body, want string }{
+		"across the cut":             {strings.Repeat("x", maxProxyError-5) + secret + "tail", `x[reda"`},
+		"changed by the quotes":      {"token " + secret, `"token [redacted]"`},
+		"across the end of the body": {strings.Repeat(secret, maxErrorBody/len(secret)+1), "[redacted]"},
+		"in JSON":                    {`{"error":"bad super\"secret\\bearer-token"}`, "bad [redacted]"},
+	} {
+		msg := errorMessage(&http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(tc.body))}, secret)
+		if !strings.Contains(msg, tc.want) || strings.Contains(msg, "super") {
+			t.Errorf("%s: %s", name, msg)
+		}
+	}
+	// A long secret can still be in the first bytes when the body ends in the middle of it.
+	long := strings.Repeat("s3cret-", 1000)
+	body := io.NopCloser(strings.NewReader(strings.Repeat(long, 20)))
+	if msg := errorMessage(&http.Response{StatusCode: http.StatusBadGateway, Body: body}, long); strings.Contains(msg, "s3cret") {
+		t.Errorf("long secret: %s", msg)
 	}
 }
 

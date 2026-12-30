@@ -15,6 +15,9 @@
 //     202 Accepted, and keeps the actor alive for the next one. Poll GET /exec/{id}/logs for
 //     output and the exit code; POST /exec/{id}/cancel kills it. The first /exec permanently
 //     locks out /warm and /dispatch.
+//     - GET  /files     Reads one file of the workspace, or a byte range of it. GET /files/list lists the
+//     files below a directory or of a glob. Both return 409 while a command, runner, or warm hook runs, and
+//     none of these can start before the read ends.
 package agent
 
 import (
@@ -54,6 +57,10 @@ const (
 	// --warm-git-sync and --warm-git-depth.
 	WarmGitSyncEnvVar  = "AGENT_WARM_GIT_SYNC"
 	WarmGitDepthEnvVar = "AGENT_WARM_GIT_DEPTH"
+
+	// AllowFileRootsEnvVar is the environment equivalent of --allow-file-root: a JSON array of
+	// absolute paths.
+	AllowFileRootsEnvVar = "AGENT_ALLOW_FILE_ROOTS"
 )
 
 var (
@@ -119,9 +126,13 @@ type Config struct {
 	WarmGitDepth int
 	// MaxExecBodyBytes limits a POST /exec request (default execapi.DefaultMaxBodyBytes).
 	MaxExecBodyBytes int64
+	// AllowedFileRoots are directories outside WorkspaceDir whose files GET /files may read through
+	// a symlink in the workspace, such as the output directory of a build tool.
+	AllowedFileRoots []string
 }
 
-// Validate rejects malformed or policy-controlled WarmEnv keys and unusable git sync settings.
+// Validate rejects malformed or policy-controlled WarmEnv keys, unusable git sync settings, and unsafe
+// file roots.
 func (c Config) Validate() error {
 	if err := validateExtraEnv(c.WarmEnv); err != nil {
 		return fmt.Errorf("invalid warm env: %w", err)
@@ -134,7 +145,7 @@ func (c Config) Validate() error {
 			return errors.New("warm git sync requires a workspace directory")
 		}
 	}
-	return nil
+	return validateFileRoots(c.AllowedFileRoots)
 }
 
 // ParseWarmEnv parses and validates a WarmEnvVar value; an empty value yields an empty map.
@@ -150,6 +161,32 @@ func ParseWarmEnv(raw string) (map[string]string, error) {
 		env = map[string]string{}
 	}
 	return env, Config{WarmEnv: env}.Validate()
+}
+
+func validateFileRoots(roots []string) error {
+	for _, root := range roots {
+		switch {
+		case strings.ContainsRune(root, 0):
+			return errors.New("an allowed file root contains a NUL byte")
+		case !filepath.IsAbs(root) || filepath.Clean(root) != root:
+			return fmt.Errorf("allowed file root %q must be a clean absolute path", root)
+		case root == "/":
+			return errors.New(`allowed file root "/" would expose the whole file system`)
+		}
+	}
+	return nil
+}
+
+// ParseFileRoots parses and validates an AllowFileRootsEnvVar value; an empty value yields no roots.
+func ParseFileRoots(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var roots []string
+	if err := json.Unmarshal([]byte(raw), &roots); err != nil {
+		return nil, fmt.Errorf("want a JSON array of absolute paths: %w", err)
+	}
+	return roots, validateFileRoots(roots)
 }
 
 // DefaultConfig returns production defaults for an Agent Substrate sandbox container.
@@ -169,13 +206,16 @@ func DefaultConfig() Config {
 	}
 }
 
-// Server serves /healthz, /warm, /dispatch, and /exec inside a sandbox actor.
+// Server serves /healthz, /warm, /dispatch, /exec, and /files inside a sandbox actor.
 type Server struct {
 	cfg    Config
 	logger *slog.Logger
 	exitFn func(int)
 
+	maxListedFiles   int
 	warmFetchBackoff []time.Duration // waits between git fetch attempts of a warm sync
+
+	fileRoots []rootPath // the workspace and the allowed file roots, see newRootPaths
 
 	mu            sync.Mutex
 	warmupMS      float64
@@ -190,7 +230,9 @@ type Server struct {
 	runnerName    string
 	execUsed      bool // never reset: the actor ran untrusted session commands
 	execRunning   bool
-	exec          *execRun // the running or last exec
+	exec          *execRun           // the running or last exec
+	filesReading  int                // file requests in progress
+	digests       map[fileKey]string // SHA-256 digests of files, at most maxDigests
 }
 
 // New constructs a Server with the given config.
@@ -205,6 +247,9 @@ func New(cfg Config, logger *slog.Logger) *Server {
 		logger:     logger,
 		exitFn:     os.Exit,
 
+		maxListedFiles:   execapi.MaxListFiles,
+		fileRoots:        newRootPaths(cfg),
+		digests:          make(map[fileKey]string),
 		warmFetchBackoff: []time.Duration{2 * time.Second, 4 * time.Second},
 	}
 }
@@ -268,6 +313,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /exec", s.handleExec)
 	mux.HandleFunc("GET /exec/{exec_id}/logs", s.handleExecLogs)
 	mux.HandleFunc("POST /exec/{exec_id}/cancel", s.handleExecCancel)
+	mux.HandleFunc("GET /files", s.readFiles(execapi.ValidateRelPath, s.handleFile))
+	mux.HandleFunc("GET /files/list", s.readFiles(execapi.ValidateGlobOrRelPath, s.handleFileList))
 	return mux
 }
 
@@ -412,6 +459,11 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request) {
 			"ok":    false,
 			"error": "warm already in progress",
 		})
+		return
+	}
+	if s.filesReading > 0 {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": filesReadingReason})
 		return
 	}
 	s.warming = true
@@ -643,6 +695,7 @@ func (s *Server) buildEnv(extra map[string]string, workDir string) ([]string, er
 	delete(merged, SanitizeEnvVar)
 	delete(merged, WarmGitSyncEnvVar)
 	delete(merged, WarmGitDepthEnvVar)
+	delete(merged, AllowFileRootsEnvVar)
 	maps.Copy(merged, s.cfg.WarmEnv)
 	maps.Copy(merged, extra)
 	// Policy-controlled variables always win after user extras.
@@ -723,6 +776,11 @@ func (s *Server) startProcess(w http.ResponseWriter, runnerName string, argv []s
 			"error":      "runner already started in this single-use actor",
 			"runner_pid": pid,
 		})
+		return
+	}
+	if s.filesReading > 0 {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": filesReadingReason})
 		return
 	}
 	s.runnerStarted = true

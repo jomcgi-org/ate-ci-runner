@@ -109,7 +109,7 @@ ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 - **Sent:** local commits as a git bundle, plus changed, staged and untracked files that git does not ignore.
 - **Not sent:** ignored files, changes in submodules, and symlinks that leave the repository. `exec` prints a warning for the last two.
 - **In the sandbox:** the agent checks out the commit, removes untracked files and applies the changes. Ignored files, such as build outputs, stay.
-- **Returned:** only the command's output. Files do not come back.
+- **Returned:** the command's output, and the files that [`--output` or `pull`](#copy-files-back) names.
 
 | Flag | Effect |
 |---|---|
@@ -117,7 +117,8 @@ ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 | `--base` | Ref whose merge base with `HEAD` the sandbox starts from (default `origin/main`). |
 | `--no-sync` | Run in the sandbox as-is. Works outside a git repo or in a repo with no commits. |
 | `--refresh` | Fork a new sandbox first. |
-| `--timeout` | Limit for the whole exec, including the wait for a free worker (default `30m`). |
+| `--output REMOTE[:LOCAL]` | [Copy a file, directory or glob back](#copy-files-back) after the command, repeatable. |
+| `--timeout` | Limit for the whole exec, including the wait for a free worker and `--output` (default `30m`). |
 | `--quiet` | No status messages. |
 | `--token-file` | File with the Bearer token (or `ATE_REMOTE_TOKEN_FILE`). `exec` reads it again before each retry, and once more after a `401`, so it uses a token that was rotated during the wait for a worker. |
 | `--token-cmd` | Shell command that prints the Bearer token (or `ATE_REMOTE_TOKEN_CMD`). It has 30 seconds. `exec` runs it again if the token expires during the wait for a worker. |
@@ -132,10 +133,33 @@ Set at most one of `--token`, `--token-file` and `--token-cmd`. Without them, `e
 |---|---|
 | `2` | Invalid `exec` flags or configuration |
 | `124` | The timeout ended the command |
-| `125` | The command could not run, or its start is ambiguous |
+| `125` | The command could not run, its start is ambiguous, or it succeeded but an `--output` failed |
 | `130`, `143` | SIGINT (Ctrl-C) or SIGTERM stopped the command |
 
 A command never starts twice. If the start response is lost (for example, on a router `502`), `exec` warns that the command may have started, exits `125`, and the controller deletes that sandbox.
+
+### Copy files back
+
+```bash
+ate-ci-runner exec --output bazel-bin/app/app_/app:./app -- bazel build //app
+ate-ci-runner pull 'reports/**/*.xml'
+```
+
+`pull` copies from the workspace of the session, and resumes the session if it is suspended. It never creates one. `exec --output` does the same after the command, also if the command fails. A failed command keeps its exit code, even if an output is missing.
+
+| Remote path | Default local path | With an explicit local path |
+|---|---|---|
+| File | The same path in the local repository, or below the current directory outside of one | This file, or a file in this directory if it exists or ends in `/` |
+| Directory | The same | The content of the directory goes below this path |
+| Glob (`*`, `?`, `[...]`, `**` for any number of directories) | The same | The files go below this path, without the directories before the first pattern |
+
+- **Content:** `pull` checks the SHA-256 digest of a single file and the checksum of an archive, and replaces each local file in one step. It keeps the permission bits. An archive that fails midway can leave the files before the failure.
+- **Not copied:** `.git`, empty directories, and anything that is not a regular file. The limits for each directory or glob are 10,000 files and 4 GiB.
+- **Symlinks in the sandbox:** `pull` follows them in the workspace and in the directories of `seedRefresh.allowFileRoots`. For `bazel-bin`, set it to the volume of the output base, such as `[/bazel-out]`. A path that leads elsewhere gets `403`.
+- **Local symlinks:** the default local path never passes through one. If `bazel-bin` is also a local symlink, give an explicit local path.
+- **One at a time:** a download and a command of the same session exclude each other. The second one waits 15 seconds, then fails. `--output` also fails if another command ran in the session after its own.
+
+`pull` has the connection flags of `exec`: `--server`, `--session`, `--token`, `--token-file`, `--token-cmd`, `--auth-header`, `--header`, `--timeout` and `--quiet`. It exits with `0`, `2`, `124`, `125`, `130` or `143`. The agent in the seed image must support file reads.
 
 ### Separate the users
 
@@ -248,7 +272,7 @@ remote:
 
 Clients then authenticate to the proxy, for example with `--auth-header=X-Mesh-Authorization` or `--header=CF-Access-Client-Id=...`.
 
-`maxActivePerUser` and `maxSuspendedPerUser` limit one user. At `maxActivePerUser`, the next session of a user suspends their own least recently used idle session, never one of another user. If all their sessions are running a command, the server returns `429`.
+`maxActivePerUser` and `maxSuspendedPerUser` limit one user. At `maxActivePerUser`, the next session of a user suspends their own least recently used idle session, never one of another user. If all their sessions are running a command or a download, the server returns `429`.
 
 ### Session lifecycle
 
@@ -259,10 +283,10 @@ Clients then authenticate to the proxy, for example with `--auth-header=X-Mesh-A
 | A newer snapshot tag exists | `invalidateOnNewTag` (`always`, `on-rebase` or `never`) decides whether the next command gets a new sandbox |
 | Suspended, a newer tag exists, idle for `staleSuspendedTTL` | Deleted |
 | Idle for `sessionTTL`, or more than `maxSuspended` (or `maxSuspendedPerUser`) suspended | Deleted |
-| Suspended, but no worker is free for 10 seconds | The next command forks a new sandbox, because standby CI runners in the atespace yield only to new sandboxes. If the fork gets no worker either, the suspended sandbox is kept |
+| Suspended, but no worker is free for 10 seconds | The next command forks a new sandbox, because standby CI runners in the atespace yield only to new sandboxes. If the fork gets no worker either, the suspended sandbox is kept. A download never forks: it gets `503` |
 | Controller stops | All commands are cancelled and all sessions are deleted |
 
-If all `remote.max` sessions (`runners.max` in a separate release) are running a command, the server returns `429`, and `exec` waits for a free one until its timeout. A sandbox counts towards this limit until its deletion is confirmed.
+If all `remote.max` sessions (`runners.max` in a separate release) are running a command or a download, the server returns `429`, and `exec` or `pull` waits for a free one until its timeout. A sandbox counts towards this limit until its deletion is confirmed.
 
 ### Metrics and scaling
 
@@ -277,10 +301,14 @@ With `remote.enabled`, the cold-queue gate counts sessions too (`tagRefresh.cold
 | Request | Result |
 |---|---|
 | `POST /v1/sessions/{id}/exec` | Runs a command. The multipart body has the parts `meta` (JSON), `bundle`, and `dirty`; see [`pkg/execapi`](../pkg/execapi/execapi.go). The response is NDJSON with `status`, `out`, `err`, `ping`, and one final `exit` frame. |
+| `GET /v1/sessions/{id}/files?path=<path>` | One file. `X-File-Size`, `X-File-Sha256` and `X-File-Mode` describe it. The body is zstd-compressed if the client accepts that. A directory gets `400` with `X-File-Type: directory`. |
+| `GET /v1/sessions/{id}/files?path=<path>&format=tar.zst` | The files of a path or glob as an archive. `X-File-Count` is their number. |
+| `GET /v1/sessions/{id}/files/list?path=<path>` | Path, size and mode of the same files as JSON |
+| `&if_exec=<exec_id>` on the three requests above | `409` with `X-Stale-Exec: true` if another command ran since. `exec_id` is in the `exit` frame. |
 | `GET /v1/sessions`, `GET /v1/sessions/{id}` | Session state |
 | `DELETE /v1/sessions/{id}` | Deletes an idle session |
 
-With [authentication per user](#separate-the-users), a request applies to the sessions of the caller. Admins list all sessions, and can add `?owner=<user>` to `GET` and `DELETE`. A command always runs in a session of the caller. `403` means that the user or the owner is not allowed.
+With [authentication per user](#separate-the-users), a request applies to the sessions of the caller. Admins list all sessions, and can add `?owner=<user>` to `GET` and `DELETE`. A command always runs in a session of the caller, and file requests read only that session. `403` means that the user or the owner is not allowed.
 
 Without it, the API uses the webhook provider's authentication. See [SECURITY.md](../SECURITY.md#remote-provider) before you set `allowUnauthenticated`.
 
