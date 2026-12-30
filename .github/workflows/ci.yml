@@ -967,6 +967,44 @@ jobs:
             --set remote.auth.oidc.issuer=https://idp.example.com,remote.auth.oidc.audience=ate > /tmp/bundled-policy.yaml
           test "$(grep -c 'matchName: "idp.example.com"' /tmp/bundled-policy.yaml)" -eq 2
 
+          # Projected ServiceAccount tokens of EKS, as in docs/providers.md.
+          cat > /tmp/eks-oidc-values.yaml <<'EOF'
+          remote:
+            existingSecret: ""
+            maxActivePerUser: 1
+            auth:
+              oidc:
+                issuer: https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE
+                audience: ate-ci-runner
+                userClaim: /kubernetes.io/pod/name
+                groupsClaim: /kubernetes.io/namespace
+              allowedGroups: [coder]
+          networkPolicy:
+            remoteIngress:
+              namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: coder
+          EOF
+          for mode in kubernetes cilium; do
+            # Not render(), whose --set remote.existingSecret would override the file.
+            helm template ate-ci-runner charts/ate-ci-runner --namespace ate-system \
+              --set provider.existingSecret=github-app \
+              --set provider.github.registrationUrl=https://github.com/example/repo \
+              --set remote.enabled=true,networkPolicy.mode="$mode" -f /tmp/eks-oidc-values.yaml > /tmp/eks-oidc.yaml
+            for s in --remote-oidc-issuer=https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE --remote-oidc-audience=ate-ci-runner \
+              --remote-oidc-user-claim=/kubernetes.io/pod/name --remote-oidc-groups-claim=/kubernetes.io/namespace \
+              --remote-allowed-groups=coder --remote-max-active-per-user=1; do
+              has "$s" /tmp/eks-oidc.yaml
+            done
+            doc ate-ci-runner-remote /tmp/eks-oidc.yaml > "/tmp/eks-oidc-${mode}.yaml"
+            has 'kubernetes.io/metadata.name: coder' <(sed 's/k8s:io.cilium.k8s.namespace.labels.//' "/tmp/eks-oidc-${mode}.yaml")
+          done
+          # Once for DNS and once for HTTPS.
+          test "$(grep -cF 'matchName: "oidc.eks.us-west-2.amazonaws.com"' /tmp/eks-oidc-cilium.yaml)" -eq 2
+          grep -A5 'toFQDNs:' /tmp/eks-oidc-cilium.yaml | grep -A4 'matchName: "oidc.eks.us-west-2.amazonaws.com"' | grep -qF 'port: "443"'
+          has 'kind: NetworkPolicy' /tmp/eks-oidc-kubernetes.yaml
+          grep -A5 'ipBlock:' /tmp/eks-oidc-kubernetes.yaml | grep -qF 'port: 443'
+
           # The same settings give the same flags as provider.type=remote.
           settings='maxActivePerUser=1,maxSuspendedPerUser=2,idleSuspend=1m,sessionTTL=9m,staleSuspendedTTL=2m'
           settings+=',maxSuspended=3,invalidateOnNewTag=never,maxBodyMB=7,port=8443,host=0.0.0.0'
