@@ -99,7 +99,7 @@ For a values file with a Service, see [examples/remote-values.yaml](../examples/
 
 ```bash
 export ATE_REMOTE_SERVER=http://127.0.0.1:8080   # or http://ate-ci-runner-remote.ate-system.svc:8080
-export ATE_REMOTE_TOKEN=...            # or --token-file
+export ATE_REMOTE_TOKEN=...            # or ATE_REMOTE_TOKEN_FILE=<path>
 ate-ci-runner exec -- make test
 ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 ```
@@ -119,9 +119,12 @@ ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 | `--refresh` | Fork a new sandbox first. |
 | `--timeout` | Limit for the whole exec, including the wait for a free worker (default `30m`). |
 | `--quiet` | No status messages. |
+| `--token-file` | File with the Bearer token (or `ATE_REMOTE_TOKEN_FILE`). `exec` reads it again before each retry, and once more after a `401`, so it uses a token that was rotated during the wait for a worker. |
 | `--token-cmd` | Shell command that prints the Bearer token (or `ATE_REMOTE_TOKEN_CMD`). It has 30 seconds. `exec` runs it again if the token expires during the wait for a worker. |
 | `--auth-header` | Header for the Bearer token (or `ATE_REMOTE_AUTH_HEADER`; default `Authorization`). |
 | `--header KEY=VALUE` | Extra request header for a proxy, repeatable. Other local users can see it. |
+
+Set at most one of `--token`, `--token-file` and `--token-cmd`. Without them, `exec` uses the first variable that is set: `ATE_REMOTE_TOKEN`, `ATE_REMOTE_TOKEN_FILE`, then `ATE_REMOTE_TOKEN_CMD`.
 
 `exec` exits with the command's exit code, or with one of these:
 
@@ -177,6 +180,60 @@ remote:
 ```
 
 Set `allowedGroups`: without an allowlist, the actors of every atespace, and the workers that act for them, may use the API. The user is `actor/<atespace>/<name>`.
+
+**Kubernetes / EKS projected tokens:** pods can authenticate with a projected ServiceAccount token, for example Coder workspaces in the namespace `coder`. All pods of a ServiceAccount have the same `sub`, so use the pod name as the user:
+
+```yaml
+remote:
+  enabled: true
+  maxActivePerUser: 1
+  auth:
+    oidc:
+      # aws eks describe-cluster --name <cluster> --query cluster.identity.oidc.issuer
+      issuer: https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE
+      audience: ate-ci-runner
+      userClaim: /kubernetes.io/pod/name
+      groupsClaim: /kubernetes.io/namespace
+    allowedGroups: [coder]
+networkPolicy:
+  mode: cilium
+  remoteIngress:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: coder
+```
+
+Mount a token with that audience in the client pod:
+
+```yaml
+spec:
+  containers:
+    - name: workspace
+      env:
+        - name: ATE_REMOTE_SERVER
+          value: http://ate-ci-runner-remote.ate-system.svc:8080
+      volumeMounts:
+        - name: ate-ci-runner-token
+          mountPath: /var/run/secrets/ate-ci-runner
+          readOnly: true
+  volumes:
+    - name: ate-ci-runner-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: ate-ci-runner
+              expirationSeconds: 3600
+              path: token
+```
+
+```bash
+ate-ci-runner exec --token-file=/var/run/secrets/ate-ci-runner/token -- make test
+```
+
+- **Rotation:** the kubelet replaces the token before it expires, and `exec` reads the file again.
+- **Non-root clients:** set `fsGroup` in the pod's `securityContext` if the container user cannot read the token.
+- **Egress:** `networkPolicy.mode: cilium` allows HTTPS to the issuer host (`oidc.eks.<region>.amazonaws.com:443`) automatically. `kubernetes` mode allows port 443 of `egressHttpsCIDRs`.
+- **Trust:** read [who can choose a pod name](../SECURITY.md#authentication-per-user) first.
 
 **Authenticating proxy:** the proxy sends the user in a header, and its own credentials from `existingSecret`.
 

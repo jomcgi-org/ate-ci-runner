@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -75,10 +76,15 @@ func (h *harness) mustExecAs(user, id string) {
 // hangAs starts a command that runs until the test ends.
 func (h *harness) hangAs(user, id string) {
 	h.t.Helper()
+	h.hangWith(user, id, as(user))
+}
+
+func (h *harness) hangWith(user, id string, headers http.Header) {
+	h.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	h.t.Cleanup(cancel)
 	req := h.request(id, execapi.Meta{Command: []string{"hang"}}).WithContext(ctx)
-	req.Header.Set(userHeader, user)
+	maps.Copy(req.Header, headers)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		h.t.Fatalf("hang of %s = %v %v", user, resp, err)

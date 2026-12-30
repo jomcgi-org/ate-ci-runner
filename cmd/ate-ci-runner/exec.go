@@ -41,6 +41,7 @@ const (
 	maxErrorBody     = 64 << 10
 
 	tokenCmdTimeout = 30 * time.Second
+	maxTokenFile    = 64 << 10
 )
 
 // tokenCmdMinAge limits how often a 401 runs --token-cmd again. A token can expire during the wait
@@ -67,7 +68,8 @@ func (e signalError) Error() string { return "stopped by " + e.sig.String() }
 
 type execOptions struct {
 	server, token, session, base, execDir string
-	tokenCmd                              string // used if token is empty
+	tokenFile                             string // read before each request; token is then empty
+	tokenCmd                              string // used if token and tokenFile are empty
 	authHeader                            string
 	headers                               map[string]string
 	noSync, refresh, quiet                bool
@@ -98,9 +100,42 @@ func parseHeaders(pairs []string, authHeader string) (map[string]string, error) 
 	return headers, nil
 }
 
+// isToken reports whether s can be one bearer token.
+func isToken(s string) bool {
+	return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
+}
+
+// readTokenFile returns the token in a file and whether the opened descriptor is a regular file.
+// Its errors never show the content.
+func readTokenFile(path string) (string, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false, fmt.Errorf("read the token file: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", false, fmt.Errorf("stat the token file: %w", err)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxTokenFile+1))
+	if err != nil {
+		return "", false, fmt.Errorf("read the token file: %w", err)
+	}
+	if len(raw) > maxTokenFile {
+		return "", false, fmt.Errorf("the token file %s is larger than %d bytes", path, maxTokenFile)
+	}
+	token := strings.TrimSpace(string(raw))
+	switch {
+	case token == "":
+		return "", false, fmt.Errorf("the token file %s is empty", path)
+	case !isToken(token):
+		return "", false, fmt.Errorf("the token file %s must hold one token and nothing else", path)
+	}
+	return token, info.Mode().IsRegular(), nil
+}
+
 func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
 	var opts execOptions
-	var tokenFile string
 	var envPairs, headerPairs envSliceFlag
 	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -113,7 +148,7 @@ func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
 	fs.StringVar(&opts.server, "server", os.Getenv("ATE_REMOTE_SERVER"), "Base URL of the remote session API (default from ATE_REMOTE_SERVER)")
 	// Not a flag default, because PrintDefaults would show the secret.
 	fs.StringVar(&opts.token, "token", "", "Bearer token (default from ATE_REMOTE_TOKEN; other local users can see a flag, so prefer that or --token-file)")
-	fs.StringVar(&tokenFile, "token-file", "", "File that holds the bearer token")
+	fs.StringVar(&opts.tokenFile, "token-file", "", "File that holds the bearer token, read again before each retry so that a rotated token is used (default from ATE_REMOTE_TOKEN_FILE, if ATE_REMOTE_TOKEN is empty)")
 	fs.StringVar(&opts.tokenCmd, "token-cmd", "", "Shell command that prints the bearer token (default from ATE_REMOTE_TOKEN_CMD, if there is no other token)")
 	fs.StringVar(&opts.authHeader, "auth-header", cmp.Or(os.Getenv("ATE_REMOTE_AUTH_HEADER"), "Authorization"), "Header for the bearer token (default from ATE_REMOTE_AUTH_HEADER)")
 	fs.Var(&headerPairs, "header", "KEY=VALUE request header for a proxy in front of the server (repeatable; other local users can see it)")
@@ -140,7 +175,7 @@ func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
 		return opts, err
 	}
 	sources := 0
-	for _, source := range []string{opts.token, tokenFile, opts.tokenCmd} {
+	for _, source := range []string{opts.token, opts.tokenFile, opts.tokenCmd} {
 		if source != "" {
 			sources++
 		}
@@ -148,18 +183,21 @@ func parseExecOptions(args []string, stderr io.Writer) (execOptions, error) {
 	if sources > 1 {
 		return opts, errors.New("set only one of --token, --token-file, and --token-cmd")
 	}
-	if tokenFile != "" {
-		raw, err := os.ReadFile(tokenFile)
-		if err != nil {
-			return opts, fmt.Errorf("read --token-file: %w", err)
-		}
-		if opts.token = strings.TrimSpace(string(raw)); opts.token == "" {
-			return opts, fmt.Errorf("--token-file %s is empty", tokenFile)
-		}
-	}
 	if sources == 0 {
 		if opts.token = strings.TrimSpace(os.Getenv("ATE_REMOTE_TOKEN")); opts.token == "" {
-			opts.tokenCmd = os.Getenv("ATE_REMOTE_TOKEN_CMD")
+			if opts.tokenFile = os.Getenv("ATE_REMOTE_TOKEN_FILE"); opts.tokenFile == "" {
+				opts.tokenCmd = os.Getenv("ATE_REMOTE_TOKEN_CMD")
+			}
+		}
+	}
+	if opts.tokenFile != "" {
+		token, regular, err := readTokenFile(opts.tokenFile)
+		if err != nil {
+			return opts, err
+		}
+		// A pipe, such as the <(command) of a shell, has its content only once.
+		if !regular {
+			opts.token, opts.tokenFile = token, ""
 		}
 	}
 	switch u, err := url.Parse(opts.server); {
@@ -325,10 +363,19 @@ func (c *execClient) runTokenCmd(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("--token-cmd failed: %w", err)
 	}
 	token := strings.TrimSpace(string(out))
-	if token == "" || strings.ContainsFunc(token, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+	if !isToken(token) {
 		return "", errors.New("--token-cmd must print one token and nothing else")
 	}
 	return token, nil
+}
+
+// tokenFileChanged reports whether the token file holds another valid token than the one just sent.
+func (c *execClient) tokenFileChanged(sent string) bool {
+	if c.opts.tokenFile == "" {
+		return false
+	}
+	token, _, err := readTokenFile(c.opts.tokenFile)
+	return err == nil && token != sent
 }
 
 // start sends the request until the session accepts it.
@@ -337,8 +384,14 @@ func (c *execClient) start(ctx context.Context, session string, meta execapi.Met
 	token := c.opts.token
 	var tokenTime time.Time
 	started, waiting, waited := time.Now(), false, false
+	rotated := false // the last request was a retry with a rotated token
 	for {
-		if token == "" && c.opts.tokenCmd != "" {
+		if c.opts.tokenFile != "" {
+			var err error
+			if token, _, err = readTokenFile(c.opts.tokenFile); err != nil {
+				return nil, err
+			}
+		} else if token == "" && c.opts.tokenCmd != "" {
 			var err error
 			if token, err = c.runTokenCmd(ctx); err != nil {
 				return nil, err
@@ -352,7 +405,7 @@ func (c *execClient) start(ctx context.Context, session string, meta execapi.Met
 		if resp.StatusCode == http.StatusOK {
 			return resp, nil
 		}
-		msg := errorMessage(resp)
+		msg := redactSecret(errorMessage(resp), token)
 		wait := time.Second
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
@@ -363,13 +416,15 @@ func (c *execClient) start(ctx context.Context, session string, meta execapi.Met
 				c.status("waiting for a free runner: %s", msg)
 				waiting = true
 			}
-			waited = true
+			waited, rotated = true, false
 		case resp.StatusCode == http.StatusConflict && time.Since(started) < busyRetryTimeout:
-			waited = true
+			waited, rotated = true, false
 		case resp.StatusCode == http.StatusConflict:
 			return nil, fmt.Errorf("session %s: %s (set another --session to run commands in parallel)", session, msg)
 		case resp.StatusCode == http.StatusUnauthorized && c.opts.tokenCmd != "" && (time.Since(tokenTime) >= tokenCmdMinAge || waited):
 			token, wait, waited = "", 0, false
+		case resp.StatusCode == http.StatusUnauthorized && !rotated && c.tokenFileChanged(token):
+			wait, rotated = 0, true
 		case resp.StatusCode == http.StatusUnauthorized:
 			return nil, fmt.Errorf("server returned %d: %s (set ATE_REMOTE_TOKEN, --token-file, or --token-cmd)", resp.StatusCode, msg)
 		case resp.StatusCode == http.StatusForbidden:
@@ -407,6 +462,14 @@ func (c *execClient) post(ctx context.Context, endpoint, token string, meta exec
 		req.Header.Set(c.opts.authHeader, "Bearer "+token)
 	}
 	return c.http.Do(req)
+}
+
+// redactSecret masks any occurrence of secret that a server or proxy reflected in an error body.
+func redactSecret(msg, secret string) string {
+	if secret == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, secret, "[redacted]")
 }
 
 // errorMessage reads the JSON error of the API, or the text of a proxy in front of it.

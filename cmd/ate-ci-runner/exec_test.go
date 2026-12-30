@@ -302,7 +302,9 @@ func TestExecRetriesAndBrokenStreams(t *testing.T) {
 		respond(w, calls.Add(1))
 	}))
 	defer srv.Close()
-	t.Setenv("ATE_REMOTE_TOKEN", "")
+	for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_FILE", "ATE_REMOTE_TOKEN_CMD"} {
+		t.Setenv(name, "")
+	}
 	frame := func(w http.ResponseWriter, f execapi.Frame) { _ = json.NewEncoder(w).Encode(f) }
 	zero := 0
 	for _, tc := range []struct {
@@ -345,8 +347,12 @@ func TestExecUsageErrors(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("ATE_REMOTE_SERVER", "")
 	t.Setenv("ATE_REMOTE_TOKEN", "secret-token")
-	empty := filepath.Join(t.TempDir(), "empty")
-	write(t, filepath.Dir(empty), "empty", "\n")
+	files := t.TempDir()
+	empty := filepath.Join(files, "empty")
+	write(t, files, "empty", "\n")
+	write(t, files, "two", "secret-token\nsecret-token\n")
+	write(t, files, "control", "secret-token\x00x")
+	write(t, files, "large", strings.Repeat("secret-token", maxTokenFile/12+1))
 	const server = "--server=http://127.0.0.1:1"
 	for _, tc := range []struct {
 		args []string
@@ -361,6 +367,11 @@ func TestExecUsageErrors(t *testing.T) {
 		{[]string{server, "--timeout=0s", "true"}, "--timeout"},
 		{[]string{server, "--token=a", "--token-file=b", "true"}, "only one"},
 		{[]string{server, "--token-file=" + empty, "true"}, "is empty"},
+		{[]string{server, "--token-file=" + filepath.Join(files, "none"), "true"}, "no such file"},
+		{[]string{server, "--token-file=" + files, "true"}, "is a directory"},
+		{[]string{server, "--token-file=" + filepath.Join(files, "two"), "true"}, "must hold one token"},
+		{[]string{server, "--token-file=" + filepath.Join(files, "control"), "true"}, "must hold one token"},
+		{[]string{server, "--token-file=" + filepath.Join(files, "large"), "true"}, "is larger than"},
 		{[]string{server, "--token=a", "--token-cmd=b", "true"}, "only one"},
 		{[]string{server, "--token-file=a", "--token-cmd=b", "true"}, "only one"},
 		{[]string{server, "--auth-header=X Token", "true"}, "--auth-header"},
@@ -382,6 +393,9 @@ func TestExecUsageErrors(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		if code := runExec(tc.args, &stdout, &stderr); code != exitUsage || !strings.Contains(stderr.String(), tc.want) || stdout.Len() != 0 {
 			t.Errorf("%v: code=%d stderr=%s", tc.args, code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "secret-token") {
+			t.Errorf("%v: the output has a secret: %s", tc.args, stderr.String())
 		}
 	}
 	var stdout, stderr bytes.Buffer
@@ -419,6 +433,9 @@ func TestExecTokenAndHeaders(t *testing.T) {
 		return code, stderr.String()
 	}
 
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	write(t, filepath.Dir(tokenFile), "token", " s3cret-file\n")
+	missing := tokenFile + "-missing"
 	for _, tc := range []struct {
 		name       string
 		env        map[string]string
@@ -431,12 +448,19 @@ func TestExecTokenAndHeaders(t *testing.T) {
 		{"flag over the token variable", map[string]string{"ATE_REMOTE_TOKEN": "env"}, []string{"--token-cmd=echo s3cret"}, "Authorization", "Bearer s3cret"},
 		{"flag over the command variable", map[string]string{"ATE_REMOTE_TOKEN_CMD": "exit 1"}, []string{"--token=s3cret"}, "Authorization", "Bearer s3cret"},
 		{"token variable over the command variable", map[string]string{"ATE_REMOTE_TOKEN": "s3cret", "ATE_REMOTE_TOKEN_CMD": "exit 1"}, nil, "Authorization", "Bearer s3cret"},
+		{"file", nil, []string{"--token-file=" + tokenFile}, "Authorization", "Bearer s3cret-file"},
+		{"file from the environment", map[string]string{"ATE_REMOTE_TOKEN_FILE": tokenFile}, nil, "Authorization", "Bearer s3cret-file"},
+		{"token variable over the file variable", map[string]string{"ATE_REMOTE_TOKEN": "s3cret", "ATE_REMOTE_TOKEN_FILE": missing}, nil, "Authorization", "Bearer s3cret"},
+		{"file variable over the command variable", map[string]string{"ATE_REMOTE_TOKEN_FILE": tokenFile, "ATE_REMOTE_TOKEN_CMD": "exit 1"}, nil, "Authorization", "Bearer s3cret-file"},
+		{"token flag over the file variable", map[string]string{"ATE_REMOTE_TOKEN_FILE": missing}, []string{"--token=s3cret"}, "Authorization", "Bearer s3cret"},
+		{"file flag over the variables", map[string]string{"ATE_REMOTE_TOKEN": "env", "ATE_REMOTE_TOKEN_FILE": missing}, []string{"--token-file=" + tokenFile}, "Authorization", "Bearer s3cret-file"},
+		{"command flag over the file variable", map[string]string{"ATE_REMOTE_TOKEN_FILE": missing}, []string{"--token-cmd=echo s3cret"}, "Authorization", "Bearer s3cret"},
 		{"auth header", nil, []string{"--token=s3cret", "--auth-header=X-Mesh-Authorization"}, "X-Mesh-Authorization", "Bearer s3cret"},
 		{"auth header variable", map[string]string{"ATE_REMOTE_AUTH_HEADER": "X-Mesh-Authorization"}, []string{"--token=s3cret"}, "X-Mesh-Authorization", "Bearer s3cret"},
 		{"extra header", nil, []string{"--header=CF-Access-Client-Id=id", "--header=CF-Access-Client-Secret=s3cret=="}, "CF-Access-Client-Secret", "s3cret=="},
 		{"free auth header", nil, []string{"--token=s3cret", "--auth-header=X-Token", "--header=Authorization=Basic s3cret"}, "Authorization", "Basic s3cret"},
 	} {
-		for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
+		for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_FILE", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
 			t.Setenv(name, tc.env[name])
 		}
 		if code, stderr := run(tc.args...); code != 0 || got.Get(tc.header) != tc.wantHeader {
@@ -447,7 +471,7 @@ func TestExecTokenAndHeaders(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
+	for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_FILE", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
 		t.Setenv(name, "")
 	}
 	for cmd, want := range map[string]string{
@@ -509,6 +533,145 @@ func TestExecTokenAndHeaders(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(runs); string(raw) != "x\nx\n" {
 		t.Errorf("--token-cmd runs after repeated 401 = %q, want 2", raw)
+	}
+}
+
+func TestExecTokenFileRotation(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
+		t.Setenv(name, "")
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "token")
+	t.Setenv("ATE_REMOTE_TOKEN_FILE", file)
+	const (
+		busy         = http.StatusTooManyRequests
+		conflict     = http.StatusConflict
+		unauthorized = http.StatusUnauthorized
+	)
+	// Before each answer, the file gets the token with the same index, if there is one.
+	type answer struct {
+		status int
+		token  string
+	}
+	for _, tc := range []struct {
+		name    string
+		answers []answer // then 200
+		code    int
+		stderr  string
+		want    []string // tokens that the server got
+	}{
+		{"during a capacity wait", []answer{{busy, "s3cret-2"}}, 0, "", []string{"s3cret-1", "s3cret-2"}},
+		{"during a busy session", []answer{{conflict, "s3cret-2"}}, 0, "", []string{"s3cret-1", "s3cret-2"}},
+		{"during the request", []answer{{unauthorized, "s3cret-2"}}, 0, "", []string{"s3cret-1", "s3cret-2"}},
+		{"unchanged", []answer{{unauthorized, ""}}, execapi.ExitInfra, "401", []string{"s3cret-1"}},
+		{"new token refused", []answer{{unauthorized, "s3cret-2"}, {unauthorized, ""}}, execapi.ExitInfra, "401", []string{"s3cret-1", "s3cret-2"}},
+		{"one retry only", []answer{{unauthorized, "s3cret-2"}, {unauthorized, "s3cret-3"}}, execapi.ExitInfra, "401", []string{"s3cret-1", "s3cret-2"}},
+		{"again after a wait", []answer{{unauthorized, "s3cret-2"}, {busy, ""}, {unauthorized, "s3cret-3"}}, 0, "", []string{"s3cret-1", "s3cret-2", "s3cret-2", "s3cret-3"}},
+		{"invalid file on a refusal", []answer{{unauthorized, "s3cret 2"}}, execapi.ExitInfra, "401", []string{"s3cret-1"}},
+		{"invalid file during a wait", []answer{{busy, "s3cret 2"}}, execapi.ExitInfra, "must hold one token", []string{"s3cret-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(t, dir, "token", "s3cret-1\n")
+			var got []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = append(got, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+				if len(got) > len(tc.answers) {
+					zero := 0
+					_ = json.NewEncoder(w).Encode(execapi.Frame{Type: execapi.FrameExit, Code: &zero})
+					return
+				}
+				next := tc.answers[len(got)-1]
+				if next.token != "" {
+					if err := os.WriteFile(file, []byte(next.token), 0o600); err != nil {
+						t.Error(err)
+					}
+				}
+				w.WriteHeader(next.status)
+			}))
+			defer srv.Close()
+			var stdout, stderr bytes.Buffer
+			code := runExec([]string{"--server=" + srv.URL, "--no-sync", "--", "true"}, &stdout, &stderr)
+			if code != tc.code || !strings.Contains(stderr.String(), tc.stderr) || !slices.Equal(got, tc.want) {
+				t.Errorf("code=%d tokens=%q stderr=%s", code, got, stderr.String())
+			}
+			if strings.Contains(stderr.String(), "s3cret") {
+				t.Errorf("the output has a secret: %s", stderr.String())
+			}
+		})
+	}
+}
+
+// A shell passes <(command) as a pipe, which can be read only once.
+func TestExecTokenFromPipe(t *testing.T) {
+	t.Setenv("ATE_REMOTE_TOKEN", "")
+	fifo := filepath.Join(t.TempDir(), "token")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = os.WriteFile(fifo, []byte("tok\n"), 0) }()
+	opts, err := parseExecOptions([]string{"--server=http://127.0.0.1:1", "--token-file=" + fifo, "true"}, &bytes.Buffer{})
+	if err != nil || opts.token != "tok" || opts.tokenFile != "" {
+		t.Errorf("token = %q, file = %q, err = %v", opts.token, opts.tokenFile, err)
+	}
+}
+
+// Kubelet rotates projected ServiceAccount tokens by swapping the ..data symlink atomically.
+func TestExecTokenFileProjectedSymlinkSwap(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_FILE", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
+		t.Setenv(name, "")
+	}
+	dir := t.TempDir()
+	write(t, dir, "..v1/token", "projected-1\n")
+	write(t, dir, "..v2/token", "projected-2\n")
+	if err := os.Symlink("..v1", filepath.Join(dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(dir, "token")
+	if err := os.Symlink("..data/token", tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if len(got) == 1 {
+			tmpLink := filepath.Join(dir, "..data_tmp")
+			if err := os.Symlink("..v2", tmpLink); err != nil {
+				t.Error(err)
+			} else if err := os.Rename(tmpLink, filepath.Join(dir, "..data")); err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		zero := 0
+		_ = json.NewEncoder(w).Encode(execapi.Frame{Type: execapi.FrameExit, Code: &zero})
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := runExec([]string{"--server=" + srv.URL, "--token-file=" + tokenPath, "--no-sync", "--", "true"}, &stdout, &stderr)
+	if code != 0 || !slices.Equal(got, []string{"projected-1", "projected-2"}) {
+		t.Errorf("code=%d tokens=%q stderr=%s", code, got, stderr.String())
+	}
+}
+
+func TestExecRedactsReflectedTokenInError(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_FILE", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
+		t.Setenv(name, "")
+	}
+	const secret = "super-secret-bearer-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("proxy rejected header: Bearer " + secret))
+	}))
+	defer srv.Close()
+	var stdout, stderr bytes.Buffer
+	code := runExec([]string{"--server=" + srv.URL, "--token=" + secret, "--no-sync", "--", "true"}, &stdout, &stderr)
+	if code != execapi.ExitInfra || strings.Contains(stderr.String(), secret) || !strings.Contains(stderr.String(), "[redacted]") {
+		t.Errorf("code=%d stderr=%s", code, stderr.String())
 	}
 }
 

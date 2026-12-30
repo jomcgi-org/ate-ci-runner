@@ -407,6 +407,68 @@ func TestOIDCSubstrateActorTokens(t *testing.T) {
 	}
 }
 
+// All pods of a ServiceAccount have the same sub claim. The pod name separates them.
+func TestOIDCProjectedServiceAccountTokens(t *testing.T) {
+	const issuer = "https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE"
+	p := newIDP(t, httptest.NewServer)
+	key := rsaKey(t, 2048)
+	p.keys = []map[string]any{jwkOf(t, "k", &key.PublicKey)}
+	h := newHarness(t, func(c *Config) {
+		c.AllowUnauthenticated = false
+		c.OIDCIssuer, c.OIDCJWKSURL, c.OIDCAudience = issuer, p.jwksURI, "ate-ci-runner"
+		c.OIDCUserClaim, c.OIDCGroupsClaim = "/kubernetes.io/pod/name", "/kubernetes.io/namespace"
+		c.AllowedGroups = []string{"coder"}
+		c.MaxActive, c.MaxActivePerUser = 4, 1
+	})
+	pod := func(namespace, name string) http.Header {
+		now := time.Now()
+		return http.Header{"Authorization": {"Bearer " + sign(t, jwt.SigningMethodRS256, "k", key, jwt.MapClaims{
+			"iss": issuer, "aud": []string{"ate-ci-runner"}, "sub": "system:serviceaccount:" + namespace + ":coder-workspace",
+			"iat": now.Unix(), "nbf": now.Unix(), "exp": now.Add(10 * time.Minute).Unix(), "jti": "1a2b",
+			"kubernetes.io": map[string]any{
+				"namespace":      namespace,
+				"node":           map[string]any{"name": "ip-10-0-0-1", "uid": "n1"},
+				"pod":            map[string]any{"name": name, "uid": "uid-" + name},
+				"serviceaccount": map[string]any{"name": "coder-workspace", "uid": "s1"},
+			},
+		})}}
+	}
+	exec := func(headers http.Header, id string) (int, string) {
+		t.Helper()
+		status, _, body := h.do(h.request(id, echo("x")), headers)
+		return status, body
+	}
+	a, b := pod("coder", "ws-a"), pod("coder", "ws-b")
+	for _, headers := range []http.Header{a, b} {
+		if status, body := exec(headers, "s1"); status != http.StatusOK {
+			t.Fatalf("exec = %d %s", status, body)
+		}
+	}
+	h.wantCalls("create a1 tag-1", "create a2 tag-1")
+	if h.stateOf("ws-a", "s1") != StateRunning || h.stateOf("ws-b", "s1") != StateRunning {
+		t.Error("the pods have no separate sessions")
+	}
+	if status, body := h.call(http.MethodGet, "/v1/sessions", a); status != http.StatusOK || !strings.Contains(body, `"owner":"ws-a"`) || strings.Contains(body, "ws-b") {
+		t.Errorf("list = %d %s", status, body)
+	}
+	if status, body := h.call(http.MethodDelete, "/v1/sessions/s1?owner=ws-b", a); status != http.StatusForbidden {
+		t.Errorf("delete of another pod's session = %d %s", status, body)
+	}
+
+	// Each pod has its own limit of one active session.
+	h.hangWith("ws-a", "s1", a)
+	if status, body := exec(a, "s2"); status != http.StatusTooManyRequests || !strings.Contains(body, "of this user are busy (limit 1)") {
+		t.Errorf("second session = %d %s", status, body)
+	}
+	if status, body := exec(b, "s1"); status != http.StatusOK {
+		t.Errorf("exec of the other pod = %d %s", status, body)
+	}
+
+	if status, body := exec(pod("default", "ws-a"), "s1"); status != http.StatusForbidden {
+		t.Errorf("pod of another namespace = %d %s, want 403", status, body)
+	}
+}
+
 func TestOIDCKeyCacheAndRotation(t *testing.T) {
 	p := newIDP(t, httptest.NewServer)
 	first, second := ecKey(t, elliptic.P256()), ecKey(t, elliptic.P256())
