@@ -802,7 +802,7 @@ jobs:
           EOF
           render -f /tmp/egress-ports-values.yaml --show-only templates/configmap-tag-refresh-egress.yaml \
             | sed -n '/httpRules:/,$p' | sed 's/^    //' > /tmp/egress-ports.yaml
-          diff - /tmp/egress-ports.yaml <<'EOF'
+          diff -u -B - /tmp/egress-ports.yaml <<'EOF'
           httpRules:
           - hostnames:
             - foo.example.svc.cluster.local
