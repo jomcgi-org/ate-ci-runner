@@ -279,7 +279,12 @@ func TestOIDCClaims(t *testing.T) {
 		{"control character", "", jwt.MapClaims{"sub": "a\nb"}, ""},
 		{"long user", "", jwt.MapClaims{"sub": strings.Repeat("a", 257)}, ""},
 		{"other claim missing", "email", nil, ""},
-		{"groups of a wrong type", "", jwt.MapClaims{"groups": "dev"}, ""},
+		{"email by pointer", "/email", jwt.MapClaims{"email": "a@example.com"}, "a@example.com"},
+		{"unverified email by pointer", "/email", jwt.MapClaims{"email": "a@example.com", "email_verified": false}, ""},
+		{"nested user", "/a~1b/id", jwt.MapClaims{"a/b": map[string]any{"id": "bob"}}, "bob"},
+		{"nested user missing", "/a~1b/id", jwt.MapClaims{"a/b": map[string]any{}}, ""},
+		{"nested user of a wrong type", "/a~1b", jwt.MapClaims{"a/b": map[string]any{"id": "bob"}}, ""},
+		{"groups of a wrong type", "", jwt.MapClaims{"groups": 7}, ""},
 		{"group of a wrong type", "", jwt.MapClaims{"groups": []any{"dev", 1}}, ""},
 	} {
 		cfg := p.config()
@@ -287,6 +292,117 @@ func TestOIDCClaims(t *testing.T) {
 		got, err := newVerifier(t, cfg).identify(bearerRequest(sign(t, jwt.SigningMethodES256, "k", key, p.claims(tc.claims))))
 		if got.id != tc.want || (err == nil) != (tc.want != "") {
 			t.Errorf("%s: %+v, %v, want %q", tc.name, got, err, tc.want)
+		}
+	}
+}
+
+func TestLookupClaim(t *testing.T) {
+	claims := map[string]any{
+		"sub": "alice", "a.b": "dotted", "null": nil,
+		"actor.ate.dev": map[string]any{"atespace": "factory", "deep": map[string]any{"x": 1.0}},
+		"a/b":           map[string]any{"c~d": "both"},
+		"~1":            "tilde one", "/": "slash",
+		"list": []any{"x"},
+	}
+	for _, tc := range []struct {
+		path string
+		want any
+		ok   bool
+	}{
+		{"sub", "alice", true},
+		{"a.b", "dotted", true},
+		{"a/b/c~d", nil, false}, // no pointer without the leading slash
+		{"actor.ate.dev/atespace", nil, false},
+		{"", nil, false},
+		{"/sub", "alice", true},
+		{"/null", nil, true},
+		{"/actor.ate.dev/atespace", "factory", true},
+		{"/actor.ate.dev/deep/x", 1.0, true},
+		{"/a~1b/c~0d", "both", true},
+		{"/~01", "tilde one", true}, // ~1 is unescaped first
+		{"/~1", "slash", true},
+		{"/actor.ate.dev/missing", nil, false},
+		{"/missing/atespace", nil, false},
+		{"/sub/x", nil, false},
+		{"/null/x", nil, false},
+		{"/list/0", nil, false},
+		{"/", nil, false},
+		{"/sub~2", nil, false},
+	} {
+		if got, ok := lookupClaim(claims, tc.path); got != tc.want || ok != tc.ok {
+			t.Errorf("%q: %v, %v, want %v, %v", tc.path, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestOIDCGroups(t *testing.T) {
+	p := newIDP(t, httptest.NewServer)
+	key := ecKey(t, elliptic.P256())
+	p.keys = []map[string]any{jwkOf(t, "k", &key.PublicKey)}
+	for _, tc := range []struct {
+		name, claim string
+		claims      jwt.MapClaims
+		want        []string
+		ok          bool
+	}{
+		{"list", "groups", jwt.MapClaims{"groups": []string{"a", "b"}}, []string{"a", "b"}, true},
+		{"empty list", "groups", jwt.MapClaims{"groups": []string{}}, nil, true},
+		{"missing", "groups", nil, nil, true},
+		{"not configured", "", jwt.MapClaims{"groups": 7}, nil, true},
+		{"one string", "groups", jwt.MapClaims{"groups": "a"}, []string{"a"}, true},
+		{"one exact string", "groups", jwt.MapClaims{"groups": " a,b "}, []string{" a,b "}, true},
+		{"nested list", "/realm_access/roles", jwt.MapClaims{"realm_access": map[string]any{"roles": []string{"a"}}}, []string{"a"}, true},
+		{"nested string", "/a/b", jwt.MapClaims{"a": map[string]any{"b": "c"}}, []string{"c"}, true},
+		{"nested missing", "/a/b", jwt.MapClaims{"a": map[string]any{}}, nil, true},
+		{"empty string", "groups", jwt.MapClaims{"groups": ""}, nil, false},
+		{"nested empty string", "/a/b", jwt.MapClaims{"a": map[string]any{"b": ""}}, nil, false},
+		{"number", "groups", jwt.MapClaims{"groups": 7}, nil, false},
+		{"bool", "groups", jwt.MapClaims{"groups": true}, nil, false},
+		{"object", "groups", jwt.MapClaims{"groups": map[string]any{"a": "b"}}, nil, false},
+		{"null", "/a/b", jwt.MapClaims{"a": map[string]any{"b": nil}}, nil, false},
+		{"mixed list", "groups", jwt.MapClaims{"groups": []any{"a", 1}}, nil, false},
+	} {
+		cfg := p.config()
+		cfg.OIDCGroupsClaim = tc.claim
+		got, err := newVerifier(t, cfg).identify(bearerRequest(sign(t, jwt.SigningMethodES256, "k", key, p.claims(tc.claims))))
+		if !slices.Equal(got.groups, tc.want) || (err == nil) != tc.ok {
+			t.Errorf("%s: %q, %v, want %q", tc.name, got.groups, err, tc.want)
+		}
+	}
+}
+
+// Agent Substrate signs the tokens of actors, and of workers that act for them, with the same keys.
+func TestOIDCSubstrateActorTokens(t *testing.T) {
+	p := newIDP(t, httptest.NewServer)
+	key := ecKey(t, elliptic.P256())
+	p.keys = []map[string]any{jwkOf(t, "k", &key.PublicKey)}
+	identity := func(atespace string) map[string]any {
+		return map[string]any{"atespace": atespace, "actorName": "agent-1", "actorUID": "4f9c3a1e"}
+	}
+	headers := func(claims jwt.MapClaims) http.Header {
+		claims["aud"] = []string{"ate"}
+		return http.Header{"Authorization": {"Bearer " + sign(t, jwt.SigningMethodES256, "k", key, p.claims(claims))}}
+	}
+	actor := headers(jwt.MapClaims{"sub": "actor/factory/agent-1", "actor.ate.dev": identity("factory")})
+	other := headers(jwt.MapClaims{"sub": "actor/other/agent-1", "actor.ate.dev": identity("other")})
+	worker := headers(jwt.MapClaims{"sub": "worker-for-actor/factory/agent-1", "worker-for-actor.ate.dev": identity("factory")})
+	for name, limit := range map[string]func(*Config){
+		"allowed": func(c *Config) { c.AllowedGroups = []string{"factory"} },
+		"admin":   func(c *Config) { c.AdminGroups, c.AllowedUsers = []string{"factory"}, []string{"root"} },
+	} {
+		h := newHarness(t, func(c *Config) {
+			c.AllowUnauthenticated = false
+			c.OIDCIssuer, c.OIDCAudience, c.OIDCGroupsClaim = p.srv.URL, "ate", "/actor.ate.dev/atespace"
+			limit(c)
+		})
+		for _, call := range []struct {
+			who     string
+			headers http.Header
+			want    int
+		}{{"actor", actor, 200}, {"actor of another atespace", other, 403}, {"worker for the actor", worker, 403}} {
+			if status, body := h.call(http.MethodGet, "/v1/sessions", call.headers); status != call.want {
+				t.Errorf("%s: %s: %d %s, want %d", name, call.who, status, body, call.want)
+			}
 		}
 	}
 }

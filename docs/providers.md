@@ -124,8 +124,26 @@ export ATE_REMOTE_TOKEN_CMD='my-idp-cli print-token --audience=ate-ci-runner'
 ate-ci-runner exec -- make test
 ```
 
+- **Claims:** `userClaim` and `groupsClaim` are names of top-level claims. A value that starts with `/` is a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901) to a nested claim, such as `/realm_access/roles`. In a pointer, write `~1` for `/` and `~0` for `~`. The groups claim is a list of strings, or one string that names one group.
 - **Private issuer:** put its CA bundle in a ConfigMap and set `oidc.caConfigMap`.
-- **Network policy:** `cilium` mode opens only an external DNS hostname (not IP literals or `.svc` cluster hosts) on the port of `oidc.jwksUrl`, or else of `oidc.issuer`. If discovery returns another host or port for the keys, set `oidc.jwksUrl`. For an issuer on an IP literal, inside the cluster, or on a port other than 443 in `kubernetes` mode, add an `extraEgress` rule (and `cilium.dnsHostnames` if needed).
+- **Network policy:** `cilium` mode opens only an external DNS hostname (not IP literals or `.svc` cluster hosts) on the port of `oidc.jwksUrl`, or else of `oidc.issuer`. If discovery returns another host or port for the keys, set `oidc.jwksUrl`. For an issuer on an IP literal, inside the cluster, or on a port other than 443 in `kubernetes` mode, add an `extraEgress` rule (and `cilium.dnsHostnames` if needed). `oidc.useSubstrateCA` adds the rules for `ate-idp-server`.
+
+**Substrate actors as users:** the controller can verify the actor JWTs of Agent Substrate. `useSubstrateCA: true` trusts the CA of `ate-idp-server`, which the pods already mount. It cannot be combined with `caConfigMap`.
+
+```yaml
+provider:
+  type: remote
+  remote:
+    auth:
+      oidc:
+        issuer: https://idp.ate-system.svc
+        audience: ate-ci-runner
+        groupsClaim: /actor.ate.dev/atespace
+        useSubstrateCA: true
+      allowedGroups: [my-atespace]
+```
+
+Set `allowedGroups`: without an allowlist, the actors of every atespace, and the workers that act for them, may use the API. The user is `actor/<atespace>/<name>`.
 
 **Authenticating proxy:** the proxy sends the user in a header, and its own credentials from `existingSecret`.
 

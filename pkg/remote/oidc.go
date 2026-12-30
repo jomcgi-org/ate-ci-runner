@@ -120,7 +120,8 @@ func (v *oidcVerifier) identify(r *http.Request) (principal, error) {
 		return principal{}, err
 	}
 
-	id, ok := claims[v.cfg.OIDCUserClaim].(string)
+	value, _ := lookupClaim(claims, v.cfg.OIDCUserClaim)
+	id, ok := value.(string)
 	if !ok {
 		return principal{}, fmt.Errorf("the token has no string claim %q", v.cfg.OIDCUserClaim)
 	}
@@ -128,22 +129,85 @@ func (v *oidcVerifier) identify(r *http.Request) (principal, error) {
 		return principal{}, err
 	}
 	// At many issuers, users can enter any address until they verify it.
-	if verified, ok := claims["email_verified"]; ok && v.cfg.OIDCUserClaim == "email" && verified != true {
+	isEmail := strings.TrimPrefix(v.cfg.OIDCUserClaim, "/") == "email"
+	if verified, ok := claims["email_verified"]; ok && isEmail && verified != true {
 		return principal{}, errors.New("the email address in the token is not verified")
 	}
 	p := principal{id: id}
-	if value, ok := claims[v.cfg.OIDCGroupsClaim]; ok && v.cfg.OIDCGroupsClaim != "" {
-		list, isList := value.([]any)
-		for _, item := range list {
-			group, isString := item.(string)
-			isList = isList && isString
-			p.groups = append(p.groups, group)
-		}
-		if !isList {
-			return principal{}, fmt.Errorf("the token claim %q is not a list of strings", v.cfg.OIDCGroupsClaim)
+	if v.cfg.OIDCGroupsClaim == "" {
+		return p, nil
+	}
+	if value, ok := lookupClaim(claims, v.cfg.OIDCGroupsClaim); ok {
+		if p.groups, ok = parseGroups(value); !ok {
+			return principal{}, fmt.Errorf("the token claim %q is not a list of strings or a non-empty string", v.cfg.OIDCGroupsClaim)
 		}
 	}
 	return p, nil
+}
+
+// lookupClaim returns the claim at path: the name of a top-level claim, or an RFC 6901 JSON
+// Pointer if path starts with "/". A pointer goes only through objects, not through lists.
+func lookupClaim(claims map[string]any, path string) (any, bool) {
+	if !strings.HasPrefix(path, "/") {
+		value, ok := claims[path]
+		return value, ok
+	}
+	segments, err := parseClaimPointer(path)
+	if err != nil {
+		return nil, false
+	}
+	var value any = claims
+	for _, segment := range segments {
+		object, ok := value.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if value, ok = object[segment]; !ok {
+			return nil, false
+		}
+	}
+	return value, true
+}
+
+// parseClaimPointer splits an RFC 6901 JSON Pointer into its unescaped segments. Unlike the RFC, it
+// refuses empty segments, which are more likely a mistake than a claim with an empty name.
+func parseClaimPointer(pointer string) ([]string, error) {
+	rest, ok := strings.CutPrefix(pointer, "/")
+	if !ok {
+		return nil, errors.New("a JSON Pointer must start with /")
+	}
+	segments := strings.Split(rest, "/")
+	for i, segment := range segments {
+		if segment == "" {
+			return nil, errors.New("a JSON Pointer must not have empty segments")
+		}
+		// Without the valid escapes, no ~ may be left.
+		if strings.Contains(strings.NewReplacer("~0", "", "~1", "").Replace(segment), "~") {
+			return nil, errors.New("a JSON Pointer may have ~ only in the escapes ~0 and ~1")
+		}
+		// In this order, so that ~01 becomes ~1 and not /.
+		segments[i] = strings.ReplaceAll(strings.ReplaceAll(segment, "~1", "/"), "~0", "~")
+	}
+	return segments, nil
+}
+
+// parseGroups reads a list of groups, or a string that names one group.
+func parseGroups(value any) ([]string, bool) {
+	switch value := value.(type) {
+	case string:
+		return []string{value}, value != ""
+	case []any:
+		var groups []string
+		for _, item := range value {
+			group, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			groups = append(groups, group)
+		}
+		return groups, true
+	}
+	return nil, false
 }
 
 func (v *oidcVerifier) keyFor(token *jwt.Token) (any, error) {

@@ -69,6 +69,13 @@ func (c Config) ValidateAuth() error {
 				return fmt.Errorf("remote OIDC JWKS URL: %w", err)
 			}
 		}
+		for _, claim := range []string{c.OIDCUserClaim, c.OIDCGroupsClaim} {
+			if strings.HasPrefix(claim, "/") {
+				if _, err := parseClaimPointer(claim); err != nil {
+					return fmt.Errorf("remote OIDC user or groups claim %q: %w", claim, err)
+				}
+			}
+		}
 	}
 	return nil
 }

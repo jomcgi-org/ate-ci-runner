@@ -82,7 +82,9 @@ With `provider.type: remote`, a client can run any command in a sandbox. The san
 - **Trusted header with `allowUnauthenticated: true`:** network access is the only proof that a request comes from the proxy. Limit `networkPolicy.remoteIngress` to the proxy pods.
 - **OIDC keys:** the controller caches them for 15 minutes, so a withdrawn key can stay valid that long. An unknown key ID causes at most one fetch every 30 seconds. If the keys expire while the issuer is down, requests get `503`.
 - **OIDC audience:** use an audience of its own for this API. Otherwise, a token that another service receives also works here.
-- **OIDC user claim:** the default is `sub`. Choose another claim only if the issuer never lets a user set it to the value of someone else. With `email`, the controller refuses a token whose `email_verified` claim is not `true`.
+- **OIDC user claim:** the default is `sub`. Choose another claim only if the issuer never lets a user set it to the value of someone else. With `email` or `/email`, the controller refuses a token whose `email_verified` claim is not `true`.
+- **OIDC groups claim:** a token without the claim has no groups. An empty string, or a value that is not a string or a list of strings, gets `401`.
+- **Substrate actor JWTs:** the same keys also sign `worker-for-actor` tokens. Set `groupsClaim: /actor.ate.dev/atespace` and `allowedGroups`: only the token of an actor has this claim, so other tokens get `403`. Do not also list the `worker-for-actor/...` users in `allowedUsers` or `adminUsers`.
 - **Allowlists:** if `allowedUsers` or `allowedGroups` is set, any other caller gets `403`. If both are empty, every authenticated user may use the API. Names are case-sensitive.
 - **Admins:** `adminUsers` and `adminGroups` can list, read and delete the sessions of all users. They cannot run commands in them.
 - **Shared by all users:** the egress policy, the snapshot and the workers. Authentication per user does not separate those.

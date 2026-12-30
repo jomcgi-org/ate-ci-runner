@@ -98,13 +98,17 @@ provider:
         # Key set URL (default: from OIDC discovery). networkPolicy.mode=cilium allows only the host
         # of this URL, or else of the issuer.
         jwksUrl: ""
-        # Claim with the user ID (default: sub).
+        # Claim with the user ID (default: sub). A claim that starts with "/" is a JSON Pointer to a
+        # nested claim, e.g. /realm_access/roles.
         userClaim: ""
-        # Claim with the list of groups.
+        # Claim with a list of groups, or with one group as a string.
         groupsClaim: ""
         # ConfigMap with the CA bundle of a private issuer.
         caConfigMap: ""
         caKey: ca.crt
+        # Trust the CA of Substrate's own services instead of caConfigMap, and let networkPolicy reach
+        # ate-idp-server. For the issuer of the actor JWTs, https://idp.ate-system.svc.
+        useSubstrateCA: false
       # Users and groups that may use the API. If both are empty, every authenticated user may.
       allowedUsers: []
       allowedGroups: []

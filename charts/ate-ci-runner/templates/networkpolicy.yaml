@@ -83,6 +83,20 @@ spec:
           protocol: TCP
         - port: 8443
           protocol: TCP
+    {{- if $oidc.substrateIDP }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $substrateNS | quote }}
+          podSelector:
+            matchLabels:
+              app: ate-idp-server
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 8443
+          protocol: TCP
+    {{- end }}
     {{- with .Values.networkPolicy.kubernetes.egressHttpsCIDRs }}
     - to:
         {{- range . }}
@@ -430,8 +444,15 @@ spec:
               {{- range .Values.networkPolicy.cilium.dnsPatterns }}
               - matchPattern: {{ . | quote }}
               {{- end }}
-              {{- if $oidc }}
+              {{- if $oidc.host }}
               - matchName: {{ $oidc.host | quote }}
+              {{- end }}
+              {{- with $oidc.clusterHost }}
+              - matchPattern: {{ printf "%s*" . | quote }}
+              {{- end }}
+              {{- with $oidc.clusterFQDN }}
+              {{- /* The * above does not match dots, and resolvers add the cluster domain. */}}
+              - matchName: {{ . | quote }}
               {{- end }}
     - toEndpoints:
         - matchLabels:
@@ -451,6 +472,18 @@ spec:
               protocol: TCP
             - port: "8443"
               protocol: TCP
+    {{- if $oidc.substrateIDP }}
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $substrateNS | quote }}
+            app: ate-idp-server
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "8443"
+              protocol: TCP
+    {{- end }}
     - toFQDNs:
         {{- range .Values.networkPolicy.cilium.dnsHostnames }}
         - matchName: {{ . | quote }}
@@ -462,7 +495,7 @@ spec:
         - ports:
             - port: "443"
               protocol: TCP
-    {{- if $oidc }}
+    {{- if $oidc.host }}
     - toFQDNs:
         - matchName: {{ $oidc.host | quote }}
       toPorts:
