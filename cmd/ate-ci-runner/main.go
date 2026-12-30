@@ -53,6 +53,8 @@ func main() {
 	case "exec":
 		// The remote command owns stdout and the exit code.
 		os.Exit(runExec(os.Args[2:], os.Stdout, os.Stderr))
+	case "pull":
+		os.Exit(runPull(os.Args[2:], os.Stderr))
 	case "refresh":
 		err = runRefresh(os.Args[2:], logger)
 	case "refresh-tag":
@@ -93,6 +95,8 @@ Usage:
   ate-ci-runner serve            [flags]   Run the CI runner controller (github, webhook, or remote provider)
   ate-ci-runner exec             [flags] -- <command> [args...]
                                            Run a command with the local working tree on a warm remote session
+  ate-ci-runner pull             [flags] <remote-path> [local-path]
+                                           Copy files from the workspace of a remote session
   ate-ci-runner agent            [flags]   Run the in-sandbox golden-snapshot actor entrypoint
   ate-ci-runner seed-build       [flags]   Build and push a 3-layer warm seed OCI image (no Docker needed)
   ate-ci-runner refresh          [flags]   Reconcile a seed OCI tag to a blue/green golden ActorTemplate

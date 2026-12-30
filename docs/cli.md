@@ -4,6 +4,7 @@
 |---|---|---|
 | `serve` | Controller Deployment | Turns CI jobs or remote commands into Substrate actors and exports demand metrics |
 | `exec` | Local git worktree | Runs a command in a [remote session](providers.md#remote-sessions) |
+| `pull` | Local git worktree | Copies files from a [remote session](providers.md#copy-files-back) to this machine |
 | `agent` | Sandbox (PID 1) | Warms the workspace, then starts one job or a series of remote commands |
 | `refresh-tag` | `tagRefresh` CronJob | Publishes incremental snapshot tags for a Git ref |
 | `refresh` | `seedRefresh` CronJob | Resolves a seed image tag to a digest and rolls the `ActorTemplate` |
@@ -23,6 +24,7 @@ With `--tag-prefix` (Helm: `substrate.tagPrefix`), `serve` forks runners from th
 - **Startup warmup:** `--warmup-cmd` (`WARMUP_CMD`) runs once before Substrate captures the golden snapshot.
 - **Incremental warmup:** `--warm-cmd` (`AGENT_WARM_CMD`) runs on `POST /warm`. The first job or remote command [locks this endpoint](../SECURITY.md#snapshot-tag-isolation).
 - **Git sync:** with `--warm-git-sync` (`AGENT_WARM_GIT_SYNC`), the agent checks out the target revision before each `POST /warm` command. See [warm from a script in the repository](#warm-from-a-script-in-the-repository).
+- **File reads:** `GET /files` and `GET /files/list` read the workspace. `--allow-file-root` (repeatable; `AGENT_ALLOW_FILE_ROOTS` as a JSON array; Helm: `seedRefresh.allowFileRoots`) also allows a directory outside of it that a workspace symlink leads to. They return `409` during a warm command, a job or a remote command.
 - **Egress CA:** the agent adds Substrate's egress-mitm CA to the trust bundle of each process it starts.
 - **Orphan reaping:** as Linux PID 1, the agent reaps orphaned processes, so clients can detect a stopped daemon.
 

@@ -109,10 +109,11 @@ func (a *agentRuntime) DeleteRunner(_ context.Context, name, _ string) error {
 	return nil
 }
 
-func startRemote(t *testing.T, workspace string) (*agentRuntime, string) {
+// startRemote runs the API and one agent for all sessions. The files of fileRoots can be read through a symlink.
+func startRemote(t *testing.T, workspace string, fileRoots ...string) (*agentRuntime, string) {
 	t.Helper()
 	cfg := agent.DefaultConfig()
-	cfg.WorkspaceDir = workspace
+	cfg.WorkspaceDir, cfg.AllowedFileRoots = workspace, fileRoots
 	cfg.DefaultWorkDir = filepath.Join("/tmp", "ate-exec-test-work")
 	cfg.CombinedCABundle = filepath.Join(t.TempDir(), "ca.crt")
 	t.Cleanup(func() { _ = os.RemoveAll(cfg.DefaultWorkDir) })
@@ -388,6 +389,11 @@ func TestExecUsageErrors(t *testing.T) {
 		{[]string{server, "--header=User-Agent=x", "true"}, "cannot set User-Agent"},
 		{[]string{server, "--header=authorization=Bearer x", "true"}, "cannot set Authorization"},
 		{[]string{server, "--auth-header=X-Mesh-Authorization", "--header=x-mesh-authorization=x", "true"}, "cannot set X-Mesh-Authorization"},
+		{[]string{server, "--output=", "true"}, "path is empty"},
+		{[]string{server, "--output=a:", "true"}, "REMOTE:LOCAL"},
+		{[]string{server, "--output=/etc/passwd:x", "true"}, "is absolute"},
+		{[]string{server, "--output=a", "--output=../b", "true"}, "contains \"..\""},
+		{[]string{server, "--output=[a", "true"}, "invalid pattern"},
 		{[]string{server, "--unknown", "true"}, "not defined"},
 	} {
 		var stdout, stderr bytes.Buffer

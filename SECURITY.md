@@ -68,6 +68,7 @@ With `remote.enabled: true` or `provider.type: remote`, a client can run any com
 - **Egress:** `egress` applies to every session in the release, so avoid adding single-user credentials or broader cache write access than all session callers should share.
 - **Isolation:** sessions never become snapshots, and CI jobs never run inside them. Commands in the same session share a sandbox.
 - **Uploads:** they are size-limited. The agent writes only below the workspace, never through a symlink, and never into `.git`.
+- **Downloads:** the agent reads only regular files in the workspace and in `seedRefresh.allowFileRoots`. It resolves symlinks first, and refuses `.git` and every other target. This prevents accidents; it does not limit the caller, whose commands can read the whole sandbox. The CLI does not trust the sandbox: it refuses absolute paths, `..`, `.git`, links and local symlinks in what it receives. Treat the content of a file as output of untrusted code.
 
 ### Authentication per user
 
@@ -79,7 +80,7 @@ With `remote.enabled: true` or `provider.type: remote`, a client can run any com
 | Credentials | The proxy sends the Bearer token or v1 HMAC of `existingSecret` | The signing keys of the issuer |
 | Refused with `401` | A missing, repeated, blank or malformed header; more than 256 bytes | A wrong `iss`, `aud`, `exp`, `nbf` or signature; no `exp`; an HMAC or `none` algorithm |
 
-- **Trusted header:** whoever has the proxy's credentials can act as any user, so give them only to the proxy. The proxy must remove `identityHeader` and `groupsHeader` from client requests. An HMAC signature does not cover these headers or the query, so use TLS between the proxy and the API.
+- **Trusted header:** whoever has the proxy's credentials can act as any user, so give them only to the proxy. The proxy must remove `identityHeader` and `groupsHeader` from client requests. An HMAC signature does not cover these headers or the query, which holds the path of a download, so use TLS between the proxy and the API.
 - **Trusted header with `allowUnauthenticated: true`:** network access is the only proof that a request comes from the proxy. Limit `networkPolicy.remoteIngress` to the proxy pods.
 - **OIDC keys:** the controller caches them for 15 minutes, so a withdrawn key can stay valid that long. An unknown key ID causes at most one fetch every 30 seconds. If the keys expire while the issuer is down, requests get `503`.
 - **OIDC audience:** use an audience of its own for this API. Otherwise, a token that another service receives also works here.
@@ -88,7 +89,7 @@ With `remote.enabled: true` or `provider.type: remote`, a client can run any com
 - **OIDC groups claim:** a token without the claim has no groups. An empty string, or a value that is not a string or a list of strings, gets `401`.
 - **Substrate actor JWTs:** the same keys also sign `worker-for-actor` tokens. Set `groupsClaim: /actor.ate.dev/atespace` and `allowedGroups`: only the token of an actor has this claim, so other tokens get `403`. Do not also list the `worker-for-actor/...` users in `allowedUsers` or `adminUsers`.
 - **Allowlists:** if `allowedUsers` or `allowedGroups` is set, any other caller gets `403`. If both are empty, every authenticated user may use the API. Names are case-sensitive.
-- **Admins:** `adminUsers` and `adminGroups` can list, read and delete the sessions of all users. They cannot run commands in them.
+- **Admins:** `adminUsers` and `adminGroups` can list, delete and read the state of the sessions of all users. They cannot run commands in them or read their files.
 - **Shared by all users:** the egress policy, the snapshot and the workers. Authentication per user does not separate those.
 
 ## Privilege inventory
