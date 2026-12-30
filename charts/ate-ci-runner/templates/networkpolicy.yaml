@@ -1,5 +1,6 @@
 {{- $substrateNS := default "ate-system" .Values.networkPolicy.substrateNamespace -}}
 {{- $api := include "ate-ci-runner.httpAPI" . | fromYaml -}}
+{{- $oidc := include "ate-ci-runner.oidcEgress" . | fromYaml -}}
 {{- if eq .Values.networkPolicy.mode "kubernetes" }}
 # Standard networking.k8s.io/v1 NetworkPolicies with strict per-component isolation
 # (controller, seed-refresh, seed-builder, and workerPool) for any Kubernetes CNI.
@@ -429,6 +430,9 @@ spec:
               {{- range .Values.networkPolicy.cilium.dnsPatterns }}
               - matchPattern: {{ . | quote }}
               {{- end }}
+              {{- if $oidc }}
+              - matchName: {{ $oidc.host | quote }}
+              {{- end }}
     - toEndpoints:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: {{ $substrateNS | quote }}
@@ -458,6 +462,14 @@ spec:
         - ports:
             - port: "443"
               protocol: TCP
+    {{- if $oidc }}
+    - toFQDNs:
+        - matchName: {{ $oidc.host | quote }}
+      toPorts:
+        - ports:
+            - port: {{ $oidc.port | quote }}
+              protocol: TCP
+    {{- end }}
     {{- if include "ate-ci-runner.needsKubeAPI" . }}
     - toEntities:
         - kube-apiserver

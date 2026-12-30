@@ -377,7 +377,7 @@ func (h *harness) hang(id string) (disconnect func()) {
 func (h *harness) state(id string) State {
 	h.c.mu.Lock()
 	defer h.c.mu.Unlock()
-	if s := h.c.sessions[id]; s != nil {
+	if s := h.c.sessions[sessionKey{id: id}]; s != nil {
 		return s.state
 	}
 	return ""

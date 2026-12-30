@@ -406,7 +406,9 @@ const remoteActorPrefix = "ci-remote-"
 func remoteFlags(fs *flag.FlagSet) *remote.Config {
 	cfg := remote.DefaultConfig()
 	fs.StringVar(&cfg.ListenAddr, "remote-addr", cfg.ListenAddr, "Listen address for the remote session HTTP API")
-	fs.BoolVar(&cfg.AllowUnauthenticated, "remote-allow-unauthenticated", false, "Accept remote exec requests without credentials (only for an address that untrusted clients cannot reach)")
+	remoteAuthFlags(fs, &cfg)
+	fs.IntVar(&cfg.MaxActivePerUser, "remote-max-active-per-user", 0, "Maximum sessions of one user that hold a worker (0 for no limit per user)")
+	fs.IntVar(&cfg.MaxSuspendedPerUser, "remote-max-suspended-per-user", 0, "Maximum suspended sessions of one user (0 for no limit per user)")
 	fs.DurationVar(&cfg.IdleSuspend, "remote-idle-suspend", cfg.IdleSuspend, "Suspend a session that ran no command for this long, which frees its worker")
 	fs.DurationVar(&cfg.SessionTTL, "remote-session-ttl", cfg.SessionTTL, "Delete a session that ran no command for this long")
 	fs.DurationVar(&cfg.StaleSuspendedTTL, "remote-stale-suspended-ttl", cfg.StaleSuspendedTTL, "Delete a suspended session this long after its last command if a newer snapshot tag exists")
@@ -419,6 +421,37 @@ func remoteFlags(fs *flag.FlagSet) *remote.Config {
 		return parseMiB(v, &cfg.MaxBodyBytes)
 	})
 	return &cfg
+}
+
+// remoteAuthFlags registers the authentication flags of the remote provider, which doctor checks
+// too.
+func remoteAuthFlags(fs *flag.FlagSet, cfg *remote.Config) {
+	fs.BoolVar(&cfg.AllowUnauthenticated, "remote-allow-unauthenticated", false, "Accept remote exec requests without credentials (only for an address that untrusted clients cannot reach)")
+	fs.StringVar(&cfg.IdentityHeader, "remote-identity-header", "", "Header in which a trusted proxy sends the user, such as X-Forwarded-User; it turns on sessions per user")
+	fs.StringVar(&cfg.GroupsHeader, "remote-groups-header", "", "Header in which the proxy sends the comma-separated groups of the user")
+	fs.StringVar(&cfg.OIDCIssuer, "remote-oidc-issuer", "", "OIDC issuer URL whose JWT bearer tokens identify users; it turns on sessions per user and replaces the shared secret")
+	fs.StringVar(&cfg.OIDCAudience, "remote-oidc-audience", "", "Audience that a token must have (required with --remote-oidc-issuer)")
+	fs.StringVar(&cfg.OIDCJWKSURL, "remote-oidc-jwks-url", "", "Key set URL of the issuer (default: from OIDC discovery)")
+	fs.StringVar(&cfg.OIDCUserClaim, "remote-oidc-user-claim", "sub", "Token claim with the user ID")
+	fs.StringVar(&cfg.OIDCGroupsClaim, "remote-oidc-groups-claim", "", "Token claim with the list of groups")
+	fs.StringVar(&cfg.OIDCCAFile, "remote-oidc-ca-file", "", "CA bundle PEM path for the issuer (default: the system CAs)")
+	for _, list := range []struct {
+		name, usage string
+		dst         *[]string
+	}{
+		{"remote-allowed-users", "Comma-separated users who may use the API (default: with no allowed users or groups, every authenticated user)", &cfg.AllowedUsers},
+		{"remote-allowed-groups", "Comma-separated groups whose members may use the API", &cfg.AllowedGroups},
+		{"remote-admin-users", "Comma-separated users who may also list and delete the sessions of others", &cfg.AdminUsers},
+		{"remote-admin-groups", "Comma-separated groups whose members may also list and delete the sessions of others", &cfg.AdminGroups},
+	} {
+		fs.Func(list.name, list.usage, func(v string) error {
+			// An empty allowlist would admit everyone.
+			if *list.dst = splitCSV(v); len(*list.dst) == 0 {
+				return errors.New("the list is empty")
+			}
+			return nil
+		})
+	}
 }
 
 // applyRemoteDefaults replaces shared flag defaults that do not suit the remote provider.

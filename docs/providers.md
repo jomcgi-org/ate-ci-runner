@@ -84,6 +84,9 @@ ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 | `--refresh` | Fork a new sandbox first. |
 | `--timeout` | Limit for the whole exec, including the wait for a free worker (default `30m`). |
 | `--quiet` | No status messages. |
+| `--token-cmd` | Shell command that prints the Bearer token (or `ATE_REMOTE_TOKEN_CMD`). It has 30 seconds. `exec` runs it again if the token expires during the wait for a worker. |
+| `--auth-header` | Header for the Bearer token (or `ATE_REMOTE_AUTH_HEADER`; default `Authorization`). |
+| `--header KEY=VALUE` | Extra request header for a proxy, repeatable. Other local users can see it. |
 
 `exec` exits with the command's exit code, or with one of these:
 
@@ -96,6 +99,50 @@ ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 
 A command never starts twice. If the start response is lost (for example, on a router `502`), `exec` warns that the command may have started, exits `125`, and the controller deletes that sandbox.
 
+### Separate the users
+
+By default, all clients share one token and all sessions. `provider.remote.auth` identifies each user and gives them separate sessions, even for the same session ID. Read [the security notes](../SECURITY.md#authentication-per-user) first.
+
+**OIDC:** the controller verifies the JWT of each request. No Secret is necessary.
+
+```yaml
+provider:
+  type: remote
+  remote:
+    maxActivePerUser: 1
+    auth:
+      oidc:
+        issuer: https://idp.example.com
+        audience: ate-ci-runner
+        groupsClaim: groups
+      allowedGroups: [developers]
+      adminGroups: [platform]
+```
+
+```bash
+export ATE_REMOTE_TOKEN_CMD='my-idp-cli print-token --audience=ate-ci-runner'
+ate-ci-runner exec -- make test
+```
+
+- **Private issuer:** put its CA bundle in a ConfigMap and set `oidc.caConfigMap`.
+- **Network policy:** `cilium` mode opens only an external DNS hostname (not IP literals or `.svc` cluster hosts) on the port of `oidc.jwksUrl`, or else of `oidc.issuer`. If discovery returns another host or port for the keys, set `oidc.jwksUrl`. For an issuer on an IP literal, inside the cluster, or on a port other than 443 in `kubernetes` mode, add an `extraEgress` rule (and `cilium.dnsHostnames` if needed).
+
+**Authenticating proxy:** the proxy sends the user in a header, and its own credentials from `existingSecret`.
+
+```yaml
+provider:
+  type: remote
+  existingSecret: ci-remote-proxy-token
+  remote:
+    auth:
+      identityHeader: X-Forwarded-User
+      groupsHeader: X-Forwarded-Groups   # comma-separated
+```
+
+Clients then authenticate to the proxy, for example with `--auth-header=X-Mesh-Authorization` or `--header=CF-Access-Client-Id=...`.
+
+`maxActivePerUser` and `maxSuspendedPerUser` limit one user. At `maxActivePerUser`, the next session of a user suspends their own least recently used idle session, never one of another user. If all their sessions are running a command, the server returns `429`.
+
 ### Session lifecycle
 
 | State | Change |
@@ -104,7 +151,7 @@ A command never starts twice. If the start response is lost (for example, on a r
 | Running, but another session needs its worker | The least recently used idle session is suspended |
 | A newer snapshot tag exists | `invalidateOnNewTag` (`always`, `on-rebase` or `never`) decides whether the next command gets a new sandbox |
 | Suspended, a newer tag exists, idle for `staleSuspendedTTL` | Deleted |
-| Idle for `sessionTTL`, or more than `maxSuspended` suspended | Deleted |
+| Idle for `sessionTTL`, or more than `maxSuspended` (or `maxSuspendedPerUser`) suspended | Deleted |
 | Suspended, but no worker is free for 10 seconds | The next command forks a new sandbox, because standby CI runners in the atespace yield only to new sandboxes. If the fork gets no worker either, the suspended sandbox is kept |
 | Controller stops | All commands are cancelled and all sessions are deleted |
 
@@ -124,7 +171,9 @@ Active sessions count in `ate_ci_runner_actors_active` with `scale_set="remote"`
 | `GET /v1/sessions`, `GET /v1/sessions/{id}` | Session state |
 | `DELETE /v1/sessions/{id}` | Deletes an idle session |
 
-The API uses the webhook provider's authentication. See [SECURITY.md](../SECURITY.md#remote-provider) before you set `allowUnauthenticated`.
+With [authentication per user](#separate-the-users), a request applies to the sessions of the caller. Admins list all sessions, and can add `?owner=<user>` to `GET` and `DELETE`. A command always runs in a session of the caller. `403` means that the user or the owner is not allowed.
+
+Without it, the API uses the webhook provider's authentication. See [SECURITY.md](../SECURITY.md#remote-provider) before you set `allowUnauthenticated`.
 
 ## Adding a CI provider
 

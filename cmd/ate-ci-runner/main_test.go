@@ -9,11 +9,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/jomcgi-org/ate-ci-runner/pkg/doctor"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/remote"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 )
 
@@ -102,6 +104,13 @@ func TestRunServeRejectsUnsafeRemoteConfig(t *testing.T) {
 		{"--remote-idle-suspend=0s", "idle suspend"},
 		{"--remote-max-suspended=-1", "limits"},
 		{"--actor-prefix=", "actor prefix"},
+		{"--remote-groups-header=X-Groups", "identity header"},
+		{"--remote-oidc-issuer=https://idp.example", "audience is required"},
+		{"--remote-max-active-per-user=1", "limits per user"},
+		{"--remote-max-suspended-per-user=1", "limits per user"},
+		{"--remote-allowed-users=alice", "identity header"},
+		{"--remote-allowed-users=", "the list is empty"},
+		{"--remote-admin-groups= ,", "the list is empty"},
 	} {
 		err := runServe([]string{"--provider=remote", tc.arg}, slog.New(slog.DiscardHandler))
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -129,6 +138,31 @@ func TestRemoteFlagDefaults(t *testing.T) {
 		if *maxRunners != tc.max || *prefix != tc.prefix || cfg.MaxBodyBytes != 3<<20 {
 			t.Errorf("%v: max=%d prefix=%q body=%d", tc.args, *maxRunners, *prefix, cfg.MaxBodyBytes)
 		}
+	}
+}
+
+func TestRemoteAuthFlags(t *testing.T) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	cfg := remoteFlags(fs)
+	err := fs.Parse([]string{
+		"--remote-identity-header=X-User", "--remote-groups-header=X-Groups",
+		"--remote-oidc-issuer=https://idp.example", "--remote-oidc-audience=ate", "--remote-oidc-jwks-url=https://idp.example/keys",
+		"--remote-oidc-user-claim=email", "--remote-oidc-groups-claim=groups", "--remote-oidc-ca-file=/ca.pem",
+		"--remote-allowed-users=a, b", "--remote-allowed-groups=c", "--remote-admin-users=d", "--remote-admin-groups=e",
+		"--remote-max-active-per-user=1", "--remote-max-suspended-per-user=2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := remote.DefaultConfig()
+	want.IdentityHeader, want.GroupsHeader = "X-User", "X-Groups"
+	want.OIDCIssuer, want.OIDCAudience, want.OIDCJWKSURL = "https://idp.example", "ate", "https://idp.example/keys"
+	want.OIDCUserClaim, want.OIDCGroupsClaim, want.OIDCCAFile = "email", "groups", "/ca.pem"
+	want.AllowedUsers, want.AllowedGroups = []string{"a", "b"}, []string{"c"}
+	want.AdminUsers, want.AdminGroups = []string{"d"}, []string{"e"}
+	want.MaxActivePerUser, want.MaxSuspendedPerUser = 1, 2
+	if !reflect.DeepEqual(*cfg, want) {
+		t.Errorf("got %+v, want %+v", *cfg, want)
 	}
 }
 
@@ -190,6 +224,37 @@ func TestRunDoctorReportsEachCheck(t *testing.T) {
 	for _, bad := range []string{"--format=yaml", "--provider=gitlab"} {
 		if err := runDoctor([]string{bad}, &out); err == nil || errors.Is(err, errChecksFailed) {
 			t.Errorf("%s: got %v, want a usage error", bad, err)
+		}
+	}
+}
+
+func TestRunDoctorRemoteAuth(t *testing.T) {
+	provider := func(args ...string) doctor.Result {
+		t.Helper()
+		var out bytes.Buffer
+		args = append([]string{"--format=json", "--timeout=1s", "--provider=remote", "--github-secret-dir=/missing", "--ate-api-endpoint=127.0.0.1:1"}, args...)
+		if err := runDoctor(args, &out); !errors.Is(err, errChecksFailed) {
+			t.Fatalf("got %v, want errChecksFailed", err)
+		}
+		var report doctor.Report
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		return report.Checks[0]
+	}
+	for _, tc := range []struct {
+		args   []string
+		status doctor.Status
+		want   string
+	}{
+		{nil, doctor.StatusFail, "no token or hmac-secret"},
+		{[]string{"--remote-identity-header=X-User"}, doctor.StatusFail, "no token or hmac-secret"},
+		{[]string{"--remote-identity-header=X-User", "--remote-allow-unauthenticated"}, doctor.StatusWarn, "X-User"},
+		{[]string{"--remote-oidc-issuer=https://idp.example"}, doctor.StatusFail, "audience is required"},
+		{[]string{"--remote-oidc-issuer=http://127.0.0.1:1", "--remote-oidc-audience=ate"}, doctor.StatusFail, "OIDC discovery"},
+	} {
+		if res := provider(tc.args...); res.Name != "provider" || res.Status != tc.status || !strings.Contains(res.Message, tc.want) {
+			t.Errorf("%v: %+v", tc.args, res)
 		}
 	}
 }

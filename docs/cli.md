@@ -91,6 +91,8 @@ kubectl -n ate-system logs ate-ci-runner-doctor   # failed runs only; Helm delet
 
 Each check reports `pass`, `warn` or `fail`. Only `fail` gives a non-zero exit status. If a tag prefix is configured, a missing warm tag is a `warn`.
 
+For the `remote` provider with [OIDC](providers.md#separate-the-users), `doctor` fetches the issuer's signing keys instead of checking a Secret. If the API runs without credentials, the check is a `warn`.
+
 To see the report of a passing run, use the controller pod with the controller's own flag values (`--format=json` for JSON):
 
 ```bash

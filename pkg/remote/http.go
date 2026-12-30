@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -41,6 +43,7 @@ var errOutcomeUnknown = errors.New("the answer to the start of the command was l
 // sessionView is the JSON form of a session.
 type sessionView struct {
 	ID           string    `json:"id"`
+	Owner        string    `json:"owner,omitempty"`
 	Actor        string    `json:"actor"`
 	State        State     `json:"state"`
 	SourceTag    string    `json:"source_tag"`
@@ -52,7 +55,7 @@ type sessionView struct {
 
 func (s *session) view() sessionView {
 	return sessionView{
-		ID: s.id, Actor: s.actor, State: s.state, SourceTag: s.sourceTag, SeedRevision: s.revision,
+		ID: s.id, Owner: s.owner, Actor: s.actor, State: s.state, SourceTag: s.sourceTag, SeedRevision: s.revision,
 		BaseSHA: s.baseSHA, LastUsedAt: s.lastUsedAt.UTC(), CreatedAt: s.createdAt.UTC(),
 	}
 }
@@ -116,10 +119,10 @@ func rejectBrowsers(next http.Handler) http.Handler {
 
 // authorize checks the credentials against the digest of the complete body, or writes an error.
 func (c *Controller) authorize(w http.ResponseWriter, r *http.Request, digest [sha256.Size]byte) bool {
-	if c.auth == nil {
+	if c.auth.shared == nil {
 		return true
 	}
-	switch c.auth.Authorize(r, digest) {
+	switch c.auth.shared.Authorize(r, digest) {
 	case webhook.AuthOK:
 		return true
 	case webhook.AuthReplay:
@@ -130,18 +133,49 @@ func (c *Controller) authorize(w http.ResponseWriter, r *http.Request, digest [s
 	return false
 }
 
-func (c *Controller) precheck(w http.ResponseWriter, r *http.Request) bool {
-	if c.auth == nil || c.auth.Precheck(r) {
-		return true
+// identify resolves the caller before the body is read, or writes an error.
+func (c *Controller) identify(w http.ResponseWriter, r *http.Request) (principal, bool) {
+	caller, denied := c.auth.identify(r)
+	if denied == nil {
+		return caller, true
 	}
-	writeError(w, http.StatusUnauthorized, "unauthorized")
-	return false
+	if denied.reason != nil {
+		c.logDenied(r, caller, denied.reason)
+	}
+	writeError(w, denied.status, denied.msg)
+	return caller, false
 }
 
-// control wraps the small endpoints with authentication and the session ID check.
-func (c *Controller) control(next http.HandlerFunc) http.HandlerFunc {
+func (c *Controller) logDenied(r *http.Request, caller principal, reason error) {
+	c.logger.Info("remote request denied", slog.String("method", r.Method), slog.String("path", r.URL.Path),
+		ownerAttr(caller.id), slog.String("reason", reason.Error()))
+}
+
+// requestedOwner returns the owner query parameter, or "" without one. It writes an error if the
+// caller may not access the sessions of that owner.
+func (c *Controller) requestedOwner(w http.ResponseWriter, r *http.Request, caller principal, adminAccess bool) (string, bool) {
+	// A parameter that does not parse, repeats, or is empty must not fall back to the caller.
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	owners, hasOwner := query["owner"]
+	if err != nil || len(owners) > 1 || (hasOwner && owners[0] == "") {
+		writeError(w, http.StatusBadRequest, "invalid query")
+		return "", false
+	}
+	owner := query.Get("owner")
+	if owner == "" || owner == caller.id || (adminAccess && caller.admin) {
+		return owner, true
+	}
+	c.logDenied(r, caller, fmt.Errorf("no access to the sessions of %q", owner))
+	writeError(w, http.StatusForbidden, "no access to the sessions of another user")
+	return "", false
+}
+
+// control wraps the small endpoints with authentication, the session ID check, and the check of
+// the requested owner.
+func (c *Controller) control(next func(w http.ResponseWriter, r *http.Request, caller principal, owner string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !c.precheck(w, r) {
+		caller, ok := c.identify(w, r)
+		if !ok {
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxControlBody))
@@ -156,24 +190,38 @@ func (c *Controller) control(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid session id")
 			return
 		}
-		next(w, r)
+		if owner, ok := c.requestedOwner(w, r, caller, true); ok {
+			next(w, r, caller, owner)
+		}
 	}
 }
 
-func (c *Controller) handleList(w http.ResponseWriter, _ *http.Request) {
+// targetKey names the session of a request: one of the caller, unless it asks for another owner.
+func targetKey(r *http.Request, caller principal, owner string) sessionKey {
+	return sessionKey{owner: cmp.Or(owner, caller.id), id: r.PathValue("id")}
+}
+
+func (c *Controller) handleList(w http.ResponseWriter, _ *http.Request, caller principal, owner string) {
+	if !caller.admin {
+		owner = caller.id
+	}
 	c.mu.Lock()
 	views := make([]sessionView, 0, len(c.sessions))
 	for _, s := range c.sessions {
-		views = append(views, s.view())
+		if s.owner == owner || (owner == "" && caller.admin) {
+			views = append(views, s.view())
+		}
 	}
 	c.mu.Unlock()
-	slices.SortFunc(views, func(a, b sessionView) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(views, func(a, b sessionView) int {
+		return cmp.Or(strings.Compare(a.Owner, b.Owner), strings.Compare(a.ID, b.ID))
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sessions": views})
 }
 
-func (c *Controller) handleGet(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleGet(w http.ResponseWriter, r *http.Request, caller principal, owner string) {
 	c.mu.Lock()
-	s := c.sessions[r.PathValue("id")]
+	s := c.sessions[targetKey(r, caller, owner)]
 	var view sessionView
 	if s != nil {
 		view = s.view()
@@ -192,8 +240,8 @@ func (c *Controller) handleGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (c *Controller) handleDelete(w http.ResponseWriter, r *http.Request) {
-	switch err := c.remove(r.Context(), r.PathValue("id")); {
+func (c *Controller) handleDelete(w http.ResponseWriter, r *http.Request, caller principal, owner string) {
+	switch err := c.remove(r.Context(), targetKey(r, caller, owner)); {
 	case err == nil:
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	case errors.Is(err, errNotFound):
@@ -258,12 +306,17 @@ func (c *Controller) receive(w http.ResponseWriter, r *http.Request, dir string)
 }
 
 func (c *Controller) handleExec(w http.ResponseWriter, r *http.Request) {
-	if !c.precheck(w, r) {
+	caller, ok := c.identify(w, r)
+	if !ok {
 		return
 	}
-	id := r.PathValue("id")
-	if !execapi.ValidSessionID(id) {
+	key := targetKey(r, caller, "")
+	if !execapi.ValidSessionID(key.id) {
 		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	// Not even an admin may run commands in the workspace of another user.
+	if _, ok := c.requestedOwner(w, r, caller, false); !ok {
 		return
 	}
 	select {
@@ -290,15 +343,17 @@ func (c *Controller) handleExec(w http.ResponseWriter, r *http.Request) {
 	}
 
 	seed, seedErr := c.rt.ActiveSeed(r.Context())
-	cl, err := c.claim(r.Context(), id, req.Meta, seed, seedErr)
+	cl, err := c.claim(r.Context(), key, req.Meta, seed, seedErr)
 	if err != nil {
 		switch {
 		case errors.Is(err, errSessionBusy):
 			c.metrics.execs.WithLabelValues(resultRejected).Inc()
 			writeError(w, http.StatusConflict, err.Error())
-		case errors.Is(err, errAtCapacity):
+		case errors.Is(err, errAtCapacity), errors.Is(err, errUserAtCapacity):
 			c.metrics.execs.WithLabelValues(resultRejected).Inc()
-			c.metrics.ObserveCapacityExhausted(false)
+			if errors.Is(err, errAtCapacity) {
+				c.metrics.ObserveCapacityExhausted(false)
+			}
 			w.Header().Set("Retry-After", "5")
 			writeError(w, http.StatusTooManyRequests, err.Error())
 		default:
@@ -320,7 +375,8 @@ func (c *Controller) handleExec(w http.ResponseWriter, r *http.Request) {
 	result, exit := c.runExec(ctx, cl, req, out, uploaded)
 	c.metrics.execs.WithLabelValues(result).Inc()
 	c.logger.Info("remote exec finished",
-		slog.String("session", id),
+		slog.String("session", key.id),
+		ownerAttr(key.owner),
 		slog.String("result", result),
 		slog.Int("exit_code", *exit.Code),
 		slog.Int64("duration_ms", exit.DurationMS),
@@ -393,7 +449,7 @@ func (c *Controller) runExec(ctx context.Context, cl *claim, req execapi.Request
 		defer cancel()
 		cancelErr := c.rt.CancelExec(cancelCtx, s.actor, execID)
 		if cancelErr != nil {
-			c.logger.Warn("cancel exec failed; deleting session", slog.String("session", s.id), slog.String("error", cancelErr.Error()))
+			c.logger.Warn("cancel exec failed; deleting session", slog.String("session", s.id), ownerAttr(s.owner), slog.String("error", cancelErr.Error()))
 		}
 		c.release(ctx, s, cancelErr == nil)
 		return resultCancelled, exitFrame(execapi.ExitInfra, 0, "cancelled")

@@ -388,6 +388,72 @@ jobs:
             echo 'A loopback listener must not have a Service' >&2; exit 1
           fi
 
+          # Authentication per user is off by default.
+          for s in --remote-identity-header --remote-oidc --remote-allowed --remote-admin per-user oidc-ca; do
+            lacks "$s" /tmp/remote-auth-none.yaml
+          done
+          expect_fail() {
+            local want="$1"; shift
+            if render "$@" > /tmp/fail.txt 2>&1; then
+              echo "Expected render to fail: $*" >&2; exit 1
+            fi
+            has "$want" /tmp/fail.txt
+          }
+          # The controller and the doctor pod get the same authentication flags.
+          both() { test "$(grep -cF -- "$1" "$2")" -eq 2 || { echo "Want 2 in $2: $1" >&2; exit 1; }; }
+
+          # A trusted proxy sends the user, and the Secret holds the credentials of the proxy.
+          header=(--set provider.remote.auth.identityHeader=X-Forwarded-User)
+          render "${header[@]}" --set provider.remote.auth.groupsHeader=X-Forwarded-Groups \
+            --set 'provider.remote.auth.allowedUsers={alice,bob}' --set 'provider.remote.auth.allowedGroups={dev}' \
+            --set 'provider.remote.auth.adminUsers={root}' --set 'provider.remote.auth.adminGroups={ops}' \
+            --set provider.remote.maxActivePerUser=1,provider.remote.maxSuspendedPerUser=2 > /tmp/remote-header.yaml
+          for s in --remote-identity-header=X-Forwarded-User --remote-groups-header=X-Forwarded-Groups \
+            --remote-allowed-users=alice,bob --remote-allowed-groups=dev --remote-admin-users=root \
+            --remote-admin-groups=ops --github-secret-dir=/var/run/ci-secret 'secretName: "ci-remote-token"'; do
+            both "$s" /tmp/remote-header.yaml
+          done
+          has --remote-max-active-per-user=1 /tmp/remote-header.yaml
+          has --remote-max-suspended-per-user=2 /tmp/remote-header.yaml
+          render "${header[@]}" --set provider.existingSecret=,provider.remote.allowUnauthenticated=true > /tmp/remote-header-open.yaml
+          both --remote-identity-header=X-Forwarded-User /tmp/remote-header-open.yaml
+          both --remote-allow-unauthenticated=true /tmp/remote-header-open.yaml
+          lacks ci-secret /tmp/remote-header-open.yaml
+
+          # OIDC tokens replace the Secret.
+          oidc=(--set provider.existingSecret= --set provider.remote.auth.oidc.issuer=https://idp.example.com/ate
+            --set provider.remote.auth.oidc.audience=ate)
+          for mode in none kubernetes cilium; do
+            render "${oidc[@]}" --set provider.remote.auth.oidc.caConfigMap=idp-ca,provider.remote.auth.oidc.caKey=bundle.pem \
+              --set provider.remote.auth.oidc.userClaim=email,provider.remote.auth.oidc.groupsClaim=groups \
+              --set "networkPolicy.mode=${mode}" > "/tmp/remote-oidc-${mode}.yaml"
+            for s in --remote-oidc-issuer=https://idp.example.com/ate --remote-oidc-audience=ate \
+              --remote-oidc-user-claim=email --remote-oidc-groups-claim=groups \
+              --remote-oidc-ca-file=/var/run/oidc-ca/bundle.pem 'mountPath: /var/run/oidc-ca' 'name: "idp-ca"'; do
+              both "$s" "/tmp/remote-oidc-${mode}.yaml"
+            done
+            lacks ci-secret "/tmp/remote-oidc-${mode}.yaml"
+            lacks --remote-allow-unauthenticated "/tmp/remote-oidc-${mode}.yaml"
+          done
+          # Once for DNS and once for the connection.
+          both 'matchName: "idp.example.com"' /tmp/remote-oidc-cilium.yaml
+          cilium() { render "${oidc[@]}" --set networkPolicy.mode=cilium --show-only templates/networkpolicy.yaml "$@"; }
+          cilium --set provider.remote.auth.oidc.jwksUrl=https://keys.example.com:9443/jwks > /tmp/remote-oidc-jwks.yaml
+          both 'matchName: "keys.example.com"' /tmp/remote-oidc-jwks.yaml
+          grep -A4 'matchName: "keys.example.com"' /tmp/remote-oidc-jwks.yaml | grep -qF 'port: "9443"'
+          lacks idp.example.com /tmp/remote-oidc-jwks.yaml
+          for host in dex.auth.svc dex.auth.svc.cluster.local:5556; do
+            cilium --set "provider.remote.auth.oidc.issuer=https://${host}" > /tmp/remote-oidc-internal.yaml
+            lacks dex.auth /tmp/remote-oidc-internal.yaml
+          done
+
+          expect_fail 'mutually exclusive' "${oidc[@]}" "${header[@]}"
+          expect_fail 'requires provider.remote.auth.oidc.audience' "${oidc[@]}" --set provider.remote.auth.oidc.audience=
+          expect_fail 'must be a string' "${oidc[@]}" --set provider.remote.auth.oidc.audience=123456
+          expect_fail 'cannot be combined with' "${oidc[@]}" --set provider.remote.allowUnauthenticated=true
+          expect_fail 'must not contain a comma' "${header[@]}" --set 'provider.remote.auth.adminUsers[0]=a\,b'
+          expect_fail 'provider.existingSecret is required' "${header[@]}" --set provider.existingSecret=
+
       - name: Verify shared-pool, egress preset, cleanup, and doctor rendering
         run: |
           set -euo pipefail

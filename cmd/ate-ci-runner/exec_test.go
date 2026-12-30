@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -360,6 +361,22 @@ func TestExecUsageErrors(t *testing.T) {
 		{[]string{server, "--timeout=0s", "true"}, "--timeout"},
 		{[]string{server, "--token=a", "--token-file=b", "true"}, "only one"},
 		{[]string{server, "--token-file=" + empty, "true"}, "is empty"},
+		{[]string{server, "--token=a", "--token-cmd=b", "true"}, "only one"},
+		{[]string{server, "--token-file=a", "--token-cmd=b", "true"}, "only one"},
+		{[]string{server, "--auth-header=X Token", "true"}, "--auth-header"},
+		{[]string{server, "--auth-header=host", "true"}, "--auth-header"},
+		{[]string{server, "--header=X-Key", "true"}, "KEY=VALUE"},
+		{[]string{server, "--header==x", "true"}, "KEY=VALUE"},
+		{[]string{server, "--header=X Key=x", "true"}, "KEY=VALUE"},
+		{[]string{server, "--header=X-Key\r\nX-Other=x", "true"}, "KEY=VALUE"},
+		{[]string{server, "--header=X-Key=x\r\nX-Other: y", "true"}, "control characters"},
+		{[]string{server, "--header=content-type=x", "true"}, "cannot set Content-Type"},
+		{[]string{server, "--header=Content-Length=1", "true"}, "cannot set Content-Length"},
+		{[]string{server, "--header=host=x", "true"}, "cannot set Host"},
+		{[]string{server, "--header=Expect=x", "true"}, "cannot set Expect"},
+		{[]string{server, "--header=User-Agent=x", "true"}, "cannot set User-Agent"},
+		{[]string{server, "--header=authorization=Bearer x", "true"}, "cannot set Authorization"},
+		{[]string{server, "--auth-header=X-Mesh-Authorization", "--header=x-mesh-authorization=x", "true"}, "cannot set X-Mesh-Authorization"},
 		{[]string{server, "--unknown", "true"}, "not defined"},
 	} {
 		var stdout, stderr bytes.Buffer
@@ -374,6 +391,124 @@ func TestExecUsageErrors(t *testing.T) {
 	stderr.Reset()
 	if code := runExec([]string{server, "true"}, &stdout, &stderr); code != execapi.ExitInfra || !strings.Contains(stderr.String(), "not in a git working tree") {
 		t.Errorf("no repository: code=%d stderr=%s", code, stderr.String())
+	}
+}
+
+func TestExecTokenAndHeaders(t *testing.T) {
+	t.Chdir(t.TempDir())
+	var got http.Header
+	var statuses []int // of the next answers; then 200
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		if len(statuses) > 0 {
+			w.WriteHeader(statuses[0])
+			statuses = statuses[1:]
+			_, _ = w.Write([]byte(`{"ok":false,"error":"user \"alice\" is not allowed"}`))
+			return
+		}
+		zero := 0
+		_ = json.NewEncoder(w).Encode(execapi.Frame{Type: execapi.FrameExit, Code: &zero})
+	}))
+	defer srv.Close()
+	run := func(args ...string) (int, string) {
+		var stdout, stderr bytes.Buffer
+		code := runExec(append(append([]string{"--server=" + srv.URL, "--no-sync"}, args...), "--", "true"), &stdout, &stderr)
+		if strings.Contains(stdout.String()+stderr.String(), "s3cret") {
+			t.Errorf("%q: the output has a secret: %s", args, stderr.String())
+		}
+		return code, stderr.String()
+	}
+
+	for _, tc := range []struct {
+		name       string
+		env        map[string]string
+		args       []string
+		header     string
+		wantHeader string
+	}{
+		{"command", nil, []string{"--token-cmd=printf ' s3cret-%s\n' cmd"}, "Authorization", "Bearer s3cret-cmd"},
+		{"command from the environment", map[string]string{"ATE_REMOTE_TOKEN_CMD": "echo s3cret"}, nil, "Authorization", "Bearer s3cret"},
+		{"flag over the token variable", map[string]string{"ATE_REMOTE_TOKEN": "env"}, []string{"--token-cmd=echo s3cret"}, "Authorization", "Bearer s3cret"},
+		{"flag over the command variable", map[string]string{"ATE_REMOTE_TOKEN_CMD": "exit 1"}, []string{"--token=s3cret"}, "Authorization", "Bearer s3cret"},
+		{"token variable over the command variable", map[string]string{"ATE_REMOTE_TOKEN": "s3cret", "ATE_REMOTE_TOKEN_CMD": "exit 1"}, nil, "Authorization", "Bearer s3cret"},
+		{"auth header", nil, []string{"--token=s3cret", "--auth-header=X-Mesh-Authorization"}, "X-Mesh-Authorization", "Bearer s3cret"},
+		{"auth header variable", map[string]string{"ATE_REMOTE_AUTH_HEADER": "X-Mesh-Authorization"}, []string{"--token=s3cret"}, "X-Mesh-Authorization", "Bearer s3cret"},
+		{"extra header", nil, []string{"--header=CF-Access-Client-Id=id", "--header=CF-Access-Client-Secret=s3cret=="}, "CF-Access-Client-Secret", "s3cret=="},
+		{"free auth header", nil, []string{"--token=s3cret", "--auth-header=X-Token", "--header=Authorization=Basic s3cret"}, "Authorization", "Basic s3cret"},
+	} {
+		for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
+			t.Setenv(name, tc.env[name])
+		}
+		if code, stderr := run(tc.args...); code != 0 || got.Get(tc.header) != tc.wantHeader {
+			t.Errorf("%s: code=%d %s=%q stderr=%s", tc.name, code, tc.header, got.Get(tc.header), stderr)
+		}
+		if tc.header == "X-Mesh-Authorization" && got.Get("Authorization") != "" {
+			t.Errorf("%s: the token is also in Authorization", tc.name)
+		}
+	}
+
+	for _, name := range []string{"ATE_REMOTE_TOKEN", "ATE_REMOTE_TOKEN_CMD", "ATE_REMOTE_AUTH_HEADER"} {
+		t.Setenv(name, "")
+	}
+	for cmd, want := range map[string]string{
+		"echo s3cret; echo no login >&2; exit 3": "no login\nate-ci-runner: --token-cmd failed: exit status 3",
+		"true":                                   "must print one token",
+		"echo s3cret; echo s3cret":               "must print one token",
+	} {
+		got = nil
+		if code, stderr := run("--token-cmd=" + cmd); code != execapi.ExitInfra || !strings.Contains(stderr, want) || got != nil {
+			t.Errorf("%q: code=%d request=%v stderr=%s", cmd, code, got, stderr)
+		}
+	}
+	start := time.Now()
+	pidFile := filepath.Join(t.TempDir(), "sleep.pid")
+	if code, stderr := run("--timeout=200ms", "--token-cmd=sleep 20 & echo $! > "+pidFile+"; wait"); code != exitTimeout || time.Since(start) > 10*time.Second {
+		t.Errorf("slow command: code=%d after %s stderr=%s", code, time.Since(start), stderr)
+	}
+	if raw, err := os.ReadFile(pidFile); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				t.Errorf("descendant process %d survived --token-cmd cancellation (kill 0 = %v)", pid, err)
+			}
+		}
+	}
+
+	statuses = []int{http.StatusForbidden}
+	if code, stderr := run("--token=s3cret"); code != execapi.ExitInfra || !strings.Contains(stderr, `access denied: server returned 403: user "alice" is not allowed`) || strings.Contains(stderr, "ATE_REMOTE_TOKEN") {
+		t.Errorf("forbidden: code=%d stderr=%s", code, stderr)
+	}
+	// A new token that is refused at once is not a matter of its age.
+	statuses = []int{http.StatusUnauthorized}
+	if code, stderr := run("--token-cmd=echo s3cret"); code != execapi.ExitInfra || !strings.Contains(stderr, "401") || !strings.Contains(stderr, "--token-cmd") {
+		t.Errorf("unauthorized: code=%d stderr=%s", code, stderr)
+	}
+
+	// A token that expires during a short capacity wait refreshes once without lowering tokenCmdMinAge.
+	runs := filepath.Join(t.TempDir(), "runs")
+	statuses = []int{http.StatusTooManyRequests, http.StatusUnauthorized}
+	if code, stderr := run("--token-cmd=echo x >> " + runs + "; echo s3cret"); code != 0 {
+		t.Errorf("expired during the wait: code=%d stderr=%s", code, stderr)
+	}
+	if raw, _ := os.ReadFile(runs); string(raw) != "x\nx\n" {
+		t.Errorf("--token-cmd runs = %q, want 2", raw)
+	}
+
+	// A second 401 right after that refresh does not loop.
+	_ = os.Remove(runs)
+	statuses = []int{http.StatusTooManyRequests, http.StatusUnauthorized, http.StatusUnauthorized}
+	if code, stderr := run("--token-cmd=echo x >> " + runs + "; echo s3cret"); code != execapi.ExitInfra || !strings.Contains(stderr, "401") {
+		t.Errorf("repeated 401 after wait: code=%d stderr=%s", code, stderr)
+	}
+	if raw, _ := os.ReadFile(runs); string(raw) != "x\nx\n" {
+		t.Errorf("--token-cmd runs after repeated 401 = %q, want 2", raw)
 	}
 }
 

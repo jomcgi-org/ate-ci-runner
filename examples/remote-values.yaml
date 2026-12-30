@@ -12,13 +12,21 @@
 
 provider:
   type: remote
-  # Secret with the key `token`. Every client uses the same Bearer token.
+  # Secret with the key `token`. Every client uses the same Bearer token, and can use every session.
+  # For separate sessions per user, set remote.auth (docs/providers.md#separate-the-users).
   existingSecret: ci-remote-token
   remote:
     port: 8080
     idleSuspend: 3m
     sessionTTL: 30m
     invalidateOnNewTag: always
+    # auth:
+    #   oidc:
+    #     issuer: https://idp.example.com
+    #     audience: ate-ci-runner
+    #     groupsClaim: groups
+    #   allowedGroups: [developers]
+    # maxActivePerUser: 1
 
 runners:
   # Active sessions. Size the shared WorkerPool for this and runners.max of the other releases.

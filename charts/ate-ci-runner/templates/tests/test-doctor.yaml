@@ -63,8 +63,13 @@ spec:
         {{- end }}
         {{- if include "ate-ci-runner.needsProviderSecret" . }}
         - --github-secret-dir=/var/run/ci-secret
-        {{- else }}
+        {{- else if .Values.provider.remote.allowUnauthenticated }}
         - --remote-allow-unauthenticated=true
+        {{- end }}
+        {{- if eq .Values.provider.type "remote" }}
+        {{- with include "ate-ci-runner.remoteAuthArgs" . | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
         {{- end }}
         - {{ printf "--ate-api-endpoint=%s" .Values.substrate.ateApiEndpoint | quote }}
         - {{ printf "--ate-api-server-name=%s" .Values.substrate.ateApiServerName | quote }}

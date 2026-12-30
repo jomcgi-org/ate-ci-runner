@@ -24,6 +24,7 @@ import (
 
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/github"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider/webhook"
+	"github.com/jomcgi-org/ate-ci-runner/pkg/remote"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/substrate"
 )
 
@@ -158,12 +159,43 @@ func WebhookProvider(secretDir string) Check {
 	return secretCheck("webhook", secretDir)
 }
 
-// RemoteProvider checks the credentials of the remote session API.
-func RemoteProvider(secretDir string, allowUnauthenticated bool) Check {
-	if !allowUnauthenticated {
-		return secretCheck("remote", secretDir)
-	}
-	return Check{Name: "provider", Run: func(_ context.Context, res *Result) error {
+// RemoteProvider checks the authentication settings of the remote session API. For OIDC, it fetches
+// the signing keys of the issuer.
+func RemoteProvider(cfg remote.Config) Check {
+	return Check{Name: "provider", Run: func(ctx context.Context, res *Result) error {
+		if err := cfg.ValidateAuth(); err != nil {
+			return err
+		}
+		if cfg.OIDCIssuer != "" {
+			res.detail("issuer", cfg.OIDCIssuer)
+			res.detail("audience", cfg.OIDCAudience)
+			jwksURL, keys, err := remote.CheckOIDC(ctx, cfg)
+			if jwksURL != "" {
+				res.detail("jwks_url", jwksURL)
+			}
+			if err != nil {
+				return err
+			}
+			res.Message = fmt.Sprintf("remote OIDC signing keys are reachable; usable signing keys: %d", keys)
+			return nil
+		}
+		if cfg.IdentityHeader != "" {
+			res.detail("identity_header", cfg.IdentityHeader)
+		}
+		if !cfg.AllowUnauthenticated {
+			if err := secretCheck("remote", cfg.SecretDir).Run(ctx, res); err != nil {
+				return err
+			}
+			if cfg.IdentityHeader != "" {
+				res.Message += " for the proxy that sets the identity header " + cfg.IdentityHeader
+			}
+			return nil
+		}
+		if cfg.IdentityHeader != "" {
+			res.Message = "remote session API trusts the identity header " + cfg.IdentityHeader + " without credentials"
+			res.warn("every client that reaches the API can act as any user; limit its network access to the proxy")
+			return nil
+		}
 		res.Message = "remote session API runs without credentials"
 		res.warn("every client that reaches the API can run commands; limit its network access")
 		return nil

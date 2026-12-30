@@ -58,8 +58,35 @@ type Config struct {
 	ListenAddr string
 	// SecretDir holds the bearer token and/or HMAC secret (see webhook.LoadAuth).
 	SecretDir string
-	// AllowUnauthenticated turns authentication off and ignores SecretDir.
+	// AllowUnauthenticated turns authentication off and ignores SecretDir. With IdentityHeader, it
+	// drops only the credentials of the proxy.
 	AllowUnauthenticated bool
+
+	// IdentityHeader names the header in which a trusted proxy sends the user of a request. Each
+	// user then has separate sessions. SecretDir holds the credentials of the proxy.
+	IdentityHeader string
+	// GroupsHeader optionally names the header with the comma-separated groups of the user.
+	GroupsHeader string
+
+	// OIDCIssuer turns on per-user authentication with JWT bearer tokens of this issuer. It
+	// replaces SecretDir.
+	OIDCIssuer string
+	// OIDCAudience must be in the aud claim of a token.
+	OIDCAudience string
+	// OIDCJWKSURL is the key set of the issuer. If it is empty, OIDC discovery finds it.
+	OIDCJWKSURL string
+	// OIDCUserClaim is the claim with the user ID (default "sub").
+	OIDCUserClaim string
+	// OIDCGroupsClaim is the optional claim with the list of groups.
+	OIDCGroupsClaim string
+	// OIDCCAFile is a PEM bundle that replaces the system CAs for requests to the issuer.
+	OIDCCAFile string
+
+	// AllowedUsers and AllowedGroups limit who may use the API. If both are empty, every
+	// authenticated user may.
+	AllowedUsers, AllowedGroups []string
+	// AdminUsers and AdminGroups may also list, read, and delete the sessions of other users.
+	AdminUsers, AdminGroups []string
 
 	// ActorPrefix starts the name of every session actor. The controller deletes every other
 	// actor with this prefix, so no other controller in the atespace may use it.
@@ -68,6 +95,9 @@ type Config struct {
 	MaxActive int
 	// MaxSuspended limits the suspended sessions. With 0, an idle session is deleted instead.
 	MaxSuspended int
+	// MaxActivePerUser and MaxSuspendedPerUser are the shares of one user in these limits. With 0,
+	// a user has no limit of their own.
+	MaxActivePerUser, MaxSuspendedPerUser int
 	// RunnersPerWorker is the number of actors that fit on one worker pod (for the HPA metric).
 	RunnersPerWorker int
 
@@ -121,6 +151,15 @@ func (c Config) Validate() error {
 	}
 	if c.MaxActive < 1 || c.MaxSuspended < 0 {
 		return errors.New("remote limits need at least 1 active and 0 suspended sessions")
+	}
+	if c.MaxActivePerUser < 0 || c.MaxActivePerUser > c.MaxActive || c.MaxSuspendedPerUser < 0 || c.MaxSuspendedPerUser > c.MaxSuspended {
+		return errors.New("remote limits per user must be between 0 and the limits for all users")
+	}
+	if !c.perUser() && c.MaxActivePerUser+c.MaxSuspendedPerUser > 0 {
+		return errors.New("remote limits per user require an identity header or an OIDC issuer")
+	}
+	if err := c.ValidateAuth(); err != nil {
+		return err
 	}
 	if c.MaxBodyBytes < 1 {
 		return errors.New("remote body limit must be positive")
