@@ -31,7 +31,7 @@ Warm scripts run on `main`; CI jobs and `exec` sessions fork from the resulting 
 
 Warm scripts and `exec` sync run `git clean -fd`, so anything you want to keep in `/ws` must be in `.gitignore`. Put writable caches in `durableDirs` and shared read-only toolchains in [`imageVolumes`](docs/cli.md#volumes).
 
-Other examples: [incremental tags for Bazel with remote sessions](examples/incremental-tags-values.yaml), [generated Bazel manifests with KEDA](examples/generated-bazel-values.yaml), [microVM workers](examples/microvm-values.yaml).
+Other examples: [incremental tags for Bazel with remote sessions](examples/incremental-tags-values.yaml), [generated Bazel manifests with KEDA](examples/generated-bazel-values.yaml), [microVM workers](examples/microvm-values.yaml), [AWS ECR with pull-through cache](examples/aws-ecr-values.yaml).
 
 ## Install and verify
 

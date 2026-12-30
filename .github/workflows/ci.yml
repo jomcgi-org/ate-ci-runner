@@ -214,6 +214,26 @@ jobs:
           grep -q '"ate.dev/kvm": 1' /tmp/microvm.yaml
           grep -q 'golden-snapshot-mode=disabled' /tmp/microvm.yaml
 
+          # Verify the ECR example: one hardened login for the seed and the pull-through cache.
+          for mode in none kubernetes cilium; do
+            helm template ate-ci-runner charts/ate-ci-runner \
+              --namespace ate-system \
+              -f examples/aws-ecr-values.yaml \
+              --set "networkPolicy.mode=${mode}" \
+              > "/tmp/aws-ecr-${mode}.yaml"
+          done
+          awk 'BEGIN{RS="---\n"} /\nkind: CronJob\n/ && /component: seed-refresh/' /tmp/aws-ecr-none.yaml > /tmp/aws-ecr-refresh.yaml
+          for s in 'serviceAccountName: ate-seed-refresh' 'automountServiceAccountToken: false' 'runAsNonRoot: true' \
+            'aws ecr get-login-password' --docker-config-file=/var/run/registry/.dockerconfigjson \
+            --image=123456789012.dkr.ecr.us-west-2.amazonaws.com/ci/seed:main \
+            --image-volume=bazel-deps=/bazel-deps=123456789012.dkr.ecr.us-west-2.amazonaws.com/ghcr/; do
+            grep -qF -- "$s" /tmp/aws-ecr-refresh.yaml || { echo "Missing in the ECR example: $s" >&2; exit 1; }
+          done
+          # The init container and the refresh container.
+          for s in 'allowPrivilegeEscalation: false' 'readOnlyRootFilesystem: true' '- ALL' 'mountPath: /var/run/registry'; do
+            test "$(grep -cF -- "$s" /tmp/aws-ecr-refresh.yaml)" -eq 2 || { echo "Want 2 in the ECR example: $s" >&2; exit 1; }
+          done
+
           # Verify incremental tagRefresh example and networkPolicy matrix.
           helm template ate-ci-runner charts/ate-ci-runner \
             --namespace ate-system \

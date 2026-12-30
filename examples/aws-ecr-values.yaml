@@ -1,0 +1,119 @@
+# Example Helm values for AWS ECR on EKS: a private seed image, and an image volume from ghcr.io through
+# an ECR pull-through cache. seedRefresh logs in with EKS Pod Identity, so there is no registry Secret.
+#
+#   aws eks create-pod-identity-association --cluster-name <cluster> --namespace ate-system \
+#     --service-account ate-seed-refresh --role-arn arn:aws:iam::123456789012:role/ate-seed-refresh
+#   helm upgrade --install ate-ci-runner oci://ghcr.io/jomcgi-org/charts/ate-ci-runner \
+#     --namespace ate-system -f examples/aws-ecr-values.yaml
+#
+# IAM permissions. ecr:GetAuthorizationToken needs Resource "*". Scope the others to the repositories,
+# here ci/* and ghcr/*.
+#
+#   seedRefresh, which looks up the digests, and atelet, which pulls the seed and the imageVolumes:
+#     ecr:GetAuthorizationToken, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer
+#   Both, for the repositories of a pull-through cache, also:
+#     ecr:BatchImportUpstreamImage, ecr:CreateRepository, ecr:TagResource
+#   seedBuilder, if it pushes to ECR, the permissions above for its base image, and for its target:
+#     ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart,
+#     ecr:CompleteLayerUpload, ecr:PutImage
+#
+# - atelet pulls with its own identity: the node role, or the role of its pod. The login below and the
+#   role of seedRefresh do not cover it.
+# - The first request for a cached image creates its repository, which needs ecr:CreateRepository, and
+#   ecr:TagResource if the repository gets tags. If the repositories exist already, omit both.
+# - A Pod Identity role trusts the service pods.eks.amazonaws.com for sts:AssumeRole and sts:TagSession.
+# - The cache rule for ghcr.io needs an upstream credential in Secrets Manager, in a secret named
+#   ecr-pullthroughcache/<name>. ECR reads it, so the roles above need no access to it.
+# - ECR checks upstream for a new image only if the last check is over 24 hours old, so a moving tag can
+#   lag by a day. Use a digest for an exact version.
+#
+# seedBuilder takes the same init container; see examples/generated-bazel-values.yaml.
+
+provider:
+  existingSecret: ci-runners-github-app
+  github:
+    registrationUrl: https://github.com/example-org/example-repo
+
+workerPool:
+  enabled: true
+
+seedRefresh:
+  enabled: true
+  image: 123456789012.dkr.ecr.us-west-2.amazonaws.com/ci/seed:main
+  imageVolumes:
+    # ghcr.io/example-org/example-repo/bazel-deps:main, through a cache rule with the prefix `ghcr`.
+    - name: bazel-deps
+      mountPath: /bazel-deps
+      reference: 123456789012.dkr.ecr.us-west-2.amazonaws.com/ghcr/example-org/example-repo/bazel-deps:main
+  # A ServiceAccount of its own, so that tagRefresh (ate-client) does not get the AWS role. Like
+  # ate-client, it must be an atespace admin in Agent Substrate.
+  createServiceAccount: true
+  serviceAccountName: ate-seed-refresh
+  # For IRSA instead of Pod Identity:
+  # serviceAccountAnnotations:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/ate-seed-refresh
+  #
+  # EKS adds its own projected token volume for Pod Identity and for IRSA. Neither uses the
+  # Kubernetes API token that this setting mounts.
+  automountServiceAccountToken: false
+  # One login covers all repositories of a registry, so also the cached ones. The chart mounts the
+  # emptyDir /var/run/registry and runs the container as UID 65532.
+  registryAuthInitContainer:
+    name: ecr-auth
+    image: public.ecr.aws/aws-cli/aws-cli:2.24.0
+    env:
+      # With IRSA, the AWS CLI writes to ~/.aws/cli/cache. The root filesystem is read-only.
+      - name: HOME
+        value: /var/run/registry
+    command:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        umask 077
+        REG="123456789012.dkr.ecr.us-west-2.amazonaws.com"
+        PASS="$(aws ecr get-login-password --region us-west-2)"
+        AUTH="$(printf 'AWS:%s' "${PASS}" | base64 | tr -d '\n')"
+        printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${REG}" "${AUTH}" > /var/run/registry/.dockerconfigjson
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 256Mi
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop:
+          - ALL
+
+tagRefresh:
+  enabled: true
+
+# With networkPolicy.mode, the ecr-auth container needs more egress than the chart allows. Policies add
+# up, so apply one of your own next to the chart's. In `kubernetes` mode, only the Pod Identity agent
+# (port 80 of the node) is missing, and IRSA needs nothing:
+#
+#   apiVersion: networking.k8s.io/v1
+#   kind: NetworkPolicy
+#   metadata:
+#     name: ate-ci-runner-refresh-pod-identity
+#     namespace: ate-system
+#   spec:
+#     podSelector:
+#       matchLabels:
+#         app.kubernetes.io/instance: ate-ci-runner
+#         app.kubernetes.io/component: seed-refresh
+#     policyTypes: [Egress]
+#     egress:
+#       - to:
+#           - ipBlock:
+#               cidr: 169.254.170.23/32
+#         ports:
+#           - port: 80
+#             protocol: TCP
+#
+# In `cilium` mode, the chart opens only the registry host. Add a CiliumNetworkPolicy that allows DNS and
+# HTTPS for api.ecr.<region>.amazonaws.com, and the Pod Identity agent or, for IRSA,
+# sts.<region>.amazonaws.com.

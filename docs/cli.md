@@ -100,7 +100,7 @@ seedRefresh:
 
 - **Names and paths:** give each volume a unique DNS label and a unique absolute path across both volume types. The agent reserves the name `egress-mitm-ca` and the path `/etc/substrate/ca`.
 - **References:** each refresh resolves a tag to a digest, and a changed digest rolls the template. A `@sha256:<digest>` reference skips the lookup.
-- **Registry access:** the lookup uses the seed Docker config (`registryPullSecret` or `registryAuthInitContainer`), or anonymous access if no credentials match. The worker must be able to pull the image. For a tag on another registry, let the refresh job reach that registry; the chart's Cilium policy allows only the seed registry by default.
+- **Registry access:** the lookup uses the seed Docker config (`registryPullSecret` or `registryAuthInitContainer`), or anonymous access if no credentials match. The worker must be able to pull the image. For a tag on another registry, let the refresh job reach that registry; the chart's Cilium policy allows only the seed registry by default. For AWS ECR and its pull-through cache, see [examples/aws-ecr-values.yaml](../examples/aws-ecr-values.yaml).
 
 ## `seed-build`
 
