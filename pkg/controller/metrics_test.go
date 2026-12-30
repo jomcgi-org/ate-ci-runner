@@ -46,6 +46,8 @@ func TestMetricsCarryReleaseIdentity(t *testing.T) {
 		`ate_ci_runner_actors_active{`+id+`,scale_set="runners-a"} 0`,
 		`ate_ci_runner_actors_desired{`+id+`,scale_set="runners-a"} 0`,
 		`ate_ci_runner_external_actors_active{`+id+`,scale_set="runners-a"} 0`,
+		`ate_ci_runner_deleting_actors{`+id+`,scale_set="runners-a"} 0`,
+		`ate_ci_runner_oldest_deletion_age_seconds{`+id+`,scale_set="runners-a"} 0`,
 		`ate_ci_runner_worker_pool_demand{`+id+`,scale_set="runners-a",source="actors"} 0`,
 		`ate_ci_runner_worker_pool_demand{`+id+`,scale_set="runners-a",source="pending"} 0`,
 		`ate_ci_runner_worker_pool_spare{`+id+`,scale_set="runners-a"} 0`,

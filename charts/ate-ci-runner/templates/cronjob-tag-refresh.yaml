@@ -117,6 +117,12 @@ spec:
                 - {{ printf "--keep-tags=%d" (int .Values.tagRefresh.keepTags) | quote }}
                 - {{ printf "--max-chain-depth=%d" (int .Values.tagRefresh.maxChainDepth) | quote }}
                 - {{ printf "--max-base-age=%s" .Values.tagRefresh.maxBaseAge | quote }}
+                {{- if .Values.tagRefresh.rebaseSchedule }}
+                - {{ printf "--rebase-schedule=%s" .Values.tagRefresh.rebaseSchedule | quote }}
+                {{- if .Values.tagRefresh.rebaseTimezone }}
+                - {{ printf "--rebase-timezone=%s" .Values.tagRefresh.rebaseTimezone | quote }}
+                {{- end }}
+                {{- end }}
                 - {{ printf "--warm-timeout=%s" .Values.tagRefresh.warmTimeout | quote }}
                 - {{ printf "--suspend-timeout=%s" .Values.tagRefresh.suspendTimeout | quote }}
                 - {{ printf "--tag-wait=%s" .Values.tagRefresh.tagWait | quote }}

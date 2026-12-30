@@ -1277,6 +1277,7 @@ func TestPruneSweepsOrphanedStagingTags(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.Revision = "abcdef0123456789"
+	cfg.MaxBaseAge = 0 // the names hold a fixed time
 	cfg.AllowInsecure = true
 	rec, err := New(cfg, startFakeControl(t, fake), "http://unused", nil, nil)
 	if err != nil {

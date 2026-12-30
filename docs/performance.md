@@ -75,6 +75,7 @@ The controller avoids simultaneous multi-gigabyte downloads after a new tag:
 
 - **Recycling:** the reaper recycles at most one stale idle standby per `reapInterval`, and none while a spawn or delete is in flight.
 - **Yielding:** when idle standbys fill every `runners.max` slot and a maintenance or verify actor needs one, the reaper deletes the oldest idle standby (at most one per `reapInterval`) and refills the slot after the actor exits. Busy runners are never deleted.
+- **Off-peak rebase:** a rebase warms from the base template, so it takes longer than an incremental refresh. `tagRefresh.rebaseSchedule: "0 3 * * 0"` moves it to a quiet time. Set `maxBaseAge` above the interval (`192h` for a weekly schedule) and `maxChainDepth` above the number of refreshes in it, or those limits trigger a rebase first.
 - **Runtime drift:** after a gVisor upgrade, active actors can run on a different runtime than the newest tag. `tagRefresh` forces a refresh even if the revision is unchanged or the pool is busy; until then, runners restore only the root filesystem without memory. Verification rejects staging tags whose restored actor reports a different runtime.
 
 ### Node disk pressure and cache eviction
@@ -96,3 +97,16 @@ histogram_quantile(0.50, sum by (le) (increase(ate_ci_runner_spawn_duration_seco
 ```
 
 Use `ate_actor_restore_duration_seconds` from `atelet` to separate `worker_restore` time from `download` misses.
+
+## Observing stuck deletions
+
+An actor that stays in `DELETING` keeps its worker slot. Each sweep retries these deletes, up to 8 at a time with a 15s timeout each, and publishes two gauges:
+
+- **`ate_ci_runner_deleting_actors`:** actors in `DELETING` on the last complete list.
+- **`ate_ci_runner_oldest_deletion_age_seconds`:** age of the oldest one, or `0`.
+
+Both cover every actor in the atespace, so releases that share an atespace report the same actors. Aggregate with `max`:
+
+```promql
+max by (pool_namespace, pool, atespace) (ate_ci_runner_oldest_deletion_age_seconds) > 600
+```

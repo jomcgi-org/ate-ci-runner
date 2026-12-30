@@ -634,23 +634,28 @@ func TestListActiveRunnersTracksBusyWorkerPods(t *testing.T) {
 
 func TestListActiveRunnersSurfacesDeletingRunnersForReap(t *testing.T) {
 	now := time.Now()
+	deleted, updated := now.Add(-time.Hour), now.Add(-time.Minute)
 	fake := &fakeControl{
 		actors: []*ateapi.Actor{
 			// Runner actor stuck in ACTOR_STATE_DELETING after timed-out rollback.
 			{
-				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-deleting", Uid: "u-del-1", CreateTime: timestamppb.New(now)},
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-deleting", Uid: "u-del-1", CreateTime: timestamppb.New(now), UpdateTime: timestamppb.New(updated)},
 				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING},
 			},
 			// Runner actor with DeleteTime set while still listed.
 			{
-				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-deltime", Uid: "u-del-2", CreateTime: timestamppb.New(now), DeleteTime: timestamppb.New(now)},
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-deltime", Uid: "u-del-2", CreateTime: timestamppb.New(now), UpdateTime: timestamppb.New(updated), DeleteTime: timestamppb.New(deleted)},
 				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_RUNNING},
 			},
 			// Maintenance actor stuck in DELETING after a timed-out cleanup must
 			// also be retried by the reaper without counting as ExternalActive.
 			{
-				Metadata: &ateapi.ResourceMetadata{Name: "tag-refresh-deleting", Uid: "u-ext-del", CreateTime: timestamppb.New(now)},
+				Metadata: &ateapi.ResourceMetadata{Name: "tag-refresh-deleting", Uid: "u-ext-del", CreateTime: timestamppb.New(now), UpdateTime: &timestamppb.Timestamp{}},
 				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_DELETING},
+			},
+			{
+				Metadata: &ateapi.ResourceMetadata{Name: "ci-runner-crashed", Uid: "u-crash", CreateTime: timestamppb.New(now), UpdateTime: timestamppb.New(updated)},
+				Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_CRASHED},
 			},
 		},
 	}
@@ -673,11 +678,20 @@ func TestListActiveRunnersSurfacesDeletingRunnersForReap(t *testing.T) {
 	if len(state.Active) != 0 || state.ExternalActive != 0 {
 		t.Fatalf("expected no active/external actors, got active=%d ext=%d", len(state.Active), state.ExternalActive)
 	}
-	if len(state.Exited) != 3 {
-		t.Fatalf("expected 3 deleting actors in Exited, got %+v", state.Exited)
+	if len(state.Exited) != 4 {
+		t.Fatalf("expected 3 deleting actors and 1 crashed actor in Exited, got %+v", state.Exited)
+	}
+	wantSince := map[string]time.Time{
+		"ci-runner-deleting":   updated,
+		"ci-runner-deltime":    deleted, // the delete time wins over the update time
+		"tag-refresh-deleting": {},
 	}
 	for _, info := range state.Exited {
-		if !info.CreateTime.IsZero() {
+		since, deleting := wantSince[info.Name]
+		if info.Deleting != deleting || !info.DeleteSince.Equal(since) {
+			t.Errorf("%s: Deleting = %t, DeleteSince = %v; want %t, %v", info.Name, info.Deleting, info.DeleteSince, deleting, since)
+		}
+		if deleting && !info.CreateTime.IsZero() {
 			t.Fatalf("deleting actor %s must have zero CreateTime to bypass suspended grace period", info.Name)
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/jomcgi-org/ate-ci-runner/pkg/ateapi"
 	"github.com/jomcgi-org/ate-ci-runner/pkg/provider"
@@ -62,6 +63,10 @@ type ActorInfo struct {
 	// Suspended is true for an actor that can be resumed, as opposed to a crashed or a
 	// deleting one.
 	Suspended bool
+	// Deleting is true for an actor whose deletion Substrate has accepted but not finished.
+	// DeleteSince is then its delete time or else its last update time, and zero if neither is known.
+	Deleting    bool
+	DeleteSince time.Time
 }
 
 // SpawnResult reports the outcome of spawning a single-use runner actor.
@@ -564,6 +569,17 @@ func isParked(actor *ateapi.Actor) bool {
 	return false
 }
 
+// deleteSince returns the best known start of a deletion, or the zero time.
+func deleteSince(meta *ateapi.ResourceMetadata) time.Time {
+	for _, ts := range []*timestamppb.Timestamp{meta.GetDeleteTime(), meta.GetUpdateTime()} {
+		// An unset timestamp converts to the Unix epoch, not to the zero time.
+		if ts.IsValid() && ts.AsTime().Unix() > 0 {
+			return ts.AsTime()
+		}
+	}
+	return time.Time{}
+}
+
 // ListActiveRunners returns runner actors matching ActorPrefix split into active
 // (RESUMING/RUNNING/SUSPENDING) and exited (CRASHED/SUSPENDED/DELETING), a count
 // of active non-runner actors in the same atespace (such as tagRefresh
@@ -611,8 +627,10 @@ func (c *Client) ListActiveRunners(ctx context.Context) (ClusterState, error) {
 			// timed-out spawn rollback or failed tagRefresh cleanup while atelet
 			// was busy) without waiting for suspendedGracePeriod.
 			res.Exited = append(res.Exited, ActorInfo{
-				Name: name,
-				UID:  meta.GetUid(),
+				Name:        name,
+				UID:         meta.GetUid(),
+				Deleting:    true,
+				DeleteSince: deleteSince(meta),
 			})
 			continue
 		}

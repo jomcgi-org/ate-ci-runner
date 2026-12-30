@@ -37,7 +37,7 @@ type fakeRuntime struct {
 	mu        sync.Mutex
 	seed      substrate.SeedRef
 	seedErr   error
-	actors    map[string]*substrate.ActorInfo // Suspended marks the state
+	actors    map[string]*substrate.ActorInfo // Suspended and Deleting mark the state
 	calls     []string                        // "create a tag", "resume a", "suspend a", "delete a", "cancel a"
 	starts    []execapi.Meta
 	running   map[string]execapi.Meta // actor -> command
@@ -175,7 +175,7 @@ func (f *fakeRuntime) ListActiveRunners(context.Context) (substrate.ClusterState
 	defer f.mu.Unlock()
 	state := substrate.ClusterState{Active: map[string]substrate.ActorInfo{}, BusyWorkerPods: map[string]struct{}{"pod-1": {}}}
 	for name, a := range f.actors {
-		if a.Suspended {
+		if a.Suspended || a.Deleting {
 			state.Exited = append(state.Exited, *a)
 		} else {
 			state.Active[name] = *a
