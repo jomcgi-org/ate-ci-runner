@@ -447,6 +447,43 @@ jobs:
             lacks dex.auth /tmp/remote-oidc-internal.yaml
           done
 
+          # Actor JWTs: the pods already mount the CA of the Substrate issuer.
+          substrate=(--set provider.existingSecret= --set provider.remote.auth.oidc.useSubstrateCA=true
+            --set provider.remote.auth.oidc.issuer=https://idp.ate-system.svc
+            --set provider.remote.auth.oidc.audience=factory-bazel-remote
+            --set provider.remote.auth.oidc.groupsClaim=/actor.ate.dev/atespace
+            --set 'provider.remote.auth.allowedGroups={factory-r-homelab}')
+          for mode in none kubernetes cilium; do
+            render "${substrate[@]}" --set "networkPolicy.mode=${mode}" > "/tmp/remote-substrate-${mode}.yaml"
+            for s in --remote-oidc-issuer=https://idp.ate-system.svc --remote-oidc-audience=factory-bazel-remote \
+              --remote-oidc-groups-claim=/actor.ate.dev/atespace --remote-allowed-groups=factory-r-homelab \
+              --remote-oidc-ca-file=/var/run/router-ca/trust-bundle.pem 'mountPath: /var/run/router-ca'; do
+              both "$s" "/tmp/remote-substrate-${mode}.yaml"
+            done
+            lacks oidc-ca/ "/tmp/remote-substrate-${mode}.yaml"
+            lacks 'name: oidc-ca' "/tmp/remote-substrate-${mode}.yaml"
+            lacks ci-secret "/tmp/remote-substrate-${mode}.yaml"
+          done
+          lacks 'app: ate-idp-server' /tmp/remote-substrate-none.yaml
+          for mode in kubernetes cilium; do
+            grep -A10 'app: ate-idp-server' "/tmp/remote-substrate-${mode}.yaml" | grep -qE 'port: "?8443"?$'
+            # Only useSubstrateCA opens the way to the issuer.
+            lacks ate-idp-server "/tmp/remote-oidc-${mode}.yaml"
+          done
+          has 'matchPattern: "idp.ate-system.svc*"' /tmp/remote-substrate-cilium.yaml
+          has 'matchName: "idp.ate-system.svc.cluster.local"' /tmp/remote-substrate-cilium.yaml
+          cilium --set provider.remote.auth.oidc.useSubstrateCA=true,networkPolicy.substrateNamespace=substrate \
+            --set provider.remote.auth.oidc.jwksUrl=https://custom-idp.substrate.svc:8443/keys \
+            --set substrate.clusterDomain=corp.internal > /tmp/remote-substrate-custom.yaml
+          has 'matchPattern: "custom-idp.substrate.svc*"' /tmp/remote-substrate-custom.yaml
+          has 'matchName: "custom-idp.substrate.svc.corp.internal"' /tmp/remote-substrate-custom.yaml
+          grep -B1 'app: ate-idp-server' /tmp/remote-substrate-custom.yaml | grep -qF 'pod.namespace: "substrate"'
+          lacks idp.example.com /tmp/remote-substrate-custom.yaml
+
+          expect_fail 'useSubstrateCA and provider.remote.auth.oidc.caConfigMap are mutually exclusive' \
+            "${substrate[@]}" --set provider.remote.auth.oidc.caConfigMap=idp-ca
+          expect_fail 'useSubstrateCA requires provider.remote.auth.oidc.issuer' \
+            --set provider.remote.auth.oidc.useSubstrateCA=true
           expect_fail 'mutually exclusive' "${oidc[@]}" "${header[@]}"
           expect_fail 'requires provider.remote.auth.oidc.audience' "${oidc[@]}" --set provider.remote.auth.oidc.audience=
           expect_fail 'must be a string' "${oidc[@]}" --set provider.remote.auth.oidc.audience=123456

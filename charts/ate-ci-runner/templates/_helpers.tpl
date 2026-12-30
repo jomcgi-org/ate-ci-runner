@@ -161,6 +161,12 @@ true
 {{- if and $oidc.issuer .Values.provider.remote.allowUnauthenticated -}}
 {{- fail "provider.remote.auth.oidc.issuer cannot be combined with provider.remote.allowUnauthenticated" -}}
 {{- end -}}
+{{- if and $oidc.useSubstrateCA $oidc.caConfigMap -}}
+{{- fail "provider.remote.auth.oidc.useSubstrateCA and provider.remote.auth.oidc.caConfigMap are mutually exclusive" -}}
+{{- end -}}
+{{- if and $oidc.useSubstrateCA (not $oidc.issuer) -}}
+{{- fail "provider.remote.auth.oidc.useSubstrateCA requires provider.remote.auth.oidc.issuer" -}}
+{{- end -}}
 {{- $args := list -}}
 {{- range $flag, $value := dict
   "identity-header" $auth.identityHeader
@@ -192,6 +198,9 @@ true
 {{- $args = append $args (printf "--remote-oidc-ca-file=/var/run/oidc-ca/%s" $caKey) -}}
 {{- end -}}
 {{- end -}}
+{{- if $oidc.useSubstrateCA -}}
+{{- $args = append $args "--remote-oidc-ca-file=/var/run/router-ca/trust-bundle.pem" -}}
+{{- end -}}
 {{- range $flag, $names := dict
   "allowed-users" $auth.allowedUsers
   "allowed-groups" $auth.allowedGroups
@@ -213,8 +222,11 @@ true
 {{- end -}}
 
 {{/*
-Host and port that the controller fetches the OIDC signing keys from, as YAML. Empty without OIDC
-and for a host inside the cluster, which a CiliumNetworkPolicy cannot match by FQDN.
+Where the controller fetches the OIDC signing keys from, as YAML. Empty without OIDC.
+  host, port:   only for a host outside the cluster; toFQDNs cannot match one inside the cluster
+  substrateIDP: true with useSubstrateCA
+  clusterHost:  only with useSubstrateCA, for a host inside the cluster
+  clusterFQDN:  only if clusterHost is a short .svc name
 */}}
 {{- define "ate-ci-runner.oidcEgress" -}}
 {{- $oidc := default dict (.Values.provider.remote.auth).oidc -}}
@@ -222,10 +234,20 @@ and for a host inside the cluster, which a CiliumNetworkPolicy cannot match by F
 {{- $address := (urlParse (default $oidc.issuer $oidc.jwksUrl)).host | lower -}}
 {{- $port := regexFind ":[0-9]+$" $address -}}
 {{- $host := trimSuffix $port $address -}}
-{{- $internal := or (hasSuffix ".svc" $host) (hasSuffix ".svc.cluster.local" $host) (hasSuffix (printf ".svc.%s" (default "cluster.local" .Values.substrate.clusterDomain)) $host) -}}
+{{- $clusterDomain := default "cluster.local" .Values.substrate.clusterDomain -}}
+{{- $internal := or (hasSuffix ".svc" $host) (hasSuffix ".svc.cluster.local" $host) (hasSuffix (printf ".svc.%s" $clusterDomain) $host) -}}
 {{- if not (or $internal (eq $host "localhost") (regexMatch "^([0-9.]+|\\[.*\\])$" $host)) -}}
 host: {{ $host | quote }}
 port: {{ default "443" (trimPrefix ":" $port) | quote }}
+{{- end }}
+{{- if $oidc.useSubstrateCA }}
+substrateIDP: true
+{{- if $internal }}
+clusterHost: {{ $host | quote }}
+{{- if hasSuffix ".svc" $host }}
+clusterFQDN: {{ printf "%s.%s" $host $clusterDomain | quote }}
+{{- end }}
+{{- end }}
 {{- end -}}
 {{- end -}}
 {{- end -}}

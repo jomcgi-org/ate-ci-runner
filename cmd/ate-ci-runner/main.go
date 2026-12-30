@@ -432,8 +432,8 @@ func remoteAuthFlags(fs *flag.FlagSet, cfg *remote.Config) {
 	fs.StringVar(&cfg.OIDCIssuer, "remote-oidc-issuer", "", "OIDC issuer URL whose JWT bearer tokens identify users; it turns on sessions per user and replaces the shared secret")
 	fs.StringVar(&cfg.OIDCAudience, "remote-oidc-audience", "", "Audience that a token must have (required with --remote-oidc-issuer)")
 	fs.StringVar(&cfg.OIDCJWKSURL, "remote-oidc-jwks-url", "", "Key set URL of the issuer (default: from OIDC discovery)")
-	fs.StringVar(&cfg.OIDCUserClaim, "remote-oidc-user-claim", "sub", "Token claim with the user ID")
-	fs.StringVar(&cfg.OIDCGroupsClaim, "remote-oidc-groups-claim", "", "Token claim with the list of groups")
+	fs.StringVar(&cfg.OIDCUserClaim, "remote-oidc-user-claim", "sub", "Token claim with the user ID: a top-level name, or a JSON Pointer such as /user/id")
+	fs.StringVar(&cfg.OIDCGroupsClaim, "remote-oidc-groups-claim", "", "Token claim with a list of groups or one group: a top-level name, or a JSON Pointer such as /realm_access/roles")
 	fs.StringVar(&cfg.OIDCCAFile, "remote-oidc-ca-file", "", "CA bundle PEM path for the issuer (default: the system CAs)")
 	for _, list := range []struct {
 		name, usage string
