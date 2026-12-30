@@ -48,25 +48,25 @@ Every repository that the runner group permits can use these runners and their e
 
 The controller and `doctor` warn if an organization URL, the `default` group and internal egress rules occur together.
 
-### Several repositories or organizations on one `WorkerPool`
+### Shared `WorkerPool` across repos or orgs
 
-Releases can share one `WorkerPool` and HPA, and keep separate credentials, atespaces, snapshots and egress policies.
+Multiple releases can share a `WorkerPool` and HPA while keeping separate credentials, atespaces, snapshots, and egress policies.
 
-- **The release that owns the pool** (for example `runner-repo-a`) sets `workerPool.enabled: true` and `hpa.enabled: true`. Its `hpa.maxReplicas` covers the total concurrency of all releases on the pool.
-- **Each other release** (for example `runner-repo-b`) sets `workerPool.enabled: false` and `hpa.enabled: false`. It points `workerPool.namespace`, `workerPool.name` and `workerPool.workloadLabel` at the shared pool. It has its own `provider.existingSecret`, `egress` and `seedRefresh.imageRepo`.
+- **Pool owner** (for example `runner-repo-a`): sets `workerPool.enabled: true` and `hpa.enabled: true`, with `hpa.maxReplicas` covering total concurrency across all releases on the pool.
+- **Consumer releases** (for example `runner-repo-b`): set `workerPool.enabled: false` and `hpa.enabled: false`, point `workerPool.namespace`, `workerPool.name`, and `workerPool.workloadLabel` at the shared pool, and supply their own `provider.existingSecret`, `egress`, and `seedRefresh.imageRepo`.
 
-Configure every release that shares the pool:
+Requirements for every release sharing the pool:
 
-- **Version:** run `v0.6.0` or later everywhere, and upgrade together. Older releases lack the `atespace` and `scale_set` metric labels and overwrite the deletion cost of the busy leases.
-- **Scaling metrics:** let Prometheus scrape every release. The default KEDA query adds the runners and `tagRefresh` maintenance actors of all releases, counts each once, and divides by `runners.perWorker`.
-- **HPA rule:** the active rule in [`examples/prometheus-adapter-rules.yaml`](../examples/prometheus-adapter-rules.yaml) is Option A, for one release per pool. For a shared pool, switch to the commented Option B query. Set its divisor to `runners.perWorker`; the example uses `2`.
-- **Scale-down protection:** set `workerPool.protectBusyPods: true`. Each atespace holds its own expiring busy lease on a worker pod. An idle release in another atespace cannot mark that pod as free.
-- **Cold-queue gate:** set `tagRefresh.coldQueue.prometheusUrl` (default: `tagRefresh.preflight.prometheusUrl`) to count the runners of other atespaces. Without Prometheus, the gate counts only its own release.
-- **Idle threshold:** include the `runners.min` standbys of all releases in `maxIdleRunners`.
-- **Shared atespace:** set `tagRefresh.coldQueue.countAllActors: true`, because the Prometheus count excludes the gate's own atespace.
+- **Version:** run `v0.6.0+` everywhere and upgrade together. Older releases lack `atespace` and `scale_set` metric labels and overwrite pod deletion-cost annotations set by busy leases.
+- **Scaling metrics:** Prometheus must scrape every release. The default KEDA query sums runners and `tagRefresh` actors across all releases, counts each once, and divides by `runners.perWorker`.
+- **HPA rule:** [`examples/prometheus-adapter-rules.yaml`](../examples/prometheus-adapter-rules.yaml) ships with Option A active (single release per pool). Switch to the commented Option B query and set its divisor to `runners.perWorker` (the example uses `2`).
+- **Scale-down protection:** set `workerPool.protectBusyPods: true`. Each atespace holds its own expiring busy lease on a worker pod, so an idle release in another atespace cannot mark that pod free.
+- **Cold-queue gate:** set `tagRefresh.coldQueue.prometheusUrl` (default: `tagRefresh.preflight.prometheusUrl`) to count runners in other atespaces. Without Prometheus, the gate counts only its own release.
+- **Idle threshold:** include all releases' `runners.min` standbys in `maxIdleRunners`.
+- **Shared atespace:** set `tagRefresh.coldQueue.countAllActors: true`, since the Prometheus query excludes the gate's own atespace.
 - **Prometheus egress:** with `networkPolicy.mode` set, allow Prometheus in `networkPolicy.kubernetes.tagRefreshExtraEgress` or `networkPolicy.cilium.tagRefreshExtraEgress`.
 
-`ate_ci_runner_capacity_exhausted_total{reason}` counts the times that jobs waited for a slot. `max_runners` means that the release reached `runners.max`. `worker_pool` means that the pool had no free worker: raise the maximum pool size or lower the demand.
+`ate_ci_runner_capacity_exhausted_total{reason}` counts job slot waits: `max_runners` means the release hit `runners.max`, and `worker_pool` means the pool had no free worker.
 
 ### One pool per organization or repository
 

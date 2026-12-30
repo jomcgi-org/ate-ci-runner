@@ -12,13 +12,13 @@
 
 `ATE_RUNNER_IMAGE` defaults to `v0.1.0`, which lacks `/warm` and `/exec`. For incremental tags or remote sessions, set it to a current release image. If the base tag already exists, also change `BASE_SCHEMA_VERSION` to pick up a new `ate-ci-runner` or GitHub Actions runner version.
 
-Before the script publishes layer 2, it runs `bazel build --nobuild --nofetch` on `WARM_TARGETS` without network. A missing external dependency fails the seed build.
+Before publishing layer 2, the script runs `bazel build --nobuild --nofetch` on `WARM_TARGETS` with networking disabled; any missing external dependency fails the build.
 
-When Substrate creates the golden snapshot, the agent runs `WARMUP_CMD` once to load the Bazel server and its analysis graph. Set it in `seedRefresh.containerEnv`, as in [bazel-values.yaml](../bazel-values.yaml).
+When Substrate creates the golden snapshot, the agent runs `WARMUP_CMD` once to warm the Bazel server and analysis graph (configured via `seedRefresh.containerEnv` in [bazel-values.yaml](../bazel-values.yaml)).
 
 ## Usage
 
-Run it from your repository root. It needs `docker`, `crane`, `jq` and `sudo`.
+Run from your repository root (requires `docker`, `crane`, `jq`, and `sudo`):
 
 ```bash
 IMAGE_REPO=ghcr.io/my-org/my-repo/bazel-seed \

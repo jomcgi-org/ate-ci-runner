@@ -15,7 +15,7 @@ Run `ate-ci-runner <subcommand> --help` for all flags.
 
 ## Tag selection
 
-With `--tag-prefix` (Helm: `substrate.tagPrefix`), `serve` forks runners from the newest completed tag of a ready template. During a template rollover, it prefers the newest ready template that already has a completed matching tag. It uses the newest template's base snapshot only when no ready template has one.
+With `--tag-prefix` (Helm: `substrate.tagPrefix`), `serve` forks runners from the newest completed tag of a ready template. During a template rollover, it prefers the newest ready template that already has a completed matching tag, falling back to the newest template's base snapshot only if none exists.
 
 ## `agent`
 
@@ -44,7 +44,7 @@ Some build tools key caches on client environment. `--warm-env KEY=VALUE` (Helm:
 
 ### Seed base image
 
-Each release publishes `ghcr.io/jomcgi-org/ate-ci-runner-base` for `linux/amd64` and `linux/arm64`. It holds Ubuntu 24.04, the GitHub Actions runner, `git`, `curl`, `jq`, `zstd`, and the agent as its entrypoint. The `ubuntu-24.04` tag moves to each new stable release.
+Each release publishes `ghcr.io/jomcgi-org/ate-ci-runner-base` for `linux/amd64` and `linux/arm64` with Ubuntu 24.04, the GitHub Actions runner, `git`, `curl`, `jq`, `zstd`, and the agent as entrypoint. The `ubuntu-24.04` tag moves to each new stable release.
 
 For jobs that need no warm toolchain, use it directly as the seed:
 
@@ -115,7 +115,7 @@ egress:
     corp-artifacts: [artifacts.example.com, "*.cdn.example.com"]
 ```
 
-A custom preset with a built-in name replaces the built-in one. The controller refuses to start if a hostname is invalid. `tagRefresh.egress` has its own `presets` and `extraPresets`.
+Defining a preset with a built-in name overrides it. The controller refuses to start if a hostname is invalid. `tagRefresh.egress` has its own `presets` and `extraPresets`.
 
 ## On-demand refresh
 
@@ -128,4 +128,4 @@ curl -X POST http://127.0.0.1:8080/trigger/tag-refresh   # or /trigger/seed-refr
 
 The endpoint returns `201` with the Job name, or `409` with the active Job name if an earlier run is unfinished. The started Job still applies the `coldQueue` and `preflight` gates.
 
-The default `trigger.addr` port (`8080`) conflicts with the default `webhook` and `remote` listeners, and the chart then fails to render. With those providers, set another port, such as `trigger.addr: 127.0.0.1:8081`.
+The default `trigger.addr` port (`8080`) conflicts with the default `webhook` and `remote` listeners, causing chart rendering to fail. With those providers, pick another port such as `trigger.addr: 127.0.0.1:8081`.

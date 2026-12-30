@@ -4,9 +4,9 @@
 
 - **Commit the SQL files and `uv.lock`.** Warmup applies `migrations/*.sql` in name order, then `fixtures.sql`.
 - **Ignore `.venv/` in Git.** Workspace sync deletes untracked files that Git does not ignore.
-- **Apply your branch's new migrations before the tests.** The snapshot has the schema of `main`. `PGHOST`, `PGUSER` and `PGDATABASE` are already set, so `psql -X -v ON_ERROR_STOP=1 -f migrations/<new>.sql` works.
-- **Commands in one session share writes.** CI jobs each get a new fork.
-- **Each refresh recreates `hello`.** It reuses the running server. The server has no TCP listener.
+- **Apply new branch migrations before tests.** Snapshots hold `main`'s schema. `PGHOST`, `PGUSER`, and `PGDATABASE` are already set, so `psql -X -v ON_ERROR_STOP=1 -f migrations/<new>.sql` works.
+- **Commands in the same session share database writes.** CI jobs each get a fresh fork.
+- **Refreshes reuse the running PostgreSQL server** (Unix socket only, no TCP listener) and recreate the `hello` database.
 
 To build and install, follow [Run a stack example](../../README.md#run-a-stack-example) with [values.yaml](values.yaml) and the image name `ghcr.io/example-org/hello/postgres-integration:main`.
 

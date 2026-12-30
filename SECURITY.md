@@ -33,7 +33,7 @@ Point `tagRefresh` at a protected branch.
 
 ## Seed builder credential isolation
 
-Warmup hooks can execute repository code. The `seedBuilder` CronJob therefore runs three phases, each in its own container with its own credentials.
+Warmup hooks can execute repository code, so the `seedBuilder` CronJob splits checkout, warmup, and publish into separate containers with isolated credentials.
 
 | Phase | Secrets mounted | Runs repo code? | Role |
 |---|---|---|---|
@@ -64,8 +64,8 @@ With `provider.type: remote`, a client can run any command in a sandbox. The san
 - **Authentication:** uses the webhook provider's authentication (Bearer or v1 HMAC) and fails closed without a Secret. `ate-ci-runner exec` sends the Bearer token, so terminate TLS in front of the API unless you trust the network. Each client with the token can use, read and delete every session.
 - **`allowUnauthenticated: true`:** network access becomes the only control. With `networkPolicy.mode` set, the chart opens the port only to clients in `networkPolicy.remoteIngress`. Set `host: 127.0.0.1` to allow only `kubectl port-forward`.
 - **Browsers:** a request with an `Origin` header or a cross-site `Sec-Fetch-Site` header gets `403`, so a web page cannot use a port-forward.
-- **Egress:** use the read-only policy of PR runners. `egress` applies to all sessions, so do not add writable caches or credentials for one client.
-- **Isolation:** a session never becomes a snapshot, and CI jobs never run in one. Commands of one session share a sandbox.
+- **Egress:** use the PR runner read-only egress policy. `egress` applies to all sessions, so do not add writable caches or credentials for a single client.
+- **Isolation:** sessions never become snapshots, and CI jobs never run inside them. Commands in the same session share a sandbox.
 - **Uploads:** they are size-limited. The agent writes only below the workspace, never through a symlink, and never into `.git`.
 
 ## Privilege inventory
@@ -77,7 +77,7 @@ With `provider.type: remote`, a client can run any command in a sandbox. The san
 - **Kubernetes API:** `automountServiceAccountToken: false`, and no `Role` or `ClusterRole` by default.
 - **`workerPool.protectBusyPods: true`:** grants the controller `pods: get, list, patch` in `workerPool.namespace`.
 - **`trigger.enabled: true`:** grants the controller `get` on the configured refresh CronJobs and `jobs: get, list, create` in the release namespace. RBAC cannot restrict what a created Job runs. A compromised controller could then run a pod as any ServiceAccount in that namespace.
-- **Trigger endpoint:** it has no authentication. It binds only a loopback IP, which the controller enforces at startup. It takes no parameters and rejects cross-origin browser requests. Anyone with `pods/portforward` on the controller pod can use it.
+- **Trigger endpoint:** unauthenticated, binds loopback only (enforced at startup), takes no parameters, and rejects cross-origin browser requests. Anyone with `pods/portforward` on the controller pod can call it.
 - **Substrate identity:** `serve`, `refresh` and `refresh-tag` authenticate to `ate-api-server` with a projected `serviceAccountToken` (`audience: api.ate-system.svc`) and a rotating `clusterTrustBundle` (`servicedns.podcert.ate.dev/identity`). `serve` and `refresh-tag` also present a rotating `podCertificate` (`podidentity.podcert.ate.dev/identity`) to `atenet-router`.
 
 ### Hook pods (optional)
@@ -103,7 +103,7 @@ GitHub Actions builds, signs, attests and verifies every tagged `vX.Y.Z` release
 | Seed base image `ate-ci-runner-base` (multi-arch) | Yes | Yes | Yes |
 
 - **Controller image:** `ko` builds it with `CGO_ENABLED=0` and `-trimpath` on a distroless static base pinned by digest. The module does not depend on `k8s.io/client-go`.
-- **Seed base image:** the Ubuntu base is pinned by digest and the runner archives by SHA-256. Ubuntu packages come from the current archive at build time. The SBOM lists the versions of the `linux/amd64` image.
+- **Seed base image:** the Ubuntu base is pinned by digest and the runner archives by SHA-256. Ubuntu packages come from the current archive at build time; the SBOM lists package versions for the `linux/amd64` image.
 
 ```bash
 # SLSA provenance, then SPDX SBOM

@@ -1,6 +1,6 @@
 # Go
 
-[Warmup](warm.sh) downloads modules to `/go-cache/mod`. It then compiles packages and tests into `/go-cache/build` with `go test -run=^$ ./...`, which selects no tests.
+[Warmup](warm.sh) downloads modules to `/go-cache/mod` and compiles packages and tests into `/go-cache/build` with `go test -run=^$ ./...` (compiles without running tests).
 
 - **`TestMain` and package initializers run at warmup.** `-run=^$` still starts each test binary. If this code needs a service or a secret, warmup can fail.
 - **Toolchain:** the [Dockerfile](Dockerfile) installs Ubuntu 24.04's `golang-go` package (Go 1.22).

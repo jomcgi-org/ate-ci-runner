@@ -26,7 +26,7 @@ Create a Secret named `webhook-runner-secret` with a `token` key (Bearer), an `h
 
 ## Remote sessions
 
-The first command of a session forks one sticky sandbox from the newest snapshot tag. Later commands reuse its build outputs and daemons.
+The first command forks a sticky sandbox from the newest snapshot tag; later commands reuse its build outputs and running daemons.
 
 ```mermaid
 flowchart LR
@@ -56,7 +56,7 @@ helm upgrade --install ate-ci-remote \
 kubectl -n ate-system port-forward deploy/ate-ci-remote-ate-ci-runner 8080:8080
 ```
 
-This release shares the first controller's ServiceAccount, pool and tags. `provider.remote.host=127.0.0.1` turns the Service off, so clients connect through the port-forward at `http://127.0.0.1:8080`.
+This release shares the first controller's ServiceAccount, pool, and tags. `provider.remote.host=127.0.0.1` disables the Service so clients connect over port-forward at `http://127.0.0.1:8080`.
 
 For a values file with a Service, see [examples/remote-values.yaml](../examples/remote-values.yaml).
 
@@ -80,7 +80,7 @@ ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 |---|---|
 | `--session` | Session ID. The default derives from the host, user, remote URL, worktree path and branch. A session runs one command at a time, so use another ID to run commands in parallel. |
 | `--base` | Ref whose merge base with `HEAD` the sandbox starts from (default `origin/main`). |
-| `--no-sync` | Run in the sandbox as it is. Works outside a git repository, or in one without a commit. |
+| `--no-sync` | Run in the sandbox as-is. Works outside a git repo or in a repo with no commits. |
 | `--refresh` | Fork a new sandbox first. |
 | `--timeout` | Limit for the whole exec, including the wait for a free worker (default `30m`). |
 | `--quiet` | No status messages. |
@@ -94,7 +94,7 @@ ate-ci-runner exec --exec-dir=web --env CI=1 -- npm test
 | `125` | The command could not run, or its start is ambiguous |
 | `130`, `143` | SIGINT (Ctrl-C) or SIGTERM stopped the command |
 
-A command never starts twice. If the answer to its start is lost, for example on a router `502`, `exec` exits with `125` and says so. The controller deletes that sandbox.
+A command never starts twice. If the start response is lost (for example, on a router `502`), `exec` warns that the command may have started, exits `125`, and the controller deletes that sandbox.
 
 ### Session lifecycle
 
@@ -105,7 +105,7 @@ A command never starts twice. If the answer to its start is lost, for example on
 | A newer snapshot tag exists | `invalidateOnNewTag` (`always`, `on-rebase` or `never`) decides whether the next command gets a new sandbox |
 | Suspended, a newer tag exists, idle for `staleSuspendedTTL` | Deleted |
 | Idle for `sessionTTL`, or more than `maxSuspended` suspended | Deleted |
-| Suspended, but no worker is free for 10 seconds | The next command forks a new sandbox, because standby CI runners in the atespace yield only to new sandboxes. If the fork also gets no worker, the suspended sandbox stays |
+| Suspended, but no worker is free for 10 seconds | The next command forks a new sandbox, because standby CI runners in the atespace yield only to new sandboxes. If the fork gets no worker either, the suspended sandbox is kept |
 | Controller stops | All commands are cancelled and all sessions are deleted |
 
 If all `runners.max` sessions are running a command, the server returns `429`, and `exec` waits for a free one until its timeout. A sandbox counts towards `runners.max` until its deletion is confirmed.

@@ -4,7 +4,7 @@ Job start time depends on snapshot size, the node's snapshot cache and standby r
 
 ## Measured comparison
 
-The data covers 14 days ending in December 2026 on one k3s cluster with gVisor (`systrap`) workers and in-cluster object storage (Garage): Prometheus histograms, logs of the active controller pod, and `atelet` counters from two nodes.
+Collected over 14 days (December 2026) on a multi-node k3s cluster running gVisor (`systrap`) workers and in-cluster Garage S3: Prometheus histograms, active controller pod logs, and `atelet` counters across two worker nodes.
 
 | Cohort | Sample | Job wait for a sandbox | Spawn p50 | p95 | p99 | Mean | Distribution |
 |---|---:|---|---:|---:|---:|---:|---|
@@ -21,7 +21,7 @@ Baseline without a snapshot: a pod took 1 to 19s from created to Ready on warm n
 
 ## Where restore time goes
 
-Agent Substrate's `atelet` reports each restore in six phases (`ate_actor_restore_duration_seconds`). These are the phase means for one 14 GiB Bazel `ActorTemplate` on two worker nodes:
+Agent Substrate's `atelet` reports six restore phases (`ate_actor_restore_duration_seconds`). Phase means for a 14 GiB Bazel `ActorTemplate` across two worker nodes:
 
 | `atelet` restore phase | Warm NVMe node (`worker-2`, `n = 60`) | Cold-cache, I/O-contended node (`worker-1`, `n = 42`*) | What happens |
 |---|---:|---:|---|
@@ -44,7 +44,7 @@ Two phases dominate for large snapshots:
 
 ### Standby pools (`runners.min`)
 
-Standbys follow GitHub queue demand, so `runners.min` applies only to `provider.type: github`. For large snapshots, set it to cover typical concurrent jobs. Jobs beyond the standbys wait for an on-demand restore. Leave room below `runners.max` for bursts and `tagRefresh` maintenance actors:
+`runners.min` applies only to `provider.type: github`. Size it for typical concurrent jobs and leave headroom below `runners.max` for bursts and `tagRefresh`; jobs beyond `runners.min` wait for an on-demand restore:
 
 ```yaml
 runners:
@@ -74,12 +74,12 @@ tagRefresh:
 The controller avoids simultaneous multi-gigabyte downloads after a new tag:
 
 - **Recycling:** the reaper recycles at most one stale idle standby per `reapInterval`, and none while a spawn or delete is in flight.
-- **Yielding:** idle standbys can fill every `runners.max` slot while a maintenance or verify actor needs one. The reaper then deletes the oldest idle standby, at most one per `reapInterval`, and refills the slot after the actor exits. It spares busy runners.
-- **Runtime drift:** an active actor can run under a different sandbox runtime from the newest tag, for example after a gVisor upgrade. `tagRefresh` then refreshes even if the revision is unchanged or the pool is busy. Until then, runners restore only the root filesystem, without memory. Verification rejects a staging tag whose restored actor reports a different sandbox runtime.
+- **Yielding:** when idle standbys fill every `runners.max` slot and a maintenance or verify actor needs one, the reaper deletes the oldest idle standby (at most one per `reapInterval`) and refills the slot after the actor exits. Busy runners are never deleted.
+- **Runtime drift:** after a gVisor upgrade, active actors can run on a different runtime than the newest tag. `tagRefresh` forces a refresh even if the revision is unchanged or the pool is busy; until then, runners restore only the root filesystem without memory. Verification rejects staging tags whose restored actor reports a different runtime.
 
 ### Node disk pressure and cache eviction
 
-Active 14 GiB runners and `/var/lib/ate/snapshot-cache` used 66 to 73 GiB per worker node with two to four active runners. Under disk pressure, `atelet` can evict a tag that is still in use from its local cache. The next restore then takes a 90 to 250s cold download, where a warm restore takes about 11s.
+Active 14 GiB runners plus `/var/lib/ate/snapshot-cache` used 66 to 73 GiB per worker node with two to four active runners. If disk pressure evicts an active tag from `atelet`'s local cache, the next restore drops from ~11s warm to a 90 to 250s cold download.
 
 For multi-gigabyte snapshots, set:
 
