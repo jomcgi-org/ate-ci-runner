@@ -147,6 +147,7 @@ Measured over 14 days on k3s with gVisor (`systrap`) workers and in-cluster Gara
 
 ## Reference
 
+- [Architecture](ARCHITECTURE.md): system topology, trust boundaries, and snapshot lifecycles
 - [CLI and operator features](docs/cli.md)
 - [Providers](docs/providers.md): webhook jobs, remote sessions, HTTP API
 - [Performance](docs/performance.md) and [scaling](docs/multi-repo.md)
